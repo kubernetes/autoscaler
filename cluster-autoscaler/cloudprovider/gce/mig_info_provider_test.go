@@ -31,6 +31,7 @@ import (
 	gce "google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	caerrors "sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
 	"sigs.k8s.io/cluster-autoscaler/pkg/utils/units"
 )
 
@@ -2278,7 +2279,11 @@ func (gc *GceCache) WithMigIsStable(m map[GceRef]bool) *GceCache {
 }
 
 func (gc *GceCache) WithMigBaseName(m map[GceRef]string) *GceCache {
-	gc.migBaseNameCache = m
+	gc.migBaseNameCache = make(map[GceRef]string, len(m))
+	gc.basenameToMigsCache = make(map[migBasenameKey][]GceRef, len(m))
+	for migRef, basename := range m {
+		gc.SetMigBasename(migRef, basename)
+	}
 	return gc
 }
 
@@ -2661,4 +2666,1364 @@ func TestIsRateLimitError(t *testing.T) {
 			assert.Equal(t, tc.want, isRateLimitError(tc.err))
 		})
 	}
+}
+
+func TestMigInfoProviderFallbackGate(t *testing.T) {
+	ctx := context.Background()
+	mig1Ref := GceRef{Project: "project", Zone: "us-test1", Name: "mig1"}
+	mig2Ref := GceRef{Project: "project", Zone: "us-test1", Name: "mig2"}
+	mig3Ref := GceRef{Project: "project", Zone: "us-test1", Name: "mig3"}
+	migOtherZoneRef := GceRef{Project: "project", Zone: "us-test2", Name: "mig-z2"}
+
+	mig1 := &gceMig{gceRef: mig1Ref}
+	mig2 := &gceMig{gceRef: mig2Ref}
+	mig3 := &gceMig{gceRef: mig3Ref}
+	migOtherZone := &gceMig{gceRef: migOtherZoneRef}
+
+	instance1 := GceInstance{
+		Instance:  cloudprovider.Instance{Id: "gce://project/us-test1/mig1-basename-abcd"},
+		Igm:       mig1Ref,
+		NumericId: 1,
+	}
+	instance2 := GceInstance{
+		Instance:  cloudprovider.Instance{Id: "gce://project/us-test1/mig2-basename-efgh"},
+		Igm:       mig2Ref,
+		NumericId: 2,
+	}
+	instance3 := GceInstance{
+		Instance:  cloudprovider.Instance{Id: "gce://project/us-test1/mig3-basename-ijkl"},
+		Igm:       mig3Ref,
+		NumericId: 3,
+	}
+	instanceOtherZone := GceInstance{
+		Instance:  cloudprovider.Instance{Id: "gce://project/us-test2/mig-z2-base-mnop"},
+		Igm:       migOtherZoneRef,
+		NumericId: 4,
+	}
+
+	instance1Ref, err := GceRefFromProviderId(instance1.Id)
+	assert.NoError(t, err)
+	instance2Ref, err := GceRefFromProviderId(instance2.Id)
+	assert.NoError(t, err)
+	instance3Ref, err := GceRefFromProviderId(instance3.Id)
+	assert.NoError(t, err)
+	instanceOtherZoneRef, err := GceRefFromProviderId(instanceOtherZone.Id)
+	assert.NoError(t, err)
+
+	cache := NewGceCache().WithMigs(map[GceRef]Mig{
+		mig1Ref: mig1,
+		mig2Ref: mig2,
+	})
+
+	fetchMigCalls := make(map[GceRef]int)
+	mig2Failing := true
+
+	client := &mockAutoscalingGceClient{
+		fetchMigs: fetchMigsConst(nil),
+		fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+			fetchMigCalls[ref]++
+			switch ref {
+			case mig1Ref:
+				return &gce.InstanceGroupManager{
+					BaseInstanceName: "mig1-basename",
+					Name:             mig1Ref.Name,
+				}, nil
+			case mig2Ref:
+				if mig2Failing {
+					return nil, fmt.Errorf("simulated fetch error for mig2")
+				}
+				return &gce.InstanceGroupManager{
+					BaseInstanceName: "mig2-basename",
+					Name:             mig2Ref.Name,
+				}, nil
+			case mig3Ref:
+				return &gce.InstanceGroupManager{
+					BaseInstanceName: "mig3-basename",
+					Name:             mig3Ref.Name,
+				}, nil
+			case migOtherZoneRef:
+				return &gce.InstanceGroupManager{
+					BaseInstanceName: "mig-z2-base",
+					Name:             migOtherZoneRef.Name,
+				}, nil
+			default:
+				return nil, fmt.Errorf("unknown mig")
+			}
+		},
+		fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+			switch ref {
+			case mig1Ref:
+				return []GceInstance{instance1}, nil
+			case mig2Ref:
+				if mig2Failing {
+					return []GceInstance{}, nil
+				}
+				return []GceInstance{instance2}, nil
+			case mig3Ref:
+				return []GceInstance{instance3}, nil
+			case migOtherZoneRef:
+				return []GceInstance{instanceOtherZone}, nil
+			default:
+				return nil, nil
+			}
+		},
+	}
+
+	migLister := NewMigLister(cache)
+	provider := NewCachingMigInfoProvider(cache, migLister, client, "project", 1, 0*time.Second, false, false)
+
+	// 1. First lookup for instance1 triggers fallback because mig1-basename is not in cache.
+	gotMig1, err := provider.GetMigForInstance(ctx, instance1Ref)
+	assert.NoError(t, err)
+	assert.Equal(t, mig1, gotMig1)
+	assert.Equal(t, 1, fetchMigCalls[mig1Ref])
+	assert.Equal(t, 1, fetchMigCalls[mig2Ref])
+
+	// 2. Second lookup for instance2 misses fast path and skips fallback because gate is set.
+	gotMig2, err := provider.GetMigForInstance(ctx, instance2Ref)
+	assert.NoError(t, err)
+	assert.Nil(t, gotMig2)
+	assert.Equal(t, 1, fetchMigCalls[mig2Ref])
+
+	// 3. Registering a MIG in another zone only resets that zone's gate, not us-test1.
+	cache.RegisterMig(ctx, migOtherZone)
+	gotMigOtherZone, err := provider.GetMigForInstance(ctx, instanceOtherZoneRef)
+	assert.NoError(t, err)
+	assert.Equal(t, migOtherZone, gotMigOtherZone)
+	assert.Equal(t, 1, fetchMigCalls[migOtherZoneRef])
+	// Verify us-test1's gate actually remained closed by re-querying instance2Ref.
+	gotMig2StillGated, err := provider.GetMigForInstance(ctx, instance2Ref)
+	assert.NoError(t, err)
+	assert.Nil(t, gotMig2StillGated)
+	assert.Equal(t, 1, fetchMigCalls[mig2Ref])
+
+	// 4. Per-loop refresh (InvalidateAllMigInstances) resets the fallback gate and only
+	// retries MIGs still missing basenames (mig2, not already-cached mig1).
+	cache.InvalidateAllMigInstances(ctx)
+	gotMig2Again, err := provider.GetMigForInstance(ctx, instance2Ref)
+	assert.NoError(t, err)
+	assert.Nil(t, gotMig2Again)
+	assert.Equal(t, 1, fetchMigCalls[mig1Ref])
+	assert.Equal(t, 2, fetchMigCalls[mig2Ref])
+
+	// 5. Registering a new MIG in us-test1 resets us-test1's gate so its basename is discovered immediately.
+	cache.RegisterMig(ctx, mig3)
+	gotMig3, err := provider.GetMigForInstance(ctx, instance3Ref)
+	assert.NoError(t, err)
+	assert.Equal(t, mig3, gotMig3)
+	assert.Equal(t, 1, fetchMigCalls[mig1Ref])
+	assert.Equal(t, 3, fetchMigCalls[mig2Ref])
+	assert.Equal(t, 1, fetchMigCalls[mig3Ref])
+
+	// 6. RegenerateMigInstancesCache also resets the fallback gate.
+	err = provider.RegenerateMigInstancesCache(ctx)
+	assert.NoError(t, err)
+	gotMig2AfterRegen, err := provider.GetMigForInstance(ctx, instance2Ref)
+	assert.NoError(t, err)
+	assert.Nil(t, gotMig2AfterRegen)
+	assert.Equal(t, 1, fetchMigCalls[mig1Ref])
+	assert.Equal(t, 4, fetchMigCalls[mig2Ref])
+	assert.Equal(t, 1, fetchMigCalls[mig3Ref])
+
+	// 7. Once mig2's transient error clears on the next loop, mig2 resolves instance2.
+	mig2Failing = false
+	cache.InvalidateAllMigInstances(ctx)
+	gotMig2Recovered, err := provider.GetMigForInstance(ctx, instance2Ref)
+	assert.NoError(t, err)
+	assert.Equal(t, mig2, gotMig2Recovered)
+	assert.Equal(t, 1, fetchMigCalls[mig1Ref])
+	assert.Equal(t, 5, fetchMigCalls[mig2Ref])
+	assert.Equal(t, 1, fetchMigCalls[mig3Ref])
+}
+
+func TestFindMigByBasenameInCache(t *testing.T) {
+	migShort := &gceMig{gceRef: GceRef{Project: "project", Zone: "us-test1", Name: "mig-short"}}
+	migLong := &gceMig{gceRef: GceRef{Project: "project", Zone: "us-test1", Name: "mig-long"}}
+
+	cache := NewGceCache().
+		WithMigs(map[GceRef]Mig{
+			migShort.GceRef(): migShort,
+			migLong.GceRef():  migLong,
+		}).
+		WithMigBaseName(map[GceRef]string{
+			migShort.GceRef(): "pool",
+			migLong.GceRef():  "pool-gpu",
+		})
+	provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), &mockAutoscalingGceClient{}, "project", 1, 0, false, false).(*cachingMigInfoProvider)
+
+	testCases := []struct {
+		name         string
+		instanceName string
+		wantRef      GceRef
+		wantFound    bool
+	}{
+		{
+			name:         "longest prefix wins",
+			instanceName: "pool-gpu-abcd",
+			wantRef:      migLong.GceRef(),
+			wantFound:    true,
+		},
+		{
+			name:         "shorter prefix matches when longer does not",
+			instanceName: "pool-abcd",
+			wantRef:      migShort.GceRef(),
+			wantFound:    true,
+		},
+		{
+			name:         "hyphen boundary prevents partial token match",
+			instanceName: "pool2-abcd",
+			wantFound:    false,
+		},
+		{
+			name:         "no hyphen in instance name",
+			instanceName: "standalone",
+			wantFound:    false,
+		},
+		{
+			name:         "exact basename without hyphen suffix does not match",
+			instanceName: "pool",
+			wantFound:    false,
+		},
+		{
+			name:         "leading hyphen does not match empty basename",
+			instanceName: "-abcd",
+			wantFound:    false,
+		},
+		{
+			name:         "trailing hyphen matches basename",
+			instanceName: "pool-",
+			wantRef:      migShort.GceRef(),
+			wantFound:    true,
+		},
+		{
+			name:         "empty instance name",
+			instanceName: "",
+			wantFound:    false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRef, found := provider.findMigByBasenameInCache(GceRef{
+				Project: "project",
+				Zone:    "us-test1",
+				Name:    tc.instanceName,
+			})
+			assert.Equal(t, tc.wantFound, found)
+			assert.Equal(t, tc.wantRef, gotRef)
+		})
+	}
+}
+
+type filteringMigLister struct {
+	cache        *GceCache
+	blocked      map[GceRef]bool
+	handleCalls  int
+	getMigsCalls int
+}
+
+func (l *filteringMigLister) GetMigs() []Mig {
+	l.getMigsCalls++
+	var res []Mig
+	for _, m := range l.cache.GetMigs() {
+		if !l.blocked[m.GceRef()] {
+			res = append(res, m)
+		}
+	}
+	return res
+}
+
+func (l *filteringMigLister) HandleMigIssue(_ GceRef, _ error) {
+	l.handleCalls++
+}
+
+type checkingFilteringMigLister struct {
+	filteringMigLister
+	hasMigCalls int
+}
+
+func (l *checkingFilteringMigLister) HasMig(migRef GceRef) bool {
+	l.hasMigCalls++
+	if l.blocked[migRef] {
+		return false
+	}
+	_, found := l.cache.GetMig(migRef)
+	return found
+}
+
+func TestGetMigForInstanceRespectsMigLister(t *testing.T) {
+	ctx := context.Background()
+	blockedRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-blocked"}
+	liveRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-live"}
+	blockedLongRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-blocked-long"}
+	liveShortRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-live-short"}
+	blockedMig := &gceMig{gceRef: blockedRef}
+	liveMig := &gceMig{gceRef: liveRef}
+	liveShortMig := &gceMig{gceRef: liveShortRef}
+
+	instBlockedOnly := GceRef{Project: "project", Zone: "us-test1", Name: "only-blocked-abcd"}
+	instShared := GceInstance{
+		Instance: cloudprovider.Instance{Id: "gce://project/us-test1/shared-base-efgh"},
+		Igm:      liveRef,
+	}
+	instSharedRef, err := GceRefFromProviderId(instShared.Id)
+	assert.NoError(t, err)
+	instFallthrough := GceInstance{
+		Instance: cloudprovider.Instance{Id: "gce://project/us-test1/pool-gpu-ijkl"},
+		Igm:      liveShortRef,
+	}
+	instFallthroughRef, err := GceRefFromProviderId(instFallthrough.Id)
+	assert.NoError(t, err)
+
+	for _, withChecker := range []bool{false, true} {
+		name := "MigLister without MigChecker"
+		if withChecker {
+			name = "MigLister with MigChecker"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache := NewGceCache().WithMigs(map[GceRef]Mig{
+				blockedRef:     blockedMig,
+				liveRef:        liveMig,
+				blockedLongRef: &gceMig{gceRef: blockedLongRef},
+				liveShortRef:   liveShortMig,
+			})
+			// Insert blockedRef first under shared basename so it precedes liveRef.
+			cache.SetMigBasename(blockedRef, "shared-base")
+			cache.SetMigBasename(liveRef, "shared-base")
+			// Longer prefix is blocked while shorter prefix is listed.
+			cache.SetMigBasename(blockedLongRef, "pool-gpu")
+			cache.SetMigBasename(liveShortRef, "pool")
+
+			blockedOnlyRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-blocked-only"}
+			cache.RegisterMig(ctx, &gceMig{gceRef: blockedOnlyRef})
+			cache.SetMigBasename(blockedOnlyRef, "only-blocked")
+			blockedUncachedRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-blocked-uncached"}
+			cache.RegisterMig(ctx, &gceMig{gceRef: blockedUncachedRef})
+
+			blocked := map[GceRef]bool{blockedRef: true, blockedOnlyRef: true, blockedLongRef: true, blockedUncachedRef: true}
+			var lister MigLister
+			var baseLister *filteringMigLister
+			var checkerLister *checkingFilteringMigLister
+			if withChecker {
+				checkerLister = &checkingFilteringMigLister{
+					filteringMigLister: filteringMigLister{cache: cache, blocked: blocked},
+				}
+				baseLister = &checkerLister.filteringMigLister
+				lister = checkerLister
+			} else {
+				baseLister = &filteringMigLister{cache: cache, blocked: blocked}
+				lister = baseLister
+			}
+
+			var fetchInstancesCalls []GceRef
+			client := &mockAutoscalingGceClient{
+				fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+					return nil, fmt.Errorf("unexpected FetchMig for blocked mig %v", ref)
+				},
+				fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+					fetchInstancesCalls = append(fetchInstancesCalls, ref)
+					if ref == liveRef {
+						return []GceInstance{instShared}, nil
+					}
+					if ref == liveShortRef {
+						return []GceInstance{instFallthrough}, nil
+					}
+					return nil, fmt.Errorf("unexpected fetch for blocked mig %v", ref)
+				},
+			}
+			provider := NewCachingMigInfoProvider(cache, lister, client, "project", 1, 0, false, false)
+
+			// Blocked-only MIG must not be matched or fetched, and uncached blocked MIG must not be fetched during fallback.
+			got, err := provider.GetMigForInstance(ctx, instBlockedOnly)
+			assert.NoError(t, err)
+			assert.Nil(t, got)
+			assert.Empty(t, fetchInstancesCalls)
+
+			// Steady-state miss on an unrelated instance invokes 0 GetMigs() calls even without MigChecker (lazy snapshot).
+			baseLister.getMigsCalls = 0
+			got, err = provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "unrelated-node-1234"})
+			assert.NoError(t, err)
+			assert.Nil(t, got)
+			assert.Equal(t, 0, baseLister.getMigsCalls)
+
+			// In steady state (gate closed), MigChecker avoids GetMigs() completely and
+			// non-MigChecker snapshots GetMigs() at most once per lookup across candidates.
+			baseLister.getMigsCalls = 0
+			got, err = provider.GetMigForInstance(ctx, instSharedRef)
+			assert.NoError(t, err)
+			assert.Equal(t, liveMig, got)
+			assert.Equal(t, []GceRef{liveRef}, fetchInstancesCalls)
+			if withChecker {
+				assert.Equal(t, 0, baseLister.getMigsCalls)
+				assert.GreaterOrEqual(t, checkerLister.hasMigCalls, 2)
+			} else {
+				assert.Equal(t, 1, baseLister.getMigsCalls)
+			}
+
+			// Blocked longer prefix ("pool-gpu") falls through to listed shorter prefix ("pool").
+			baseLister.getMigsCalls = 0
+			got, err = provider.GetMigForInstance(ctx, instFallthroughRef)
+			assert.NoError(t, err)
+			assert.Equal(t, liveShortMig, got)
+			assert.Equal(t, []GceRef{liveRef, liveShortRef}, fetchInstancesCalls)
+			if withChecker {
+				assert.Equal(t, 0, baseLister.getMigsCalls)
+			} else {
+				assert.Equal(t, 1, baseLister.getMigsCalls)
+			}
+		})
+	}
+}
+
+func TestEvictStaleMigBasenames(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fillMigInfoCache evicts absent MIGs only in cleanly listed zones", func(t *testing.T) {
+		liveA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "live-a"}}
+		deletedA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "deleted-a"}}
+		liveOtherProjA := &gceMig{gceRef: GceRef{Project: "other-project", Zone: "zone-a", Name: "live-other-proj-a"}}
+		deletedOtherProjA := &gceMig{gceRef: GceRef{Project: "other-project", Zone: "zone-a", Name: "other-proj-a"}}
+		failedZoneB := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-b", Name: "mig-b"}}
+
+		for _, multiProject := range []bool{false, true} {
+			t.Run(fmt.Sprintf("multiProject=%v", multiProject), func(t *testing.T) {
+				cache := NewGceCache().
+					WithMigs(map[GceRef]Mig{
+						liveA.GceRef():             liveA,
+						deletedA.GceRef():          deletedA,
+						liveOtherProjA.GceRef():    liveOtherProjA,
+						deletedOtherProjA.GceRef(): deletedOtherProjA,
+						failedZoneB.GceRef():       failedZoneB,
+					}).
+					WithMigBaseName(map[GceRef]string{
+						liveA.GceRef():             "live-base",
+						deletedA.GceRef():          "deleted-base",
+						liveOtherProjA.GceRef():    "live-other-proj-base",
+						deletedOtherProjA.GceRef(): "other-proj-base",
+						failedZoneB.GceRef():       "zone-b-base",
+					})
+				// Close zone-a gate to verify eviction does not reopen it.
+				assert.True(t, cache.tryStartMigBasenameFallback("project", "zone-a"))
+
+				client := &mockAutoscalingGceClient{
+					fetchMigs: func(zone string) ([]*gce.InstanceGroupManager, error) {
+						if zone == "zone-b" {
+							// Return partial MIGs alongside error to verify failed zones are ignored.
+							return []*gce.InstanceGroupManager{{
+								Name:             failedZoneB.GceRef().Name,
+								BaseInstanceName: "corrupted-partial-base",
+							}}, errFetchMigs
+						}
+						return []*gce.InstanceGroupManager{
+							{
+								Name:             liveA.GceRef().Name,
+								BaseInstanceName: "live-base",
+								SelfLink:         "https://www.googleapis.com/compute/v1/projects/project/zones/zone-a/instanceGroupManagers/live-a",
+							},
+							{
+								Name:             liveOtherProjA.GceRef().Name,
+								BaseInstanceName: "live-other-proj-base",
+								SelfLink:         "https://www.googleapis.com/compute/v1/projects/other-project/zones/zone-a/instanceGroupManagers/live-other-proj-a",
+							},
+						}, nil
+					},
+				}
+				provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, multiProject).(*cachingMigInfoProvider)
+				assert.NoError(t, provider.fillMigInfoCache(ctx))
+
+				// Live MIGs in clean zone stay cached (including live cross-project MIG).
+				_, found := cache.GetMigBasename(liveA.GceRef())
+				assert.True(t, found)
+				_, found = cache.GetMigBasename(liveOtherProjA.GceRef())
+				assert.True(t, found)
+
+				// Absent MIG in clean zone is evicted without reopening fallback gate.
+				_, found = cache.GetMigBasename(deletedA.GceRef())
+				assert.False(t, found)
+				assert.Empty(t, cache.GetMigsByBasename("project", "zone-a", "deleted-base"))
+				assert.False(t, cache.tryStartMigBasenameFallback("project", "zone-a"))
+
+				// MIG in failed zone is NOT evicted and partial data did not overwrite its basename.
+				baseB, found := cache.GetMigBasename(failedZoneB.GceRef())
+				assert.True(t, found)
+				assert.Equal(t, "zone-b-base", baseB)
+
+				// Absent other-project MIG is evicted only when multiProjectCachingEnabled is true.
+				_, found = cache.GetMigBasename(deletedOtherProjA.GceRef())
+				assert.Equal(t, !multiProject, found)
+			})
+		}
+	})
+
+	t.Run("fillMigInfoCache with cancelled context does not evict cached basenames", func(t *testing.T) {
+		migA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "mig-a"}}
+		migB := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-b", Name: "mig-b"}}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				migA.GceRef(): migA,
+				migB.GceRef(): migB,
+			}).
+			WithMigBaseName(map[GceRef]string{
+				migA.GceRef(): "base-a",
+				migB.GceRef(): "base-b",
+			})
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "zone-a"))
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "zone-b"))
+
+		var fetchMigsCalls atomic.Int32
+		client := &mockAutoscalingGceClient{
+			fetchMigs: func(string) ([]*gce.InstanceGroupManager, error) {
+				fetchMigsCalls.Add(1)
+				return nil, nil
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false).(*cachingMigInfoProvider)
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		assert.NoError(t, provider.fillMigInfoCache(cancelledCtx))
+		assert.Equal(t, int32(0), fetchMigsCalls.Load())
+
+		baseA, found := cache.GetMigBasename(migA.GceRef())
+		assert.True(t, found)
+		assert.Equal(t, "base-a", baseA)
+		baseB, found := cache.GetMigBasename(migB.GceRef())
+		assert.True(t, found)
+		assert.Equal(t, "base-b", baseB)
+		assert.Equal(t, []GceRef{migA.GceRef()}, cache.GetMigsByBasename("project", "zone-a", "base-a"))
+		assert.Equal(t, []GceRef{migB.GceRef()}, cache.GetMigsByBasename("project", "zone-b", "base-b"))
+		assert.False(t, cache.tryStartMigBasenameFallback("project", "zone-a"))
+		assert.False(t, cache.tryStartMigBasenameFallback("project", "zone-b"))
+	})
+
+	t.Run("fillMigInfoCache preserves basenames on pre-existing listing errors and all-zones failure, and re-indexes updated basenames", func(t *testing.T) {
+		liveA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "live-a"}}
+		deletedA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "deleted-a"}}
+		preFailedB := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-b", Name: "mig-b"}}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				liveA.GceRef():      liveA,
+				deletedA.GceRef():   deletedA,
+				preFailedB.GceRef(): preFailedB,
+			}).
+			WithMigBaseName(map[GceRef]string{
+				liveA.GceRef():      "old-base-a",
+				deletedA.GceRef():   "deleted-base-a",
+				preFailedB.GceRef(): "base-b",
+			})
+		cache.SetMigListingError("zone-b", errFetchMigs)
+
+		var listedZones []string
+		client := &mockAutoscalingGceClient{
+			fetchMigs: func(zone string) ([]*gce.InstanceGroupManager, error) {
+				listedZones = append(listedZones, zone)
+				return []*gce.InstanceGroupManager{{
+					Name:             liveA.GceRef().Name,
+					BaseInstanceName: "new-base-a",
+				}}, nil
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false).(*cachingMigInfoProvider)
+		assert.NoError(t, provider.fillMigInfoCache(ctx))
+		assert.Equal(t, []string{"zone-a"}, listedZones)
+
+		// Pre-failed zone-b basename is preserved; zone-a deleted MIG evicted and live MIG re-indexed.
+		baseB, found := cache.GetMigBasename(preFailedB.GceRef())
+		assert.True(t, found)
+		assert.Equal(t, "base-b", baseB)
+		_, found = cache.GetMigBasename(deletedA.GceRef())
+		assert.False(t, found)
+		assert.Empty(t, cache.GetMigsByBasename("project", "zone-a", "old-base-a"))
+		assert.Equal(t, []GceRef{liveA.GceRef()}, cache.GetMigsByBasename("project", "zone-a", "new-base-a"))
+
+		// All zones failing returns an error and preserves all remaining cached basenames.
+		cache.SetMigListingError("zone-a", errFetchMigs)
+		assert.Error(t, provider.fillMigInfoCache(ctx))
+		baseA, found := cache.GetMigBasename(liveA.GceRef())
+		assert.True(t, found)
+		assert.Equal(t, "new-base-a", baseA)
+		baseB, found = cache.GetMigBasename(preFailedB.GceRef())
+		assert.True(t, found)
+		assert.Equal(t, "base-b", baseB)
+	})
+
+	t.Run("fillMigInfoCache skips eviction for zone with malformed SelfLink in multi-project mode", func(t *testing.T) {
+		liveA := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-a", Name: "live-a"}}
+		otherProjA := &gceMig{gceRef: GceRef{Project: "other-project", Zone: "zone-a", Name: "other-proj-a"}}
+		deletedB := &gceMig{gceRef: GceRef{Project: "project", Zone: "zone-b", Name: "deleted-b"}}
+
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				liveA.GceRef():      liveA,
+				otherProjA.GceRef(): otherProjA,
+				deletedB.GceRef():   deletedB,
+			}).
+			WithMigBaseName(map[GceRef]string{
+				liveA.GceRef():      "live-a-base",
+				otherProjA.GceRef(): "other-proj-base",
+				deletedB.GceRef():   "deleted-b-base",
+			})
+
+		client := &mockAutoscalingGceClient{
+			fetchMigs: func(zone string) ([]*gce.InstanceGroupManager, error) {
+				if zone == "zone-a" {
+					return []*gce.InstanceGroupManager{{
+						Name:             liveA.GceRef().Name,
+						BaseInstanceName: "live-a-base",
+						SelfLink:         "malformed-self-link-without-project",
+					}}, nil
+				}
+				return []*gce.InstanceGroupManager{}, nil
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, true).(*cachingMigInfoProvider)
+		assert.NoError(t, provider.fillMigInfoCache(ctx))
+
+		// Zone A had a SelfLink parse error so otherProjA is NOT evicted.
+		_, found := cache.GetMigBasename(otherProjA.GceRef())
+		assert.True(t, found)
+		// Zone B listed cleanly so deletedB IS evicted.
+		_, found = cache.GetMigBasename(deletedB.GceRef())
+		assert.False(t, found)
+	})
+
+	t.Run("fillMigInstances 404 evicts basename without reopening fallback gate", func(t *testing.T) {
+		deletedRef := GceRef{Project: "project", Zone: "us-test1", Name: "deleted-mig"}
+		deletedMig := &gceMig{gceRef: deletedRef}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{deletedRef: deletedMig}).
+			WithMigBaseName(map[GceRef]string{deletedRef: "deleted-base"})
+
+		fetchInstancesCalls := 0
+		fetchMigCalls := 0
+		err404 := &googleapi.Error{Code: http.StatusNotFound, Message: "not found"}
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(GceRef) (*gce.InstanceGroupManager, error) {
+				fetchMigCalls++
+				return nil, caerrors.NewAutoscalerError(caerrors.NodeGroupDoesNotExistError, "not found")
+			},
+			fetchMigInstances: func(GceRef) ([]GceInstance, error) {
+				fetchInstancesCalls++
+				return nil, err404
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+		// First lookup hits stale basename, gets 404 from FetchMigInstances, and evicts basename.
+		got, err := provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "deleted-base-aaaa"})
+		assert.ErrorIs(t, err, err404)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, fetchInstancesCalls)
+		_, found := cache.GetMigBasename(deletedRef)
+		assert.False(t, found)
+
+		// Subsequent stale-node lookups in the same loop return (nil, nil) with 0 GCE calls.
+		got, err = provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "deleted-base-bbbb"})
+		assert.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, fetchInstancesCalls)
+		assert.Equal(t, 0, fetchMigCalls)
+	})
+
+	t.Run("fillSingleMigInfo NodeGroupDoesNotExistError evicts basename without reopening gate", func(t *testing.T) {
+		deletedRef := GceRef{Project: "project", Zone: "us-test1", Name: "deleted-mig"}
+		deletedMig := &gceMig{gceRef: deletedRef}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{deletedRef: deletedMig}).
+			WithMigBaseName(map[GceRef]string{deletedRef: "deleted-base"})
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+
+		errNotFound := caerrors.NewAutoscalerError(caerrors.NodeGroupDoesNotExistError, "not found")
+		client := &mockAutoscalingGceClient{
+			fetchMig: func(GceRef) (*gce.InstanceGroupManager, error) {
+				return nil, errNotFound
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+		err := provider.RefreshMigInfo(ctx, deletedRef)
+		assert.ErrorIs(t, err, errNotFound)
+		_, found := cache.GetMigBasename(deletedRef)
+		assert.False(t, found)
+		assert.Empty(t, cache.GetMigsByBasename("project", "us-test1", "deleted-base"))
+		assert.False(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+	})
+
+	t.Run("transient non-404 errors preserve cached basenames in fillMigInstances and fillSingleMigInfo", func(t *testing.T) {
+		migRef := GceRef{Project: "project", Zone: "us-test1", Name: "live-mig"}
+		mig := &gceMig{gceRef: migRef}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{migRef: mig}).
+			WithMigBaseName(map[GceRef]string{migRef: "live-base"})
+
+		err500 := &googleapi.Error{Code: http.StatusInternalServerError, Message: "backend error"}
+		client := &mockAutoscalingGceClient{
+			fetchMig: func(GceRef) (*gce.InstanceGroupManager, error) {
+				return nil, err500
+			},
+			fetchMigInstances: func(GceRef) ([]GceInstance, error) {
+				return nil, err500
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+		_, err := provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "live-base-1234"})
+		assert.ErrorIs(t, err, err500)
+		base, found := cache.GetMigBasename(migRef)
+		assert.True(t, found)
+		assert.Equal(t, "live-base", base)
+		assert.Equal(t, []GceRef{migRef}, cache.GetMigsByBasename("project", "us-test1", "live-base"))
+
+		err = provider.RefreshMigInfo(ctx, migRef)
+		assert.ErrorIs(t, err, err500)
+		base, found = cache.GetMigBasename(migRef)
+		assert.True(t, found)
+		assert.Equal(t, "live-base", base)
+		assert.Equal(t, []GceRef{migRef}, cache.GetMigsByBasename("project", "us-test1", "live-base"))
+	})
+
+	t.Run("RegenerateMigInstancesCache with bulk listing evicts absent MIG basenames and resets gate", func(t *testing.T) {
+		liveRef := GceRef{Project: "project", Zone: "us-test1", Name: "live-mig"}
+		deletedRef := GceRef{Project: "project", Zone: "us-test1", Name: "deleted-mig"}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				liveRef:    &gceMig{gceRef: liveRef},
+				deletedRef: &gceMig{gceRef: deletedRef},
+			}).
+			WithMigBaseName(map[GceRef]string{
+				liveRef:    "live-base",
+				deletedRef: "deleted-base",
+			})
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+
+		client := &mockAutoscalingGceClient{
+			fetchMigs: func(string) ([]*gce.InstanceGroupManager, error) {
+				return []*gce.InstanceGroupManager{{
+					Name:             liveRef.Name,
+					BaseInstanceName: "live-base",
+				}}, nil
+			},
+			fetchAllInstances: func(project, zone, filter string) ([]GceInstance, error) {
+				return nil, nil
+			},
+			fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+				return nil, nil
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, true, false)
+
+		assert.NoError(t, provider.RegenerateMigInstancesCache(ctx))
+		_, found := cache.GetMigBasename(liveRef)
+		assert.True(t, found)
+		_, found = cache.GetMigBasename(deletedRef)
+		assert.False(t, found)
+		assert.Empty(t, cache.GetMigsByBasename("project", "us-test1", "deleted-base"))
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+	})
+}
+
+func TestIsNotFoundError(t *testing.T) {
+	testCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "generic error",
+			err:  fmt.Errorf("something failed"),
+			want: false,
+		},
+		{
+			name: "direct HTTP 404 googleapi error",
+			err:  &googleapi.Error{Code: http.StatusNotFound, Message: "not found"},
+			want: true,
+		},
+		{
+			name: "wrapped HTTP 404 googleapi error",
+			err:  fmt.Errorf("fetch failed: %w", &googleapi.Error{Code: http.StatusNotFound, Message: "not found"}),
+			want: true,
+		},
+		{
+			name: "non-404 googleapi error",
+			err:  &googleapi.Error{Code: http.StatusInternalServerError, Message: "internal error"},
+			want: false,
+		},
+		{
+			name: "rate limit googleapi error",
+			err:  errRateLimited,
+			want: false,
+		},
+		{
+			name: "direct NodeGroupDoesNotExistError",
+			err:  caerrors.NewAutoscalerError(caerrors.NodeGroupDoesNotExistError, "missing"),
+			want: true,
+		},
+		{
+			name: "wrapped NodeGroupDoesNotExistError",
+			err:  fmt.Errorf("wrapped: %w", caerrors.NewAutoscalerError(caerrors.NodeGroupDoesNotExistError, "missing")),
+			want: true,
+		},
+		{
+			name: "other AutoscalerError type",
+			err:  caerrors.NewAutoscalerError(caerrors.CloudProviderError, "other error"),
+			want: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isNotFoundError(tc.err))
+		})
+	}
+}
+
+func TestShorterCachedBasenameDoesNotShadowUncachedLongerBasename(t *testing.T) {
+	ctx := context.Background()
+	migShortRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-short"}
+	migLongRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-long"}
+	migShort := &gceMig{gceRef: migShortRef}
+	migLong := &gceMig{gceRef: migLongRef}
+
+	instLong := GceInstance{
+		Instance: cloudprovider.Instance{Id: "gce://project/us-test1/pool-gpu-abcd"},
+		Igm:      migLongRef,
+	}
+	instLongRef, err := GceRefFromProviderId(instLong.Id)
+	assert.NoError(t, err)
+
+	cache := NewGceCache().
+		WithMigs(map[GceRef]Mig{migShortRef: migShort}).
+		WithMigBaseName(map[GceRef]string{migShortRef: "pool"}).
+		WithMigInfoCacheWarm()
+
+	// Close the fallback gate as in steady state before registering the new MIG.
+	assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+
+	fetchMigCalls := 0
+	client := &mockAutoscalingGceClient{
+		fetchMigs: fetchMigsConst(nil),
+		fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+			fetchMigCalls++
+			if ref == migLongRef {
+				return &gce.InstanceGroupManager{Name: migLongRef.Name, BaseInstanceName: "pool-gpu"}, nil
+			}
+			return nil, fmt.Errorf("unexpected FetchMig for %v", ref)
+		},
+		fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+			if ref == migLongRef {
+				return []GceInstance{instLong}, nil
+			}
+			return []GceInstance{}, nil
+		},
+	}
+	provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+	// Registering migLong opens the zone gate; lookup for "pool-gpu-abcd" must populate
+	// migLong BEFORE matching "pool", avoiding shadowing and unknown-MIG poisoning.
+	cache.RegisterMig(ctx, migLong)
+	got, err := provider.GetMigForInstance(ctx, instLongRef)
+	assert.NoError(t, err)
+	assert.Equal(t, migLong, got)
+	assert.False(t, cache.IsMigUnknownForInstance(ctx, instLongRef))
+	assert.Equal(t, 1, fetchMigCalls)
+
+	// Steady-state miss does zero FetchMig calls.
+	got, err = provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "unrelated-node-1234"})
+	assert.NoError(t, err)
+	assert.Nil(t, got)
+	assert.Equal(t, 1, fetchMigCalls)
+}
+
+func TestMigBasenameFallbackReliability(t *testing.T) {
+	t.Run("cancelled context aborts before FetchMig and resets gate", func(t *testing.T) {
+		migShortRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-short"}
+		migLongRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-long"}
+		migShort := &gceMig{gceRef: migShortRef}
+		migLong := &gceMig{gceRef: migLongRef}
+
+		instLong := GceInstance{
+			Instance: cloudprovider.Instance{Id: "gce://project/us-test1/pool-gpu-abcd"},
+			Igm:      migLongRef,
+		}
+		instLongRef, err := GceRefFromProviderId(instLong.Id)
+		assert.NoError(t, err)
+
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{migShortRef: migShort, migLongRef: migLong}).
+			WithMigBaseName(map[GceRef]string{migShortRef: "pool"}).
+			WithMigInfoCacheWarm()
+
+		lister := &filteringMigLister{cache: cache}
+		fetchMigCalls := 0
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+				fetchMigCalls++
+				return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "pool-gpu"}, nil
+			},
+			fetchMigInstances: fetchMigInstancesConst([]GceInstance{instLong}),
+		}
+		provider := NewCachingMigInfoProvider(cache, lister, client, "project", 1, 0, false, false)
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		got, err := provider.GetMigForInstance(cancelledCtx, instLongRef)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, got)
+		assert.Equal(t, 0, fetchMigCalls)
+		assert.Equal(t, 0, lister.handleCalls)
+		assert.False(t, cache.IsMigUnknownForInstance(context.Background(), instLongRef))
+
+		// Gate was reset so a healthy caller succeeds immediately.
+		got, err = provider.GetMigForInstance(context.Background(), instLongRef)
+		assert.NoError(t, err)
+		assert.Equal(t, migLong, got)
+		assert.Equal(t, 1, fetchMigCalls)
+	})
+
+	t.Run("cancellation during final successful FetchMig returns ctx.Err and resets gate", func(t *testing.T) {
+		migRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-only"}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{migRef: &gceMig{gceRef: migRef}}).
+			WithMigInfoCacheWarm()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+				cancel()
+				return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "only-base"}, nil
+			},
+			fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+				t.Errorf("unexpected FetchMigInstances(%v)", ref)
+				return nil, nil
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+		got, err := provider.GetMigForInstance(ctx, GceRef{Project: "project", Zone: "us-test1", Name: "only-base-1234"})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, got)
+		// Basename was still cached, and gate was reset due to cancellation.
+		base, found := cache.GetMigBasename(migRef)
+		assert.True(t, found)
+		assert.Equal(t, "only-base", base)
+		assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+	})
+
+	t.Run("mid-fallback context cancellation stops remaining MIGs and resets gate", func(t *testing.T) {
+		for _, firstCallSucceeds := range []bool{false, true} {
+			name := "cancel on failed first FetchMig"
+			if firstCallSucceeds {
+				name = "cancel after succeeded first FetchMig before second"
+			}
+			t.Run(name, func(t *testing.T) {
+				migARef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-a"}
+				migBRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-b"}
+				migA := &gceMig{gceRef: migARef}
+				migB := &gceMig{gceRef: migBRef}
+				cache := NewGceCache().WithMigs(map[GceRef]Mig{migARef: migA, migBRef: migB})
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				fetchMigCalls := 0
+				client := &mockAutoscalingGceClient{
+					fetchMigs: fetchMigsConst(nil),
+					fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+						fetchMigCalls++
+						if fetchMigCalls == 1 {
+							cancel()
+							if firstCallSucceeds {
+								return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "pool"}, nil
+							}
+							return nil, context.Canceled
+						}
+						return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "pool-gpu"}, nil
+					},
+				}
+				provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+				instRef := GceRef{Project: "project", Zone: "us-test1", Name: "pool-gpu-1234"}
+				got, err := provider.GetMigForInstance(ctx, instRef)
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Nil(t, got)
+				assert.Equal(t, 1, fetchMigCalls, "should stop immediately after ctx cancellation without fetching second MIG")
+				assert.False(t, cache.IsMigUnknownForInstance(context.Background(), instRef))
+
+				// Next healthy caller retries because gate was reset.
+				assert.True(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+			})
+		}
+	})
+
+	t.Run("mid-fallback rate limit records zone error and short-circuits remaining MIGs", func(t *testing.T) {
+		migARef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-a"}
+		migBRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-b"}
+		migCRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-c"}
+		cache := NewGceCache().WithMigs(map[GceRef]Mig{
+			migARef: &gceMig{gceRef: migARef},
+			migBRef: &gceMig{gceRef: migBRef},
+			migCRef: &gceMig{gceRef: migCRef},
+		})
+
+		lister := &filteringMigLister{cache: cache}
+		fetchMigCalls := 0
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(GceRef) (*gce.InstanceGroupManager, error) {
+				fetchMigCalls++
+				return nil, errRateLimited
+			},
+		}
+		provider := NewCachingMigInfoProvider(cache, lister, client, "project", 1, 0, false, false)
+
+		got, err := provider.GetMigForInstance(context.Background(), GceRef{Project: "project", Zone: "us-test1", Name: "unknown-1234"})
+		assert.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, fetchMigCalls, "first rate limit error should stop remaining FetchMig calls in that zone")
+		assert.Equal(t, 1, lister.handleCalls, "rate-limit break must prevent HandleMigIssue on remaining MIGs")
+		assert.ErrorIs(t, cache.GetMigListingError("us-test1"), errRateLimited)
+		assert.False(t, cache.tryStartMigBasenameFallback("project", "us-test1"), "rate-limit break keeps fallback gate closed")
+
+		// Subsequent RefreshMigInfo in the same zone is short-circuited by migListingErrors with 0 FetchMig calls.
+		err = provider.RefreshMigInfo(context.Background(), migBRef)
+		assert.ErrorIs(t, err, errRateLimited)
+		assert.Equal(t, 1, fetchMigCalls)
+	})
+
+	t.Run("same-zone cross-project isolation in populateMissingBasenames and rate-limit recording", func(t *testing.T) {
+		proj1Ref := GceRef{Project: "project1", Zone: "us-test1", Name: "mig-p1"}
+		proj2Ref := GceRef{Project: "project2", Zone: "us-test1", Name: "mig-p2"}
+		proj1Mig := &gceMig{gceRef: proj1Ref}
+		proj2Mig := &gceMig{gceRef: proj2Ref}
+		inst1 := GceInstance{
+			Instance: cloudprovider.Instance{Id: "gce://project1/us-test1/p1-base-1234"},
+			Igm:      proj1Ref,
+		}
+		inst1Ref, err := GceRefFromProviderId(inst1.Id)
+		assert.NoError(t, err)
+
+		cache := NewGceCache().WithMigs(map[GceRef]Mig{
+			proj1Ref: proj1Mig,
+			proj2Ref: proj2Mig,
+		}).WithMigInfoCacheWarm()
+
+		var fetched []GceRef
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+				fetched = append(fetched, ref)
+				if ref == proj2Ref {
+					return nil, errRateLimited
+				}
+				return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "p1-base"}, nil
+			},
+			fetchMigInstances: fetchMigInstancesConst([]GceInstance{inst1}),
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project1", 1, 0, false, true)
+
+		// Lookup in project1 only fetches project1 MIGs and leaves project2's gate untouched.
+		got, err := provider.GetMigForInstance(context.Background(), inst1Ref)
+		assert.NoError(t, err)
+		assert.Equal(t, proj1Mig, got)
+		assert.Equal(t, []GceRef{proj1Ref}, fetched)
+		assert.True(t, cache.tryStartMigBasenameFallback("project2", "us-test1"))
+
+		// Rate limit on foreign project2 in multi-project mode does not poison zone-level migListingErrors for project1.
+		err = provider.RefreshMigInfo(context.Background(), proj2Ref)
+		assert.ErrorIs(t, err, errRateLimited)
+		assert.Nil(t, cache.GetMigListingError("us-test1"))
+
+		// Rate limit on default project1 in multi-project mode DOES record migListingErrors for project1,
+		// short-circuits subsequent project1 fetches, and does NOT short-circuit foreign project2 fetches.
+		fetched = nil
+		client.fetchMig = func(ref GceRef) (*gce.InstanceGroupManager, error) {
+			fetched = append(fetched, ref)
+			if ref == proj1Ref {
+				return nil, errRateLimited
+			}
+			return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "p2-base"}, nil
+		}
+		err = provider.RefreshMigInfo(context.Background(), proj1Ref)
+		assert.ErrorIs(t, err, errRateLimited)
+		assert.ErrorIs(t, cache.GetMigListingError("us-test1"), errRateLimited)
+		// Default project1 IS short-circuited without an extra FetchMig call.
+		err = provider.RefreshMigInfo(context.Background(), proj1Ref)
+		assert.ErrorIs(t, err, errRateLimited)
+		// Foreign project2 is NOT short-circuited by project1's rate limit.
+		err = provider.RefreshMigInfo(context.Background(), proj2Ref)
+		assert.NoError(t, err)
+		assert.Equal(t, []GceRef{proj1Ref, proj2Ref}, fetched)
+	})
+
+	t.Run("incomplete fallback avoids unknown-MIG poisoning across refresh, while 404 still marks unknown", func(t *testing.T) {
+		err500 := &googleapi.Error{Code: http.StatusInternalServerError, Message: "backend error"}
+		err404 := caerrors.NewAutoscalerError(caerrors.NodeGroupDoesNotExistError, "mig not found")
+
+		testCases := []struct {
+			name            string
+			project         string
+			multiProject    bool
+			fetchErr        error
+			wantUnknownMark bool
+			wantRecover     bool
+		}{
+			{
+				name:            "single-project 429",
+				project:         "project1",
+				multiProject:    false,
+				fetchErr:        errRateLimited,
+				wantUnknownMark: false,
+				wantRecover:     true,
+			},
+			{
+				name:            "foreign-project 429 in multi-project mode",
+				project:         "project2",
+				multiProject:    true,
+				fetchErr:        errRateLimited,
+				wantUnknownMark: false,
+				wantRecover:     true,
+			},
+			{
+				name:            "transient 500 error in single-project mode",
+				project:         "project1",
+				multiProject:    false,
+				fetchErr:        err500,
+				wantUnknownMark: false,
+				wantRecover:     true,
+			},
+			{
+				name:            "permanent 404 error allows unknown-MIG marking",
+				project:         "project1",
+				multiProject:    false,
+				fetchErr:        err404,
+				wantUnknownMark: true,
+				wantRecover:     false,
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				migShortRef := GceRef{Project: tc.project, Zone: "us-test1", Name: "mig-short"}
+				migLongRef := GceRef{Project: tc.project, Zone: "us-test1", Name: "mig-long"}
+				migShort := &gceMig{gceRef: migShortRef}
+				migLong := &gceMig{gceRef: migLongRef}
+
+				instLong := GceInstance{
+					Instance: cloudprovider.Instance{Id: fmt.Sprintf("gce://%s/us-test1/pool-gpu-abcd", tc.project)},
+					Igm:      migLongRef,
+				}
+				instLongRef, err := GceRefFromProviderId(instLong.Id)
+				assert.NoError(t, err)
+
+				cache := NewGceCache().
+					WithMigs(map[GceRef]Mig{migShortRef: migShort, migLongRef: migLong}).
+					WithMigBaseName(map[GceRef]string{migShortRef: "pool"}).
+					WithMigInfoCacheWarm()
+
+				failing := true
+				client := &mockAutoscalingGceClient{
+					fetchMigs: fetchMigsConst(nil),
+					fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+						if failing {
+							return nil, tc.fetchErr
+						}
+						return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "pool-gpu"}, nil
+					},
+					fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+						if ref == migLongRef {
+							return []GceInstance{instLong}, nil
+						}
+						return []GceInstance{}, nil
+					},
+				}
+				provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project1", 1, 0, false, tc.multiProject)
+
+				got, err := provider.GetMigForInstance(context.Background(), instLongRef)
+				assert.NoError(t, err)
+				assert.Nil(t, got)
+				assert.Equal(t, tc.wantUnknownMark, cache.IsMigUnknownForInstance(context.Background(), instLongRef))
+
+				// Repeat lookup in same loop hits non-empty instances cache branch.
+				got, err = provider.GetMigForInstance(context.Background(), instLongRef)
+				assert.NoError(t, err)
+				assert.Nil(t, got)
+				assert.Equal(t, tc.wantUnknownMark, cache.IsMigUnknownForInstance(context.Background(), instLongRef))
+
+				if tc.wantRecover {
+					failing = false
+					cache.InvalidateAllMigInstances(context.Background())
+					cache.InvalidateMigListingErrors()
+					got, err = provider.GetMigForInstance(context.Background(), instLongRef)
+					assert.NoError(t, err)
+					assert.Equal(t, migLong, got)
+				}
+			})
+		}
+	})
+
+	t.Run("cold-cache FetchAllMigs rate limit breaks fallback with zero FetchMig calls and no unknown poisoning", func(t *testing.T) {
+		migShortRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-short"}
+		migLongRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-long"}
+		migExtraRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-extra"}
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				migShortRef: &gceMig{gceRef: migShortRef},
+				migLongRef:  &gceMig{gceRef: migLongRef},
+				migExtraRef: &gceMig{gceRef: migExtraRef},
+			}).
+			WithMigBaseName(map[GceRef]string{migShortRef: "pool"})
+
+		lister := &filteringMigLister{cache: cache}
+		fetchMigsCalls := 0
+		fetchMigCalls := 0
+		client := &mockAutoscalingGceClient{
+			fetchMigs: func(string) ([]*gce.InstanceGroupManager, error) {
+				fetchMigsCalls++
+				return nil, errRateLimited
+			},
+			fetchMig: func(GceRef) (*gce.InstanceGroupManager, error) {
+				fetchMigCalls++
+				return nil, fmt.Errorf("unexpected FetchMig when zone listing already rate-limited")
+			},
+			fetchMigInstances: fetchMigInstancesConst([]GceInstance{}),
+		}
+		provider := NewCachingMigInfoProvider(cache, lister, client, "project", 1, 0, false, false)
+
+		instRef := GceRef{Project: "project", Zone: "us-test1", Name: "pool-gpu-1234"}
+		got, err := provider.GetMigForInstance(context.Background(), instRef)
+		assert.NoError(t, err)
+		assert.Nil(t, got)
+		assert.Equal(t, 1, fetchMigsCalls)
+		assert.Equal(t, 0, fetchMigCalls)
+		assert.Equal(t, 1, lister.handleCalls)
+		assert.False(t, cache.IsMigUnknownForInstance(context.Background(), instRef))
+		assert.False(t, cache.tryStartMigBasenameFallback("project", "us-test1"))
+		base, found := cache.GetMigBasename(migShortRef)
+		assert.True(t, found)
+		assert.Equal(t, "pool", base)
+	})
+
+	t.Run("degraded zone does not block healthy zone lookup", func(t *testing.T) {
+		degradedRef := GceRef{Project: "project", Zone: "zone-bad", Name: "mig-bad"}
+		healthyRef := GceRef{Project: "project", Zone: "zone-good", Name: "mig-good"}
+		healthyMig := &gceMig{gceRef: healthyRef}
+		instGood := GceInstance{
+			Instance: cloudprovider.Instance{Id: "gce://project/zone-good/good-base-1234"},
+			Igm:      healthyRef,
+		}
+		instGoodRef, err := GceRefFromProviderId(instGood.Id)
+		assert.NoError(t, err)
+
+		cache := NewGceCache().
+			WithMigs(map[GceRef]Mig{
+				degradedRef: &gceMig{gceRef: degradedRef},
+				healthyRef:  healthyMig,
+			}).
+			WithMigInfoCacheWarm()
+		cache.SetMigListingError("zone-bad", errRateLimited)
+
+		var fetched []GceRef
+		client := &mockAutoscalingGceClient{
+			fetchMigs: fetchMigsConst(nil),
+			fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+				fetched = append(fetched, ref)
+				if ref == healthyRef {
+					return &gce.InstanceGroupManager{Name: ref.Name, BaseInstanceName: "good-base"}, nil
+				}
+				return nil, fmt.Errorf("unexpected FetchMig for degraded zone %v", ref)
+			},
+			fetchMigInstances: fetchMigInstancesConst([]GceInstance{instGood}),
+		}
+		provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 1, 0, false, false)
+
+		got, err := provider.GetMigForInstance(context.Background(), instGoodRef)
+		assert.NoError(t, err)
+		assert.Equal(t, healthyMig, got)
+		assert.Equal(t, []GceRef{healthyRef}, fetched)
+	})
+}
+
+func TestMigInfoProviderConcurrency(t *testing.T) {
+	ctx := context.Background()
+	migARef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-a"}
+	migBRef := GceRef{Project: "project", Zone: "us-test1", Name: "mig-b"}
+	migA := &gceMig{gceRef: migARef}
+	migB := &gceMig{gceRef: migBRef}
+	instA := GceInstance{
+		Instance: cloudprovider.Instance{Id: "gce://project/us-test1/base-a-1234"},
+		Igm:      migARef,
+	}
+	instARef, err := GceRefFromProviderId(instA.Id)
+	assert.NoError(t, err)
+
+	igmA := &gce.InstanceGroupManager{
+		Name:             migARef.Name,
+		BaseInstanceName: "base-a",
+		TargetSize:       1,
+		Status:           &gce.InstanceGroupManagerStatus{IsStable: true},
+		CurrentActions:   &gce.InstanceGroupManagerActionsSummary{},
+	}
+	igmB := &gce.InstanceGroupManager{
+		Name:             migBRef.Name,
+		BaseInstanceName: "base-b",
+		Status:           &gce.InstanceGroupManagerStatus{IsStable: true},
+		CurrentActions:   &gce.InstanceGroupManagerActionsSummary{},
+	}
+
+	cache := NewGceCache().WithMigs(map[GceRef]Mig{migARef: migA, migBRef: migB})
+	client := &mockAutoscalingGceClient{
+		fetchMigs: func(zone string) ([]*gce.InstanceGroupManager, error) {
+			return []*gce.InstanceGroupManager{igmA, igmB}, nil
+		},
+		fetchMig: func(ref GceRef) (*gce.InstanceGroupManager, error) {
+			if ref == migARef {
+				return igmA, nil
+			}
+			return igmB, nil
+		},
+		fetchMigInstances: func(ref GceRef) ([]GceInstance, error) {
+			if ref == migARef {
+				return []GceInstance{instA}, nil
+			}
+			return nil, nil
+		},
+		fetchAllInstances: func(project, zone, filter string) ([]GceInstance, error) {
+			return []GceInstance{instA}, nil
+		},
+	}
+	provider := NewCachingMigInfoProvider(cache, NewMigLister(cache), client, "project", 2, 0, true, false)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				switch id % 4 {
+				case 0:
+					_, _ = provider.GetMigForInstance(ctx, instARef)
+				case 1:
+					_ = provider.RegenerateMigInstancesCache(ctx)
+				case 2:
+					_, _ = provider.GetMigBasename(ctx, migARef)
+					_ = provider.RefreshMigInfo(ctx, migBRef)
+				case 3:
+					cache.UnregisterMig(ctx, migB)
+					cache.RegisterMig(ctx, migB)
+					cache.DropMigBasenamesForUnregisteredMigs()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }
