@@ -109,7 +109,7 @@ Precedence: user-supplied tls.caCert/cert/key, then the existing Secret (lookup)
 {{- $tls := .Values.admissionController.tls -}}
 {{- if not (hasKey $tls "_data") -}}
   {{- $svc := .Values.admissionController.service.name -}}
-  {{- $ns := .Release.Namespace -}}
+  {{- $ns := include "common.names.namespace" . -}}
   {{- $data := dict -}}
   {{- if and $tls.caCert $tls.cert $tls.key -}}
     {{- $data = dict "ca" ($tls.caCert | b64enc) "cert" ($tls.cert | b64enc) "key" ($tls.key | b64enc) -}}
@@ -167,7 +167,7 @@ false
 
 
 {{/*
-Create the name of the namespace to use
+Namespace for namespaced resources. namespaceOverride wins over the release namespace.
 */}}
 {{- define "common.names.namespace" -}}
 {{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" -}}
