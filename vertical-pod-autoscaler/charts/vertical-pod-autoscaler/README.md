@@ -314,6 +314,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | admissionController.serviceAccount.annotations | object | `{}` |  |
 | admissionController.serviceAccount.create | bool | `true` |  |
 | admissionController.serviceAccount.labels | object | `{}` |  |
+| admissionController.serviceAccount.name | string | `""` |  |
 | admissionController.startupProbe | object | `{}` | Startup probe for the Admission Controller container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
 | admissionController.strategy | object | `{}` |  |
 | admissionController.tls.caCert | string | `""` | Optional PEM CA certificate. If caCert, cert and key are all set, they are used instead of generating a certificate. |
@@ -387,6 +388,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | recommender.serviceAccount.annotations | object | `{}` |  |
 | recommender.serviceAccount.create | bool | `true` |  |
 | recommender.serviceAccount.labels | object | `{}` |  |
+| recommender.serviceAccount.name | string | `""` |  |
 | recommender.startupProbe | object | `{}` | Startup probe for the Recommender container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
 | recommender.strategy | object | `{}` |  |
 | recommender.tolerations | list | `[]` |  |
@@ -426,6 +428,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | updater.serviceAccount.annotations | object | `{}` |  |
 | updater.serviceAccount.create | bool | `true` |  |
 | updater.serviceAccount.labels | object | `{}` |  |
+| updater.serviceAccount.name | string | `""` |  |
 | updater.startupProbe | object | `{}` | Startup probe for the Updater container. Disabled by default. Liveness and readiness probes do not run until the startup probe succeeds. |
 | updater.strategy | object | `{}` |  |
 | updater.tolerations | list | `[]` |  |
