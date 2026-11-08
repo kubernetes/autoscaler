@@ -29,7 +29,7 @@ webhooks:
     {{- end }}
     service:
       name: {{ .Values.admissionController.service.name }}
-      namespace: {{ include "common.names.namespace" . }}
+      namespace: {{ include "common.names.namespace" . | quote }}
       port: 443
   failurePolicy: {{ .Values.admissionController.mutatingWebhookConfiguration.failurePolicy }}
   matchPolicy: Equivalent
