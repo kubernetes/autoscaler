@@ -27,28 +27,99 @@ import (
 )
 
 func TestVerticalPodAutoscalerBuilderCopies(t *testing.T) {
-	base := VerticalPodAutoscaler().WithContainer("container").WithUpdateMode(vpa_types.UpdateModeRecreate)
+	testCases := []struct {
+		name   string
+		mutate func(VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder
+		check  func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler)
+	}{
+		{
+			name: "WithMinAllowed",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithMinAllowed("container", "1", "1Gi")
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Nil(t, vpa.Spec.ResourcePolicy.ContainerPolicies[0].MinAllowed)
+			},
+		},
+		{
+			name: "WithMaxAllowed",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithMaxAllowed("container", "2", "2Gi")
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Nil(t, vpa.Spec.ResourcePolicy.ContainerPolicies[0].MaxAllowed)
+			},
+		},
+		{
+			name: "WithControlledValues",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithControlledValues("container", vpa_types.ContainerControlledValuesRequestsOnly)
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Nil(t, vpa.Spec.ResourcePolicy.ContainerPolicies[0].ControlledValues)
+			},
+		},
+		{
+			name: "WithScalingMode",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithScalingMode("container", vpa_types.ContainerScalingModeOff)
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Equal(t, vpa_types.ContainerScalingModeAuto, *vpa.Spec.ResourcePolicy.ContainerPolicies[0].Mode)
+			},
+		},
+		{
+			name: "WithContainerCPUStartupBoost",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithContainerCPUStartupBoost("container", vpa_types.FactorStartupBoostType, new(int32(2)), nil, 10)
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Nil(t, vpa.Spec.ResourcePolicy.ContainerPolicies[0].StartupBoost)
+			},
+		},
+		{
+			name: "WithUpdateMode",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithUpdateMode(vpa_types.UpdateModeOff)
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Equal(t, vpa_types.UpdateModeRecreate, *vpa.Spec.UpdatePolicy.UpdateMode)
+			},
+		},
+		{
+			name: "WithMinReplicas",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.WithMinReplicas(new(int32(2)))
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Nil(t, vpa.Spec.UpdatePolicy.MinReplicas)
+			},
+		},
+		{
+			name: "AppendCondition",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.AppendCondition(vpa_types.RecommendationProvided, corev1.ConditionTrue, "", "", time.Now())
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Empty(t, vpa.Status.Conditions)
+			},
+		},
+		{
+			name: "AppendRecommendation",
+			mutate: func(b VerticalPodAutoscalerBuilder) VerticalPodAutoscalerBuilder {
+				return b.AppendRecommendation(vpa_types.RecommendedContainerResources{ContainerName: "other"})
+			},
+			check: func(t *testing.T, vpa *vpa_types.VerticalPodAutoscaler) {
+				assert.Empty(t, vpa.Status.Recommendation.ContainerRecommendations)
+			},
+		},
+	}
 
-	_ = base.
-		WithMinAllowed("container", "1", "1Gi").
-		WithMaxAllowed("container", "2", "2Gi").
-		WithControlledValues("container", vpa_types.ContainerControlledValuesRequestsOnly).
-		WithScalingMode("container", vpa_types.ContainerScalingModeOff).
-		WithContainerCPUStartupBoost("container", vpa_types.FactorStartupBoostType, new(int32(2)), nil, 10).
-		WithUpdateMode(vpa_types.UpdateModeOff).
-		WithMinReplicas(new(int32(2))).
-		AppendCondition(vpa_types.RecommendationProvided, corev1.ConditionTrue, "", "", time.Now()).
-		AppendRecommendation(vpa_types.RecommendedContainerResources{ContainerName: "other"})
-
-	vpa := base.Get()
-	policy := vpa.Spec.ResourcePolicy.ContainerPolicies[0]
-	assert.Nil(t, policy.MinAllowed)
-	assert.Nil(t, policy.MaxAllowed)
-	assert.Nil(t, policy.ControlledValues)
-	assert.Equal(t, vpa_types.ContainerScalingModeAuto, *policy.Mode)
-	assert.Nil(t, policy.StartupBoost)
-	assert.Equal(t, vpa_types.UpdateModeRecreate, *vpa.Spec.UpdatePolicy.UpdateMode)
-	assert.Nil(t, vpa.Spec.UpdatePolicy.MinReplicas)
-	assert.Empty(t, vpa.Status.Conditions)
-	assert.Empty(t, vpa.Status.Recommendation.ContainerRecommendations)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := VerticalPodAutoscaler().WithContainer("container").WithUpdateMode(vpa_types.UpdateModeRecreate)
+			_ = tc.mutate(base).Get()
+			tc.check(t, base.Get())
+		})
+	}
 }
