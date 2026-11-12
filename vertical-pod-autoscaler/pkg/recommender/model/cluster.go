@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -304,7 +305,14 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 
 	vpa, vpaExists := cluster.vpas[vpaID]
 	var preservedInitialState ContainerNameToAggregateStateMap
-	if vpaExists && selectorsDiffer(vpa.PodSelector, selector) {
+	if vpaExists && targetRefChanged(vpa.TargetRef, apiObject.Spec.TargetRef) {
+		// A new target has different pods, so drop the old selector and history.
+		if err := cluster.DeleteVpa(vpaID); err != nil {
+			return err
+		}
+		vpaExists = false
+		vpa = nil
+	} else if vpaExists && selectorsDiffer(vpa.PodSelector, selector) {
 		// A target resolution failure gives labels.Nothing(), so keep the previous selector.
 		if isEmptySelector(selector) && !isEmptySelector(vpa.PodSelector) {
 			selector = vpa.PodSelector
@@ -350,7 +358,17 @@ func isEmptySelector(s labels.Selector) bool {
 // selectorsDiffer compares selectors by String(), but also tells Nothing()
 // and Everything() apart.
 func selectorsDiffer(a, b labels.Selector) bool {
-	return isEmptySelector(a) != isEmptySelector(b) || a.String() != b.String()
+	aEmpty, bEmpty := isEmptySelector(a), isEmptySelector(b)
+	if aEmpty || bEmpty {
+		return aEmpty != bEmpty
+	}
+	return a.String() != b.String()
+}
+
+// targetRefChanged reports whether a VPA that already had a target now
+// points at a different one.
+func targetRefChanged(old, updated *autoscalingv1.CrossVersionObjectReference) bool {
+	return old != nil && (updated == nil || *old != *updated)
 }
 
 // DeleteVpa removes a VPA with the given ID from the clusterState.
