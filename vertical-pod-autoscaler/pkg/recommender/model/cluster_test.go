@@ -530,6 +530,48 @@ func TestAddOrUpdateVpaSelectorNothingToEverything(t *testing.T) {
 	assert.True(t, cluster.VPAs()[testVpaID].PodSelector.Empty())
 }
 
+func TestAddOrUpdateVpaTargetRefChangeDropsState(t *testing.T) {
+	otherTargetRef := &autoscalingv1.CrossVersionObjectReference{Kind: "kind-1", Name: "name-2", APIVersion: "apiVersion-1"}
+	labelSelector, _ := metav1.ParseToLabelSelector(testSelectorStr)
+	parsedSelector, _ := metav1.LabelSelectorAsSelector(labelSelector)
+
+	for _, tc := range []struct {
+		name     string
+		selector labels.Selector
+	}{
+		{name: "same selector", selector: parsedSelector},
+		{name: "new target not resolvable", selector: labels.Nothing()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := NewClusterState(testGcPeriod)
+			vpa := addTestVpa(cluster)
+			vpa.ContainersInitialAggregateState[testContainerID.ContainerName] = NewAggregateContainerState()
+
+			apiObject := test.VerticalPodAutoscaler().WithNamespace(testVpaID.Namespace).
+				WithName(testVpaID.VpaName).WithContainer(testContainerID.ContainerName).
+				WithAnnotations(testAnnotations).WithTargetRef(otherTargetRef).Get()
+			assert.NoError(t, cluster.AddOrUpdateVpa(apiObject, tc.selector))
+
+			stored := cluster.VPAs()[testVpaID]
+			assert.Equal(t, otherTargetRef, stored.TargetRef)
+			assert.Equal(t, tc.selector.String(), stored.PodSelector.String())
+			assert.Equal(t, isEmptySelector(tc.selector), isEmptySelector(stored.PodSelector))
+			assert.Empty(t, stored.ContainersInitialAggregateState)
+		})
+	}
+}
+
+func TestSelectorsDiffer(t *testing.T) {
+	realSelector, err := labels.Parse(testSelectorStr)
+	assert.NoError(t, err)
+
+	assert.False(t, selectorsDiffer(nil, labels.Nothing()))
+	assert.False(t, selectorsDiffer(labels.Nothing(), nil))
+	assert.True(t, selectorsDiffer(nil, realSelector))
+	assert.True(t, selectorsDiffer(labels.Nothing(), labels.Everything()))
+	assert.False(t, selectorsDiffer(realSelector, realSelector))
+}
+
 func TestIsEmptySelector(t *testing.T) {
 	assert.True(t, isEmptySelector(nil))
 	assert.True(t, isEmptySelector(labels.Nothing()))
