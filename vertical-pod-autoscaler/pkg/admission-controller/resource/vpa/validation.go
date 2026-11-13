@@ -32,11 +32,12 @@ const maxInitialDelaySeconds = 7776000
 
 // VPAValidationOptions contains the different settings for VPA validation
 type VPAValidationOptions struct {
-	IsVPACreate          bool
-	AllowCPUStartupBoost bool
-	AllowPerVPAConfig    bool
-	AllowInPlace         bool
-	AllowInitialDelay    bool
+	IsVPACreate                        bool
+	AllowCPUStartupBoost               bool
+	AllowPerVPAConfig                  bool
+	AllowInPlace                       bool
+	AllowInitialDelay                  bool
+	AllowEvictionRequirementOOMScaleUp bool
 	// ExistingControlledResources contains the controlled resources already
 	// present in the old VPA object, which stay allowed on update even if
 	// they wouldn't be accepted on create.
@@ -45,12 +46,13 @@ type VPAValidationOptions struct {
 
 func getValidationOptionsForVPA(oldObj *vpa_types.VerticalPodAutoscaler) VPAValidationOptions {
 	opts := VPAValidationOptions{
-		IsVPACreate:                 oldObj == nil,
-		AllowCPUStartupBoost:        allowCPUBoost(oldObj),
-		AllowPerVPAConfig:           allowPerVPAConfig(oldObj),
-		AllowInPlace:                allowInPlace(oldObj),
-		AllowInitialDelay:           allowInitialDelay(oldObj),
-		ExistingControlledResources: existingControlledResources(oldObj),
+		IsVPACreate:                        oldObj == nil,
+		AllowCPUStartupBoost:               allowCPUBoost(oldObj),
+		AllowPerVPAConfig:                  allowPerVPAConfig(oldObj),
+		AllowInPlace:                       allowInPlace(oldObj),
+		AllowInitialDelay:                  allowInitialDelay(oldObj),
+		AllowEvictionRequirementOOMScaleUp: allowEvictionRequirementOOMScaleUp(oldObj),
+		ExistingControlledResources:        existingControlledResources(oldObj),
 	}
 
 	return opts
@@ -143,6 +145,24 @@ func allowInitialDelay(oldObj *vpa_types.VerticalPodAutoscaler) bool {
 	return oldObj != nil && oldObj.Spec.UpdatePolicy != nil && oldObj.Spec.UpdatePolicy.InitialDelaySeconds != nil
 }
 
+func allowEvictionRequirementOOMScaleUp(oldObj *vpa_types.VerticalPodAutoscaler) bool {
+	if features.Enabled(features.EvictionRequirementOOMScaleUp) {
+		return true
+	}
+
+	if oldObj == nil || oldObj.Spec.UpdatePolicy == nil {
+		return false
+	}
+
+	for _, req := range oldObj.Spec.UpdatePolicy.EvictionRequirements {
+		if req != nil && req.ChangeRequirement == vpa_types.TargetHigherThanRequestsAndOOM {
+			return true
+		}
+	}
+
+	return false
+}
+
 func validateVPA(vpa *vpa_types.VerticalPodAutoscaler, opts VPAValidationOptions) ([]string, field.ErrorList) {
 	return validateVPASpec(&vpa.Spec, field.NewPath("spec"), opts)
 }
@@ -217,6 +237,12 @@ func validateVPASpecUpdatePolicy(updatePolicy *vpa_types.PodUpdatePolicy, fldPat
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("initialDelaySeconds"), fmt.Sprintf("not supported when feature flag %s is disabled", features.VPAInitialDelay)))
 		} else if *delay < 1 || *delay > maxInitialDelaySeconds {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("initialDelaySeconds"), *delay, fmt.Sprintf("must be between 1 and %d", maxInitialDelaySeconds)))
+		}
+	}
+
+	for i, req := range updatePolicy.EvictionRequirements {
+		if req != nil && req.ChangeRequirement == vpa_types.TargetHigherThanRequestsAndOOM && !opts.AllowEvictionRequirementOOMScaleUp {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("evictionRequirements").Index(i).Child("changeRequirement"), fmt.Sprintf("in order to use ChangeRequirement %s, you must enable feature gate %s in the admission-controller args", vpa_types.TargetHigherThanRequestsAndOOM, features.EvictionRequirementOOMScaleUp)))
 		}
 	}
 
