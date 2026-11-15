@@ -20,6 +20,7 @@ package common
 
 import (
 	"flag"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -59,9 +60,21 @@ func InitCommonFlags() *CommonFlags {
 	return cf
 }
 
+// IgnoredNamespaces returns the list of namespaces to ignore when searching for
+// VPA objects. Returns an empty list if no namespaces are to be ignored.
+func (cf *CommonFlags) IgnoredNamespaces() []string {
+	var namespaces []string
+	for ns := range strings.SplitSeq(cf.IgnoredVpaObjectNamespaces, ",") {
+		if ns = strings.TrimSpace(ns); ns != "" {
+			namespaces = append(namespaces, ns)
+		}
+	}
+	return namespaces
+}
+
 // ValidateCommonConfig performs validation of the common flags
 func ValidateCommonConfig(config *CommonFlags) {
-	if len(config.VpaObjectNamespace) > 0 && len(config.IgnoredVpaObjectNamespaces) > 0 {
+	if len(config.VpaObjectNamespace) > 0 && len(config.IgnoredNamespaces()) > 0 {
 		klog.ErrorS(nil, "--vpa-object-namespace and --ignored-vpa-object-namespaces are mutually exclusive and can't be set together.")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
