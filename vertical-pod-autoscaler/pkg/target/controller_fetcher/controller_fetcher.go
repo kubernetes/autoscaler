@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
@@ -56,6 +57,8 @@ const (
 
 const (
 	discoveryResetPeriod time.Duration = 5 * time.Minute
+	// Bound repeated reads for absent owners without hiding informer arrivals.
+	wellKnownControllerNotFoundTTL = 30 * time.Second
 )
 
 // ErrNodeInvalidOwner is thrown when a Pod is owned by a Node.
@@ -83,11 +86,12 @@ type ControllerFetcher interface {
 }
 
 type controllerFetcher struct {
-	kubeClient                   kube_client.Interface
-	scaleNamespacer              scale.ScalesGetter
-	mapper                       apimeta.RESTMapper
-	informersMap                 map[wellKnownController]cache.SharedIndexInformer
-	scaleSubresourceCacheStorage controllerCacheStorage
+	kubeClient                       kube_client.Interface
+	scaleNamespacer                  scale.ScalesGetter
+	mapper                           apimeta.RESTMapper
+	informersMap                     map[wellKnownController]cache.SharedIndexInformer
+	scaleSubresourceCacheStorage     controllerCacheStorage
+	wellKnownControllerNotFoundCache *utilcache.LRUExpireCache
 }
 
 func (f *controllerFetcher) periodicallyRefreshCache(ctx context.Context, period time.Duration) {
@@ -139,11 +143,12 @@ func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface,
 
 	scaleNamespacer := scale.New(restClient, mapper, dynamic.LegacyAPIPathResolverFunc, resolver)
 	return &controllerFetcher{
-		kubeClient:                   kubeClient,
-		scaleNamespacer:              scaleNamespacer,
-		mapper:                       mapper,
-		informersMap:                 informersMap,
-		scaleSubresourceCacheStorage: newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
+		kubeClient:                       kubeClient,
+		scaleNamespacer:                  scaleNamespacer,
+		mapper:                           mapper,
+		informersMap:                     informersMap,
+		scaleSubresourceCacheStorage:     newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
+		wellKnownControllerNotFoundCache: utilcache.NewLRUExpireCache(1000),
 	}
 }
 
@@ -167,8 +172,9 @@ func getOwnerController(owners []metav1.OwnerReference, namespace string) *Contr
 }
 
 // getParentOfWellKnownController reads a controller from its informer, falling back
-// to one API GET on a cache miss or UID mismatch. Matching UIDs establish identity,
-// not metadata freshness. Lookup errors propagate without updating the informer store.
+// to an API GET on a cache miss or UID mismatch. NotFound responses are briefly
+// cached per owner identity. Matching UIDs establish identity, not metadata
+// freshness. Lookup errors propagate without updating the informer store.
 func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
 	namespace := controllerKey.Namespace
 	name := controllerKey.Name
@@ -185,10 +191,16 @@ func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, 
 		}
 	}
 	if !exists || (controllerKey.UID != "" && apiObj.GetUID() != controllerKey.UID) {
+		if cachedErr, ok := f.wellKnownControllerNotFoundCache.Get(controllerKey); ok {
+			return nil, cachedErr.(error)
+		}
 		// The informer may be missing the object or still hold its previous
 		// incarnation. Read once and validate the API object's UID below.
 		apiObj, err = f.getWellKnownController(ctx, controllerKey)
 		if err != nil {
+			if apierrors.IsNotFound(err) {
+				f.wellKnownControllerNotFoundCache.Add(controllerKey, err, wellKnownControllerNotFoundTTL)
+			}
 			return nil, err
 		}
 	}
@@ -230,9 +242,8 @@ func (f *controllerFetcher) getWellKnownController(ctx context.Context, key Cont
 // getParentOfController resolves a well-known controller's owner or reads the scale
 // subresource for other kinds. An absent scale subresource ends that ownership chain.
 func (f *controllerFetcher) getParentOfController(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
-	kind := wellKnownController(controllerKey.Kind)
-	informer, exists := f.informersMap[kind]
-	if exists {
+	if f.isWellKnown(&controllerKey) {
+		informer := f.informersMap[wellKnownController(controllerKey.Kind)]
 		return f.getParentOfWellKnownController(ctx, informer, controllerKey)
 	}
 
@@ -242,9 +253,6 @@ func (f *controllerFetcher) getParentOfController(ctx context.Context, controlle
 	}
 
 	owner, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey)
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
 			controllerKey.ApiVersion, controllerKey.Kind, controllerKey.Name, err)
@@ -271,7 +279,32 @@ func (c *ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
 func (f *controllerFetcher) isWellKnown(key *ControllerKeyWithAPIVersion) bool {
 	kind := wellKnownController(key.Kind)
 	_, exists := f.informersMap[kind]
-	return exists
+	if !exists {
+		return false
+	}
+	// VPA target references may omit apiVersion; preserve their kind-only lookup.
+	// Owner references carry both apiVersion and UID and must identify the group.
+	if key.ApiVersion == "" {
+		return key.UID == ""
+	}
+	groupKind, err := key.groupKind()
+	if err != nil {
+		return false
+	}
+	// A custom resource can reuse a built-in kind name. Only use the typed
+	// informer and API client when the API group identifies that built-in kind.
+	switch kind {
+	case job, cronJob:
+		return groupKind.Group == "batch"
+	case replicationController:
+		return groupKind.Group == ""
+	case daemonSet, deployment, replicaSet:
+		return groupKind.Group == "apps" || groupKind.Group == "extensions"
+	case statefulSet:
+		return groupKind.Group == "apps"
+	default:
+		return false
+	}
 }
 
 func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace string, groupResource schema.GroupResource, name string) (controller *autoscalingv1.Scale, err error) {
@@ -333,12 +366,24 @@ func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupK
 		groupResource := mapping.Resource.GroupResource()
 		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
 		if err == nil {
+			if key.UID != "" && scale.UID != key.UID {
+				// A same-name resource may have been recreated since the last
+				// periodic refresh. Refresh once now, then validate the live UID.
+				scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
+				f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
+				if err != nil {
+					return nil, err
+				}
+			}
 			return getOwnerControllerForObject(scale, key)
 		}
 		lastError = err
 	}
 
 	// nothing found, apparently the resource doesn't support scale (or we lack RBAC)
+	if apierrors.IsNotFound(lastError) {
+		return nil, nil
+	}
 	return nil, lastError
 }
 
