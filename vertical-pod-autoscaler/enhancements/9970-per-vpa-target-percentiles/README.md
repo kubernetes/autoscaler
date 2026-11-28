@@ -26,7 +26,7 @@
 
 ## Summary
 
-Add an optional per-container target percentile override to `ContainerResourcePolicy`, for CPU and memory, replacing the Recommender's global `--target-{cpu,memory}-percentile` flag for that container. The field is gated behind the `PerVPAConfig` feature gate and falls back to the global flag when unset.
+Add an optional per-container target percentile override to `ContainerResourcePolicy`, for CPU and memory, replacing the Recommender's global `--target-{cpu,memory}-percentile` flags for that container. The field is gated behind the `PerVPAConfig` feature gate and falls back to the global flags when unset.
 
 The lower and upper bound percentiles stay global. If a per-VPA target falls outside them, the Recommender sets a new `ConfigInvalid` condition on the VPA and the Updater stops updating its pods.
 
