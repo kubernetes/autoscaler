@@ -137,7 +137,7 @@ The ordering against the bound percentiles is checked by the Recommender, as des
 
 ### Feature Enablement and Rollback
 
-Feature gate: **`PerVPAConfig`** (existing). No new gate.
+Feature gate: **`PerVPAConfig`** (existing, introduced by AEP-8026). No new gate.
 
 - **Enabled:** the admission controller accepts the field; the Recommender honours it and sets or clears `ConfigInvalid`.
 - **Disabled:** the admission controller rejects new VPAs that set `recommendationPercentiles`. The Recommender ignores the field on existing objects, uses the global flags, and removes any `ConfigInvalid` condition it set earlier.
