@@ -32,7 +32,7 @@ The lower and upper bound percentiles stay global. If a per-VPA target falls out
 
 ## Motivation
 
-The target percentile is one of the most workload-dependent knobs the Recommender has: a latency-sensitive service may want a p95 CPU target, while a batch job on the same cluster is fine at p50. Today it is a cluster-wide flag, so operators either pick a compromise value for the whole cluster or run separate Recommender instances per profile, with all the operational overhead that brings.
+The target percentile is one of the most workload-dependent knobs the Recommender has: a latency-sensitive service may want a p95 CPU target, while a batch job on the same cluster is fine at p50. Today it is a per-Recommender flag, so operators either pick a compromise value for every VPA that Recommender serves or run separate Recommender instances per profile, with all the operational overhead that brings.
 
 ### Goals
 
