@@ -268,6 +268,9 @@ spec:
                 configMapKeyRef:
                   name: {{ default (include "cluster-autoscaler.fullname" $) $value.name }}
                   key: {{ required "Must specify key!" $value.key }}
+                  {{- if hasKey $value "optional" }}
+                  optional: {{ $value.optional }}
+                  {{- end }}
           {{- end }}
           {{- range $key, $value := .Values.extraEnvSecrets }}
             - name: {{ $key }}
@@ -275,6 +278,9 @@ spec:
                 secretKeyRef:
                   name: {{ default (include "cluster-autoscaler.fullname" $) $value.name }}
                   key: {{ required "Must specify key!" $value.key }}
+                  {{- if hasKey $value "optional" }}
+                  optional: {{ $value.optional }}
+                  {{- end }}
           {{- end }}
           {{- if or .Values.envFromSecret .Values.envFromConfigMap }}
           envFrom:
