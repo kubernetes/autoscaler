@@ -3,6 +3,23 @@ entries:
   cluster-autoscaler:
   - apiVersion: v2
     appVersion: 1.37.0
+    created: "2026-11-30T23:35:28.353724894Z"
+    description: Scales Kubernetes worker nodes within autoscaling groups.
+    digest: 53a7e45c346626b9d0ff026f3aca9835b67f5abf95afbb9ef1318027ed528779
+    home: https://github.com/kubernetes/autoscaler
+    icon: https://github.com/kubernetes/kubernetes/raw/master/logo/logo.png
+    maintainers:
+    - email: guyjtempleton@googlemail.com
+      name: gjtempleton
+    name: cluster-autoscaler
+    sources:
+    - https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler
+    type: application
+    urls:
+    - https://github.com/kubernetes/autoscaler/releases/download/cluster-autoscaler-chart-9.61.0/cluster-autoscaler-9.61.0.tgz
+    version: 9.61.0
+  - apiVersion: v2
+    appVersion: 1.37.0
     created: "2026-11-25T20:17:16.83221566Z"
     description: Scales Kubernetes worker nodes within autoscaling groups.
     digest: 290e70fc0141c9d90ff8f646111b03bbbc3e0aadb72c03644d7bf454d747c9ca
@@ -2659,4 +2676,4 @@ entries:
     urls:
     - https://github.com/kubernetes/autoscaler/releases/download/cluster-autoscaler-chart-0.1.0/vertical-pod-autoscaler-0.1.0.tgz
     version: 0.1.0
-generated: "2026-11-25T20:17:16.832572262Z"
+generated: "2026-11-30T23:35:28.353940792Z"
