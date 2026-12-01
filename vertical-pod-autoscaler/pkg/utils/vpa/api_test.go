@@ -18,12 +18,16 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -912,4 +916,271 @@ func TestGetBoostRemainingDuration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMarshalVpaStatusPatchParity(t *testing.T) {
+	est := time.FixedZone("EST", -5*3600)
+	ts := metav1.NewTime(time.Date(2025, 6, 15, 10, 20, 30, 0, est))
+
+	cases := []struct {
+		name   string
+		status vpa_types.VerticalPodAutoscalerStatus
+	}{
+		{
+			name:   "empty status",
+			status: vpa_types.VerticalPodAutoscalerStatus{},
+		},
+		{
+			name: "zero observedGeneration and empty recommendation struct",
+			status: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation:     &vpa_types.RecommendedPodResources{},
+				ObservedGeneration: ptr.To(int64(0)),
+			},
+		},
+		{
+			name: "nil target vs empty target and zero quantity",
+			status: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation: &vpa_types.RecommendedPodResources{
+					ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+						{
+							ContainerName: "",
+							Target:        nil,
+						},
+						{
+							ContainerName: "empty-target",
+							Target:        corev1.ResourceList{},
+							LowerBound:    corev1.ResourceList{},
+						},
+						{
+							ContainerName: "zero-qty",
+							Target: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.Quantity{},
+								corev1.ResourceMemory: *resource.NewQuantity(math.MinInt64, resource.DecimalSI),
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "humanized memory, millicore string preservation, extended resources, escaped strings and condition observedGeneration",
+			status: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation: &vpa_types.RecommendedPodResources{
+					ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+						{
+							ContainerName: `app<"1">&\ok`,
+							Target: corev1.ResourceList{
+								corev1.ResourceCPU:              resource.MustParse("1000m"),
+								corev1.ResourceMemory:           resource.MustParse("1.40Gi"),
+								corev1.ResourceEphemeralStorage: resource.MustParse("1024Mi"),
+							},
+							LowerBound: corev1.ResourceList{
+								corev1.ResourceCPU:    *resource.NewScaledQuantity(25, -3),
+								corev1.ResourceMemory: resource.MustParse("1.50Gi"),
+							},
+							UpperBound: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("2"),
+								corev1.ResourceMemory: *resource.NewQuantity(262144001, resource.BinarySI),
+							},
+							UncappedTarget: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse("500m"),
+							},
+						},
+					},
+				},
+				Conditions: []vpa_types.VerticalPodAutoscalerCondition{
+					{
+						Type:               vpa_types.RecommendationProvided,
+						Status:             corev1.ConditionTrue,
+						LastTransitionTime: ts,
+						Reason:             `Reason<"A">&B`,
+						Message:            "line1\nline2\u2028café",
+						ObservedGeneration: 9,
+					},
+					{
+						Type:               vpa_types.NoPodsMatched,
+						Status:             corev1.ConditionFalse,
+						LastTransitionTime: metav1.Time{},
+					},
+				},
+				ObservedGeneration: ptr.To(int64(42)),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expected, err := json.Marshal([]patchRecord{{
+				Op:    "add",
+				Path:  "/status",
+				Value: tc.status,
+			}})
+			assert.NoError(t, err)
+
+			actual := marshalVpaStatusPatch(nil, &tc.status)
+			assert.Equal(t, string(expected), string(actual))
+		})
+	}
+}
+
+func TestVpaStatusSemanticEqual(t *testing.T) {
+	tUTC := metav1.NewTime(time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC))
+	tEST := metav1.NewTime(time.Date(2025, 1, 2, 7, 0, 0, 0, time.FixedZone("EST", -5*3600)))
+
+	pairs := []struct {
+		name string
+		a, b vpa_types.VerticalPodAutoscalerStatus
+	}{
+		{
+			name: "nil vs empty conditions",
+			a:    vpa_types.VerticalPodAutoscalerStatus{Conditions: nil},
+			b:    vpa_types.VerticalPodAutoscalerStatus{Conditions: []vpa_types.VerticalPodAutoscalerCondition{}},
+		},
+		{
+			name: "nil vs empty recommendation struct differs",
+			a:    vpa_types.VerticalPodAutoscalerStatus{Recommendation: nil},
+			b:    vpa_types.VerticalPodAutoscalerStatus{Recommendation: &vpa_types.RecommendedPodResources{}},
+		},
+		{
+			name: "observedGeneration nil vs zero differs",
+			a:    vpa_types.VerticalPodAutoscalerStatus{ObservedGeneration: nil},
+			b:    vpa_types.VerticalPodAutoscalerStatus{ObservedGeneration: ptr.To(int64(0))},
+		},
+		{
+			name: "1000m equals 1 semantically and UTC equals EST",
+			a: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation: &vpa_types.RecommendedPodResources{
+					ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+						{
+							ContainerName: "c1",
+							Target:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m")},
+							LowerBound:    nil,
+						},
+					},
+				},
+				Conditions: []vpa_types.VerticalPodAutoscalerCondition{
+					{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, LastTransitionTime: tUTC, ObservedGeneration: 3},
+				},
+				ObservedGeneration: ptr.To(int64(3)),
+			},
+			b: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation: &vpa_types.RecommendedPodResources{
+					ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+						{
+							ContainerName: "c1",
+							Target:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+							LowerBound:    corev1.ResourceList{},
+						},
+					},
+				},
+				Conditions: []vpa_types.VerticalPodAutoscalerCondition{
+					{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, LastTransitionTime: tEST, ObservedGeneration: 3},
+				},
+				ObservedGeneration: ptr.To(int64(3)),
+			},
+		},
+		{
+			name: "condition observedGeneration mismatch differs",
+			a: vpa_types.VerticalPodAutoscalerStatus{
+				Conditions: []vpa_types.VerticalPodAutoscalerCondition{
+					{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, ObservedGeneration: 1},
+				},
+			},
+			b: vpa_types.VerticalPodAutoscalerStatus{
+				Conditions: []vpa_types.VerticalPodAutoscalerCondition{
+					{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, ObservedGeneration: 2},
+				},
+			},
+		},
+	}
+
+	for _, tc := range pairs {
+		t.Run(tc.name, func(t *testing.T) {
+			want := apiequality.Semantic.DeepEqual(tc.a, tc.b)
+			got := vpaStatusSemanticEqual(&tc.a, &tc.b)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestIsCheckpointNotFoundErr(t *testing.T) {
+	assert.False(t, isCheckpointNotFoundErr(nil, "foo"))
+	assert.False(t, isCheckpointNotFoundErr(nil, ""))
+	assert.True(t, isCheckpointNotFoundErr(errors.New(`verticalpodautoscalercheckpoints "" not found`), ""))
+	assert.False(t, isCheckpointNotFoundErr(errors.New(`verticalpodautoscalercheckpoints "foo" not found`), ""))
+	assert.True(t, isCheckpointNotFoundErr(errors.New(`verticalpodautoscalercheckpoints "foo-c1" not found`), "foo-c1"))
+	assert.True(t, isCheckpointNotFoundErr(errors.New(`foo-c1 "foo-c1" not found`), "foo-c1"))
+	assert.False(t, isCheckpointNotFoundErr(errors.New(`"aaa" not found`), "aa"))
+	assert.False(t, isCheckpointNotFoundErr(errors.New(`a`), "a"))
+	assert.False(t, isCheckpointNotFoundErr(errors.New(`"foo" forbidden`), "foo"))
+}
+
+func TestAppendQuantityJSONParityAndZeroAlloc(t *testing.T) {
+	samples := []resource.Quantity{
+		{},
+		*resource.NewScaledQuantity(0, resource.Milli),
+		*resource.NewScaledQuantity(1, resource.Milli),
+		*resource.NewScaledQuantity(10, resource.Milli),
+		*resource.NewScaledQuantity(25, resource.Milli),
+		*resource.NewScaledQuantity(100, resource.Milli),
+		*resource.NewScaledQuantity(250, resource.Milli),
+		*resource.NewScaledQuantity(500, resource.Milli),
+		*resource.NewScaledQuantity(999, resource.Milli),
+		*resource.NewScaledQuantity(1000, resource.Milli),
+		*resource.NewScaledQuantity(1500, resource.Milli),
+		*resource.NewScaledQuantity(2000, resource.Milli),
+		*resource.NewScaledQuantity(2500, resource.Milli),
+		*resource.NewScaledQuantity(10000, resource.Milli),
+		*resource.NewScaledQuantity(1000000, resource.Milli),
+		*resource.NewScaledQuantity(1500000, resource.Milli),
+		*resource.NewScaledQuantity(-250, resource.Milli),
+		*resource.NewScaledQuantity(-1000, resource.Milli),
+		*resource.NewScaledQuantity(-2500, resource.Milli),
+		*resource.NewScaledQuantity(math.MaxInt64, resource.Milli),
+		*resource.NewScaledQuantity(math.MinInt64, resource.Milli),
+		*resource.NewQuantity(0, resource.BinarySI),
+		*resource.NewQuantity(1, resource.BinarySI),
+		*resource.NewQuantity(512, resource.BinarySI),
+		*resource.NewQuantity(999, resource.BinarySI),
+		*resource.NewQuantity(1000, resource.BinarySI),
+		*resource.NewQuantity(1023, resource.BinarySI),
+		*resource.NewQuantity(1024, resource.BinarySI),
+		*resource.NewQuantity(1025, resource.BinarySI),
+		*resource.NewQuantity(1536, resource.BinarySI),
+		*resource.NewQuantity(1024*1024, resource.BinarySI),
+		*resource.NewQuantity(262144000, resource.BinarySI),
+		*resource.NewQuantity(262144001, resource.BinarySI),
+		*resource.NewQuantity(1<<30, resource.BinarySI),
+		*resource.NewQuantity(1<<40, resource.BinarySI),
+		*resource.NewQuantity(1<<50, resource.BinarySI),
+		*resource.NewQuantity(1<<60, resource.BinarySI),
+		*resource.NewQuantity(-512, resource.BinarySI),
+		*resource.NewQuantity(-1000, resource.BinarySI),
+		*resource.NewQuantity(-1024, resource.BinarySI),
+		*resource.NewQuantity(-1025, resource.BinarySI),
+		*resource.NewQuantity(math.MaxInt64, resource.BinarySI),
+		*resource.NewQuantity(math.MinInt64, resource.BinarySI),
+		*resource.NewQuantity(math.MinInt64, resource.DecimalSI),
+		*resource.NewQuantity(math.MaxInt64, resource.DecimalSI),
+		resource.MustParse("1000m"),
+		resource.MustParse("1.40Gi"),
+		resource.MustParse("0.5m"),
+		resource.MustParse("100Mi"),
+	}
+
+	for _, q := range samples {
+		want, err := json.Marshal(q.String())
+		assert.NoError(t, err)
+		got := appendQuantityJSON(make([]byte, 0, 64), q)
+		assert.Equal(t, string(want), string(got), "mismatch for quantity %v (%s)", q.String(), q.Format)
+	}
+
+	buf := make([]byte, 0, 64)
+	cpuQ := *resource.NewScaledQuantity(250, resource.Milli)
+	memQ := *resource.NewQuantity(262144000, resource.BinarySI)
+	allocs := testing.AllocsPerRun(200, func() {
+		buf = appendQuantityJSON(buf[:0], cpuQ)
+		buf = appendQuantityJSON(buf[:0], memQ)
+	})
+	assert.Equal(t, float64(0), allocs)
 }
