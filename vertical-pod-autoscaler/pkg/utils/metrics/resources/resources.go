@@ -18,6 +18,8 @@ limitations under the License.
 package resources
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics"
@@ -44,6 +46,56 @@ const (
 	PodSpecInitContainer resourcesSource = "Pod.Spec.InitContainers"
 )
 
+const (
+	sourceContainerStatus = iota
+	sourceInitContainerStatus
+	sourcePodSpecContainer
+	sourcePodSpecInitContainer
+	numResourceSources
+)
+
+// SourceCounts batches per-source resource lookup counts so callers can update
+// Prometheus counters once per batch instead of hashing labels per container.
+type SourceCounts [numResourceSources]uint32
+
+// Record increments the batch counter for the given resource source.
+func (c *SourceCounts) Record(source resourcesSource) {
+	switch source {
+	case ContainerStatus:
+		c[sourceContainerStatus]++
+	case InitContainerStatus:
+		c[sourceInitContainerStatus]++
+	case PodSpecContainer:
+		c[sourcePodSpecContainer]++
+	case PodSpecInitContainer:
+		c[sourcePodSpecInitContainer]++
+	default:
+	}
+}
+
+// Add merges another SourceCounts batch into c.
+func (c *SourceCounts) Add(other SourceCounts) {
+	for i := range c {
+		c[i] += other[i]
+	}
+}
+
+// Flush adds all non-zero batched counts into the Prometheus counters.
+func (c SourceCounts) Flush() {
+	if c[sourceContainerStatus] > 0 {
+		RecordGetResourcesCountN(ContainerStatus, int(c[sourceContainerStatus]))
+	}
+	if c[sourceInitContainerStatus] > 0 {
+		RecordGetResourcesCountN(InitContainerStatus, int(c[sourceInitContainerStatus]))
+	}
+	if c[sourcePodSpecContainer] > 0 {
+		RecordGetResourcesCountN(PodSpecContainer, int(c[sourcePodSpecContainer]))
+	}
+	if c[sourcePodSpecInitContainer] > 0 {
+		RecordGetResourcesCountN(PodSpecInitContainer, int(c[sourcePodSpecInitContainer]))
+	}
+}
+
 var (
 	getResourcesCount = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -52,7 +104,43 @@ var (
 			Help:      "Count of calls to get the resources of a pod or container.",
 		}, []string{"source"},
 	)
+
+	containerStatusCounterOnce      sync.Once
+	containerStatusCounter          prometheus.Counter
+	initContainerStatusCounterOnce  sync.Once
+	initContainerStatusCounter      prometheus.Counter
+	podSpecContainerCounterOnce     sync.Once
+	podSpecContainerCounter         prometheus.Counter
+	podSpecInitContainerCounterOnce sync.Once
+	podSpecInitContainerCounter     prometheus.Counter
 )
+
+func counterFor(source resourcesSource) prometheus.Counter {
+	switch source {
+	case ContainerStatus:
+		containerStatusCounterOnce.Do(func() {
+			containerStatusCounter = getResourcesCount.WithLabelValues(string(ContainerStatus))
+		})
+		return containerStatusCounter
+	case InitContainerStatus:
+		initContainerStatusCounterOnce.Do(func() {
+			initContainerStatusCounter = getResourcesCount.WithLabelValues(string(InitContainerStatus))
+		})
+		return initContainerStatusCounter
+	case PodSpecContainer:
+		podSpecContainerCounterOnce.Do(func() {
+			podSpecContainerCounter = getResourcesCount.WithLabelValues(string(PodSpecContainer))
+		})
+		return podSpecContainerCounter
+	case PodSpecInitContainer:
+		podSpecInitContainerCounterOnce.Do(func() {
+			podSpecInitContainerCounter = getResourcesCount.WithLabelValues(string(PodSpecInitContainer))
+		})
+		return podSpecInitContainerCounter
+	default:
+		return getResourcesCount.WithLabelValues(string(source))
+	}
+}
 
 // Register initializes all metrics for VPA resources
 func Register() {
@@ -62,5 +150,13 @@ func Register() {
 // RecordGetResourcesCount records how many times VPA requested the resources (
 // CPU/memory requests and limits) of a pod or container by the data source.
 func RecordGetResourcesCount(source resourcesSource) {
-	getResourcesCount.WithLabelValues(string(source)).Inc()
+	counterFor(source).Inc()
+}
+
+// RecordGetResourcesCountN adds n to the resource request counter for source.
+func RecordGetResourcesCountN(source resourcesSource, n int) {
+	if n <= 0 {
+		return
+	}
+	counterFor(source).Add(float64(n))
 }
