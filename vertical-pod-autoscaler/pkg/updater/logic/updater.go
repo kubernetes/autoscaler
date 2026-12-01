@@ -24,11 +24,13 @@ import (
 
 	"golang.org/x/time/rate"
 	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	corescheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/kubernetes/scheme"
 	clientv1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	v1lister "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -38,7 +40,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/resource/pod/patch"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	vpa_clientset "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned"
-	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/scheme"
+	vpa_scheme "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/scheme"
 	vpa_lister "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/listers/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target"
@@ -414,6 +416,18 @@ func newPodLister(kubeClient kube_client.Interface, namespace string) v1lister.P
 }
 
 func newEventRecorder(kubeClient kube_client.Interface) record.EventRecorder {
+	// The VPA client scheme may already be in use by the watch decoder.
+	eventScheme := runtime.NewScheme()
+	metav1.AddToGroupVersion(eventScheme, apiv1.SchemeGroupVersion)
+	if err := vpa_scheme.AddToScheme(eventScheme); err != nil {
+		klog.ErrorS(err, "Error adding VPA scheme")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+	if err := scheme.AddToScheme(eventScheme); err != nil {
+		klog.ErrorS(err, "Error adding core scheme")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartStructuredLogging(4)
 	if _, isFake := kubeClient.(*fake.Clientset); !isFake {
@@ -422,11 +436,5 @@ func newEventRecorder(kubeClient kube_client.Interface) record.EventRecorder {
 		eventBroadcaster.StartRecordingToSink(&clientv1.EventSinkImpl{Interface: kubeClient.CoreV1().Events("")})
 	}
 
-	vpascheme := scheme.Scheme
-	if err := corescheme.AddToScheme(vpascheme); err != nil {
-		klog.ErrorS(err, "Error adding core scheme")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	}
-
-	return eventBroadcaster.NewRecorder(vpascheme, apiv1.EventSource{Component: "vpa-updater"})
+	return eventBroadcaster.NewRecorder(eventScheme, apiv1.EventSource{Component: "vpa-updater"})
 }
