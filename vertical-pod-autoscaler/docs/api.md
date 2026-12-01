@@ -246,6 +246,20 @@ _Appears in:_
 | `containerRecommendations` _[RecommendedContainerResources](#recommendedcontainerresources) array_ | Resources recommended by the autoscaler for each container. |  | Optional: \{\} <br /> |
 
 
+#### ResourcePercentiles
+
+
+
+ResourcePercentiles holds the percentile overrides for a single resource.
+
+
+
+_Appears in:_
+- [RecommendationPercentiles](#recommendationpercentiles)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `target` _integer_ | target is the usage percentile used for the target recommendation, as an<br />integer in [1, 100] (e.g. 95 for p95). |  | Maximum: 100 <br />Minimum: 1 <br />Required: \{\} <br /> |
 
 
 #### StartupBoost
