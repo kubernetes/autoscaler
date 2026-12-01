@@ -94,10 +94,11 @@ func NewFakeClusterState(vpas map[model.VpaID]*model.Vpa, pods map[model.PodID]*
 
 type fakeClusterState struct {
 	model.ClusterState
-	addedPods    []model.PodID
-	addedSamples map[model.ContainerID][]*model.ContainerUsageSampleWithKey
-	stubbedVPAs  map[model.VpaID]*model.Vpa
-	stubbedPods  map[model.PodID]*model.PodState
+	addedPods             []model.PodID
+	addedSamples          map[model.ContainerID][]*model.ContainerUsageSampleWithKey
+	stubbedVPAs           map[model.VpaID]*model.Vpa
+	stubbedPods           map[model.PodID]*model.PodState
+	stubbedInitContainers map[model.PodID][]string
 }
 
 func (cs *fakeClusterState) AddSample(sample *model.ContainerUsageSampleWithKey) error {
@@ -128,8 +129,15 @@ func (cs *fakeClusterState) SetInitContainers(podID model.PodID, initContainers 
 	if !podExists || pod == nil {
 		return model.NewKeyError(podID)
 	}
-	pod.InitContainers = append([]string(nil), initContainers...)
+	if cs.stubbedInitContainers == nil {
+		cs.stubbedInitContainers = make(map[model.PodID][]string)
+	}
+	cs.stubbedInitContainers[podID] = append([]string(nil), initContainers...)
 	return nil
+}
+
+func (cs *fakeClusterState) GetInitContainers(podID model.PodID) []string {
+	return cs.stubbedInitContainers[podID]
 }
 
 func (cs *fakeClusterState) Pods() map[model.PodID]*model.PodState {
@@ -502,9 +510,9 @@ func TestClusterStateFeeder_LoadPods_ContainerTracking(t *testing.T) {
 
 	assert.Equal(t, len(feeder.clusterState.Pods()), 2)
 	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].Containers), 1)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].InitContainers), 2)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithInitContainersID)), 2)
 	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].Containers), 2)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].InitContainers), 0)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithoutInitContainersID)), 0)
 
 	// Re-loading the same pods must not cause the init container list to grow.
 	// This guards against a regression where LoadPods appended to the existing
@@ -513,12 +521,12 @@ func TestClusterStateFeeder_LoadPods_ContainerTracking(t *testing.T) {
 	feeder.LoadPods()
 
 	assert.Equal(t, len(feeder.clusterState.Pods()), 2)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].InitContainers), 2)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithInitContainersID)), 2)
 	assert.ElementsMatch(t,
 		[]string{"init1", "init2"},
-		feeder.clusterState.Pods()[podWithInitContainersID].InitContainers,
+		feeder.clusterState.GetInitContainers(podWithInitContainersID),
 	)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].InitContainers), 0)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithoutInitContainersID)), 0)
 }
 
 func TestClusterStateFeeder_LoadPods_PodDeletion(t *testing.T) {
@@ -686,9 +694,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 				"Container1": {},
 				"Container2": {},
 			},
-			InitContainers: []string{
-				"InitContainer",
-			}},
+		},
 	}
 
 	var containerMetricsSnapshots []*metrics.ContainerMetricsSnapshot
@@ -701,6 +707,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	containerMetricsSnapshots = append(containerMetricsSnapshots, initContainer1MetricsSnapshots)
 
 	clusterState := NewFakeClusterState(nil, pods)
+	assert.NoError(t, clusterState.SetInitContainers(podID, []string{"InitContainer"}))
 
 	feeder := clusterStateFeeder{
 		memorySaveMode: false,
@@ -727,6 +734,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	containerMetricsSnapshots = append(containerMetricsSnapshots, extraContainerMetricsSnapshot)
 
 	clusterState = NewFakeClusterState(nil, pods)
+	assert.NoError(t, clusterState.SetInitContainers(podID, []string{"InitContainer"}))
 
 	feeder = clusterStateFeeder{
 		memorySaveMode: true,
@@ -891,7 +899,7 @@ func TestClusterStateFeeder_InitFromHistoryProvider(t *testing.T) {
 	if !assert.NotNil(t, containerState) {
 		return
 	}
-	assert.Equal(t, t0, containerState.LastCPUSampleStart)
+	assert.Equal(t, t0, containerState.LastCPUSampleStart())
 	if !assert.Contains(t, pod1State.Containers, containerMem) {
 		return
 	}
@@ -1251,12 +1259,14 @@ func TestFilterVPAsLazyCopyOnFilter(t *testing.T) {
 	vpa2 := &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: "ns2"}}
 	vpa3 := &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "v3", Namespace: "ignore"}}
 
+	// When all VPAs match, returns the input slice directly without reallocating.
 	allKeep := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa2}
 	feederKeep := &clusterStateFeeder{recommenderName: DefaultRecommenderName}
 	gotKeep := filterVPAs(feederKeep, allKeep)
 	assert.Equal(t, allKeep, gotKeep)
 	assert.Same(t, &allKeep[0], &gotKeep[0], "lazy filterVPAs should return original backing array when all pass")
 
+	// When filtering drops elements, input slice must not be mutated.
 	mixed := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa3, vpa2}
 	snapshot := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa3, vpa2}
 	feederFilter := &clusterStateFeeder{recommenderName: DefaultRecommenderName, ignoredNamespaces: []string{"ignore"}}
@@ -1285,30 +1295,6 @@ func (f *fakeStreamingMetricsClient) StreamContainersMetrics(
 	return len(f.items), nil
 }
 
-type streamingClusterWrapper struct {
-	model.ClusterState
-}
-
-func (w *streamingClusterWrapper) AddContainerMetricsCPUMem(
-	id model.ContainerID,
-	snapshotTime time.Time,
-	cpuUsage, memUsage model.ResourceAmount,
-	_ bool,
-	hint *model.PodState,
-) (cached *model.PodState, added, dropped int) {
-	for _, s := range []model.ContainerUsageSample{
-		{MeasureStart: snapshotTime, Usage: cpuUsage, Resource: model.ResourceCPU},
-		{MeasureStart: snapshotTime, Usage: memUsage, Resource: model.ResourceMemory},
-	} {
-		if err := w.AddSample(&model.ContainerUsageSampleWithKey{Container: id, ContainerUsageSample: s}); err != nil {
-			dropped++
-		} else {
-			added++
-		}
-	}
-	return hint, added, dropped
-}
-
 func TestFeederOOMDrainerAndStreamingMetrics(t *testing.T) {
 	_, tctx := ktesting.NewTestContext(t)
 	cs := model.NewClusterState(testGcPeriod)
@@ -1334,53 +1320,62 @@ func TestFeederOOMDrainerAndStreamingMetrics(t *testing.T) {
 	}
 
 	feeder := ClusterStateFeederFactory{
-		ClusterState:  &streamingClusterWrapper{ClusterState: cs},
+		ClusterState:  cs,
 		MetricsClient: mc,
 		OOMObserver:   obs,
 	}.Make()
 	assert.NotNil(t, feeder.oomDrainer, "factory should bind OOMDrainer without allocating legacy channel")
 	assert.Nil(t, feeder.oomChan)
 
+	// Push an OOM pod update into obs and drain via LoadRealTimeMetrics.
 	obs.OnUpdate(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "pod1"},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name: "app",
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceMemory: resource.MustParse("300Mi"),
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("300Mi"),
+						},
 					},
 				},
-			}},
+			},
 		},
 		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "app",
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-			}},
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  "app",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				},
+			},
 		},
 	}, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "pod1"},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name: "app",
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceMemory: resource.MustParse("300Mi"),
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("300Mi"),
+						},
 					},
 				},
-			}},
+			},
 		},
 		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: "app",
-				State: corev1.ContainerState{
-					Terminated: &corev1.ContainerStateTerminated{
-						Reason:     "OOMKilled",
-						FinishedAt: metav1.NewTime(t0.Add(time.Minute)),
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "app",
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							Reason:     "OOMKilled",
+							FinishedAt: metav1.NewTime(t0.Add(time.Minute)),
+						},
 					},
 				},
-			}},
+			},
 		},
 	})
 
@@ -1388,7 +1383,7 @@ func TestFeederOOMDrainerAndStreamingMetrics(t *testing.T) {
 
 	cState := cs.GetContainer(cid)
 	assert.NotNil(t, cState)
-	assert.Equal(t, t0, cState.LastCPUSampleStart)
+	assert.Equal(t, t0, cState.LastCPUSampleStart())
 	assert.Greater(t, int64(cState.GetMaxMemoryPeak()), int64(256*1024*1024))
 }
 

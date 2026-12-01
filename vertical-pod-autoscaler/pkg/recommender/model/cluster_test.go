@@ -19,14 +19,17 @@ package model
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -93,7 +96,7 @@ func TestClusterAddSample(t *testing.T) {
 
 	// Verify that the sample was aggregated into the container stats.
 	containerStats := cluster.pods[testPodID].Containers["container-1"]
-	assert.Equal(t, testTimestamp, containerStats.LastCPUSampleStart)
+	assert.Equal(t, testTimestamp, containerStats.LastCPUSampleStart())
 }
 
 func TestClusterGCAggregateContainerStateDeletesOld(t *testing.T) {
@@ -179,7 +182,7 @@ func TestClusterGCAggregateContainerStateDeletesEmptyInactiveWithoutController(t
 	assert.NotEmpty(t, cluster.aggregateStateMap)
 	assert.NotZero(t, vpa.aggregationCount())
 
-	cluster.pods[pod.ID].Phase = corev1.PodSucceeded
+	cluster.pods[pod.ID].setPhase(corev1.PodSucceeded)
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
 
 	// AggregateContainerState should be empty as the pod is no longer active, controller is not alive
@@ -210,7 +213,7 @@ func TestClusterGCAggregateContainerStateLeavesEmptyInactiveWithController(t *te
 	assert.NotEmpty(t, cluster.aggregateStateMap)
 	assert.NotZero(t, vpa.aggregationCount())
 
-	cluster.pods[pod.ID].Phase = corev1.PodSucceeded
+	cluster.pods[pod.ID].setPhase(corev1.PodSucceeded)
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
 
 	// AggregateContainerState should not be deleted as the controller is still alive.
@@ -354,10 +357,10 @@ func TestSetInitContainers(t *testing.T) {
 
 	initContainers := []string{"init-container-1", "init-container-2"}
 	assert.NoError(t, cluster.SetInitContainers(testPodID, initContainers))
-	assert.Equal(t, []string{"init-container-1", "init-container-2"}, cluster.Pods()[testPodID].InitContainers)
+	assert.Equal(t, []string{"init-container-1", "init-container-2"}, cluster.GetInitContainers(testPodID))
 
 	assert.NoError(t, cluster.SetInitContainers(testPodID, []string{"init-container-3"}))
-	assert.Equal(t, []string{"init-container-3"}, cluster.Pods()[testPodID].InitContainers)
+	assert.Equal(t, []string{"init-container-3"}, cluster.GetInitContainers(testPodID))
 }
 
 func addVpa(cluster ClusterState, id VpaID, annotations vpaAnnotationsMap, selector string, targetRef *autoscalingv1.CrossVersionObjectReference) *Vpa {
@@ -1070,4 +1073,323 @@ func TestLabelSetGCAfterPodLabelChange(t *testing.T) {
 
 	assert.NotContains(t, cluster.labelSetMap, oldKey)
 	assert.Equal(t, newLabels, cluster.labelSetMap[newKey])
+}
+
+func TestCompactModelStructSizes(t *testing.T) {
+	assert.LessOrEqual(t, unsafe.Sizeof(ContainerState{}), uintptr(80), "ContainerState should fit in 80 B size class")
+	assert.LessOrEqual(t, unsafe.Sizeof(PodState{}), uintptr(96), "PodState should fit in 96 B size class")
+	assert.LessOrEqual(t, unsafe.Sizeof(podBlock1{}), uintptr(192), "podBlock1 should fit in 192 B size class")
+	assert.LessOrEqual(t, unsafe.Sizeof(podBlock2{}), uintptr(288), "podBlock2 should fit in 288 B size class")
+	assert.Equal(t, uintptr(0), unsafe.Offsetof(podBlock1{}.pod), "podBlock1.pod must be at offset 0")
+	assert.Equal(t, uintptr(0), unsafe.Offsetof(podBlock2{}.pod), "podBlock2.pod must be at offset 0")
+	assert.LessOrEqual(t, unsafe.Sizeof(AggregateContainerState{}), uintptr(192), "AggregateContainerState should fit in 192 B size class")
+	assert.LessOrEqual(t, unsafe.Sizeof(aggregateContainerStateBlock{}), uintptr(352), "aggregateContainerStateBlock should fit in 352 B size class")
+}
+
+func TestPodBlockLazyMaterializationAndGCRecovery(t *testing.T) {
+	ctx := context.Background()
+	cluster := NewClusterState(testGcPeriod)
+	vpa1 := addVpa(cluster, testVpaID, testAnnotations, "app = web", testTargetRef)
+	vpa2 := addVpa(cluster, VpaID{Namespace: "namespace-1", VpaName: "vpa-2"}, testAnnotations, "app = api", testTargetRef)
+
+	podObj := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "namespace-1",
+			Name:            "stream-pod",
+			UID:             types.UID("uid-1"),
+			ResourceVersion: "10",
+			Labels:          map[string]string{"app": "web"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "c1"}, {Name: "c2"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	cluster.EnsurePodCapacity(16)
+	syncGen := cluster.BeginPodSync()
+	ps, exists, unchanged, _ := cluster.SyncPodStart(syncGen, podObj)
+	assert.False(t, exists)
+	assert.False(t, unchanged)
+	ps = cluster.SyncPodUpsert(syncGen, ps, podObj)
+	cluster.SyncPodContainer(ps, "c1", testRequest)
+	cluster.SyncPodContainer(ps, "c2", testRequest)
+	cluster.SyncPodFinish(ps, podObj, [4]uint32{2, 0, 0, 0})
+
+	// Remains lazy until Pods() or >2 containers; PodCount() does not materialize.
+	assert.True(t, ps.isContainersLazy())
+	assert.Nil(t, ps.Containers)
+	assert.Equal(t, 1, cluster.PodCount())
+	assert.True(t, ps.isContainersLazy())
+	assert.Equal(t, 1, vpa1.PodCount)
+	assert.Equal(t, 0, vpa2.PodCount)
+
+	// Unchanged fast path works on lazy pods.
+	syncGen2 := cluster.BeginPodSync()
+	_, exists, unchanged, counts := cluster.SyncPodStart(syncGen2, podObj)
+	assert.True(t, exists)
+	assert.True(t, unchanged)
+	assert.Equal(t, [4]uint16{2, 0, 0, 0}, counts)
+
+	// Record metrics + time.Unix(0,0) OOM directly against inline ContainerStates.
+	c1 := cluster.GetContainer(ContainerID{PodID: ps.ID, ContainerName: "c1"})
+	c2 := cluster.GetContainer(ContainerID{PodID: ps.ID, ContainerName: "c2"})
+	assert.NotNil(t, c1)
+	assert.NotNil(t, c2)
+	assert.Nil(t, c1.aggregator)
+	assert.NoError(t, cluster.RecordOOM(ContainerID{PodID: ps.ID, ContainerName: "c2"}, time.Unix(0, 0), ResourceAmount(10)))
+	assert.True(t, c2.hasLastMemorySample())
+	assert.Equal(t, time.Unix(0, 0).UTC(), c2.lastMemorySampleStart())
+
+	_, added, dropped := cluster.AddContainerMetrics(ContainerID{PodID: ps.ID, ContainerName: "c1"}, testTimestamp, Resources{
+		ResourceCPU:    CPUAmountFromCores(0.5),
+		ResourceMemory: MemoryAmountFromBytes(128 * 1024 * 1024),
+	}, false, nil)
+	assert.Equal(t, 2, added)
+	assert.Equal(t, 0, dropped)
+	assert.True(t, ps.isContainersLazy())
+
+	// Expire and GC c1's aggregate state; subsequent sample on lazy inline container must recover.
+	gcTime := testTimestamp.Add(10 * 24 * time.Hour)
+	cluster.garbageCollectAggregateCollectionStates(ctx, gcTime, testControllerFetcher)
+	assert.NotContains(t, cluster.aggregateStateMap, cluster.makeConcreteAggregateStateKey(ps, "c1"))
+	assert.False(t, vpa1.UsesAggregation(cluster.MakeAggregateStateKey(ps, "c1")))
+
+	_, added, dropped = cluster.AddContainerMetrics(ContainerID{PodID: ps.ID, ContainerName: "c1"}, gcTime.Add(time.Hour), Resources{
+		ResourceCPU: CPUAmountFromCores(0.75),
+	}, false, ps)
+	assert.Equal(t, 1, added)
+	assert.Equal(t, 0, dropped)
+	assert.True(t, vpa1.UsesAggregation(cluster.MakeAggregateStateKey(ps, "c1")))
+
+	// Label change on lazy pod updates VPA links and embedded cachedAgg.
+	podObjRelabeled := podObj.DeepCopy()
+	podObjRelabeled.ResourceVersion = "11"
+	podObjRelabeled.Labels = map[string]string{"app": "api"}
+	syncGen3 := cluster.BeginPodSync()
+	ps = cluster.SyncPodUpsert(syncGen3, ps, podObjRelabeled)
+	assert.Equal(t, 0, vpa1.PodCount)
+	assert.Equal(t, 1, vpa2.PodCount)
+	assert.True(t, vpa2.UsesAggregation(cluster.MakeAggregateStateKey(ps, "c1")))
+	assert.True(t, ps.isContainersLazy())
+
+	// 3rd container spills to Containers map without relocating c1/c2 pointers.
+	cluster.SyncPodContainer(ps, "c3", testRequest)
+	assert.False(t, ps.isContainersLazy())
+	assert.Same(t, c1, ps.Containers["c1"])
+	assert.Same(t, c2, ps.Containers["c2"])
+	assert.NotNil(t, ps.Containers["c3"])
+
+	// A second lazy pod is materialized when cluster.Pods() is called.
+	pod2Obj := podObj.DeepCopy()
+	pod2Obj.Name = "stream-pod-2"
+	pod2Obj.UID = types.UID("uid-2")
+	ps2 := cluster.SyncPodUpsert(syncGen3, nil, pod2Obj)
+	cluster.SyncPodContainer(ps2, "c1", testRequest)
+	assert.True(t, ps2.isContainersLazy())
+	allPods := cluster.Pods()
+	assert.False(t, ps2.isContainersLazy())
+	assert.Contains(t, allPods[ps2.ID].Containers, "c1")
+
+	// Deleted pod panics with the same message as ContainerStateAggregatorProxy on stale access.
+	cluster.DeletePod(ps2.ID)
+	staleC1 := ps2.Containers["c1"]
+	assert.PanicsWithValue(t, "Pod not present in the ClusterState: namespace-1/stream-pod-2", func() {
+		staleC1.AddSample(&makeTestUsageSample().ContainerUsageSample)
+	})
+}
+
+func TestClusterLabelSetMapOrphanGCAndVpasByNamespace(t *testing.T) {
+	ctx := context.Background()
+	cluster := NewClusterState(testGcPeriod)
+
+	vpaNS1 := addVpa(cluster, VpaID{Namespace: "ns-1", VpaName: "vpa-1"}, testAnnotations, "app = alpha", testTargetRef)
+	vpaNS2 := addVpa(cluster, VpaID{Namespace: "ns-2", VpaName: "vpa-2"}, testAnnotations, "app = beta", testTargetRef)
+	assert.True(t, cluster.MatchesVPALabels("ns-1", labels.Set{"app": "alpha"}))
+	assert.False(t, cluster.MatchesVPALabels("ns-1", labels.Set{"app": "beta"}))
+	assert.True(t, cluster.MatchesVPALabels("ns-2", labels.Set{"app": "beta"}))
+
+	pod1 := PodID{Namespace: "ns-1", PodName: "p1"}
+	pod2 := PodID{Namespace: "ns-1", PodName: "p2"}
+	cluster.AddOrUpdatePod(pod1, labels.Set{"app": "alpha"}, corev1.PodRunning)
+	cluster.AddOrUpdatePod(pod2, labels.Set{"app": "ephemeral"}, corev1.PodRunning)
+	assert.NoError(t, cluster.AddOrUpdateContainer(ContainerID{PodID: pod1, ContainerName: "c1"}, testRequest))
+	assert.NoError(t, cluster.AddOrUpdateContainer(ContainerID{PodID: pod2, ContainerName: "c1"}, testRequest))
+	assert.Len(t, cluster.labelSetMap, 2)
+	assert.Equal(t, 1, vpaNS1.PodCount)
+	assert.Equal(t, 0, vpaNS2.PodCount)
+
+	// Delete pod2 and run GC: its empty unreferenced aggregate state and labelSetMap entry should be swept.
+	cluster.DeletePod(pod2)
+	cluster.garbageCollectAggregateCollectionStates(ctx, time.Now(), &fakeControllerFetcher{key: nil})
+	assert.Len(t, cluster.aggregateStateMap, 1)
+	assert.Len(t, cluster.labelSetMap, 1)
+
+	// DeleteVpa updates vpasByNamespace and vpaSelectorStrs cleanly.
+	assert.NoError(t, cluster.DeleteVpa(vpaNS2.ID))
+	assert.False(t, cluster.MatchesVPALabels("ns-2", labels.Set{"app": "beta"}))
+	assert.Equal(t, len(cluster.vpas), cluster.vpasIndexedCount)
+}
+
+func TestPointerKeyedCheckpointPodIndexParity(t *testing.T) {
+	cluster := NewClusterState(testGcPeriod)
+	vpaA := addVpa(cluster, VpaID{Namespace: "ns-1", VpaName: "vpa-a"}, testAnnotations, "app = a", testTargetRef)
+	vpaB := addVpa(cluster, VpaID{Namespace: "ns-2", VpaName: "vpa-b"}, testAnnotations, "app = b", testTargetRef)
+
+	now := testTimestamp.Add(time.Hour)
+	// Add 2 streaming (lazy) pods under vpaA and 1 eager pod under vpaB.
+	syncGen := cluster.BeginPodSync()
+	for _, name := range []string{"pod-a1", "pod-a2"} {
+		podObj := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "ns-1",
+				Name:            name,
+				UID:             types.UID("uid-" + name),
+				ResourceVersion: "1",
+				Labels:          map[string]string{"app": "a"},
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "c1"}, {Name: "c2"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		ps := cluster.SyncPodUpsert(syncGen, nil, podObj)
+		cluster.SyncPodContainer(ps, "c1", testRequest)
+		cluster.SyncPodContainer(ps, "c2", testRequest)
+		// c1 is active (WindowEnd = testTimestamp + 24h > now); c2 stays empty (WindowEnd zero).
+		assert.NoError(t, cluster.AddSample(&ContainerUsageSampleWithKey{
+			Container:            ContainerID{PodID: ps.ID, ContainerName: "c1"},
+			ContainerUsageSample: ContainerUsageSample{MeasureStart: testTimestamp, Usage: 100 * 1024 * 1024, Resource: ResourceMemory},
+		}))
+	}
+	podB := PodID{Namespace: "ns-2", PodName: "pod-b1"}
+	cluster.AddOrUpdatePod(podB, labels.Set{"app": "b"}, corev1.PodRunning)
+	assert.NoError(t, cluster.AddOrUpdateContainer(ContainerID{PodID: podB, ContainerName: "worker"}, testRequest))
+	assert.NoError(t, cluster.AddSample(&ContainerUsageSampleWithKey{
+		Container:            ContainerID{PodID: podB, ContainerName: "worker"},
+		ContainerUsageSample: ContainerUsageSample{MeasureStart: testTimestamp, Usage: 200 * 1024 * 1024, Resource: ResourceMemory},
+	}))
+
+	idx := cluster.BuildCheckpointPodIndex(now)
+	for _, vpa := range []*Vpa{vpaA, vpaB} {
+		stateMap := vpa.AggregateStateByContainerName()
+		gotIndexed := make(map[*ContainerState]*AggregateContainerState)
+		idx.ForEachMatchingActiveContainer(vpa, stateMap, func(agg *AggregateContainerState, c *ContainerState) {
+			gotIndexed[c] = agg
+		})
+
+		gotSingle := make(map[*ContainerState]*AggregateContainerState)
+		cluster.ForEachMatchingActiveContainerForVPA(vpa, now, stateMap, func(agg *AggregateContainerState, c *ContainerState) {
+			gotSingle[c] = agg
+		})
+
+		wantRef := make(map[*ContainerState]*AggregateContainerState)
+		for _, pod := range cluster.Pods() {
+			for containerName, container := range pod.Containers {
+				if !container.IsBeforeWindowEnd(now) {
+					continue
+				}
+				state, exists := stateMap[containerName]
+				if !exists {
+					continue
+				}
+				if vpa.UsesAggregation(cluster.MakeAggregateStateKey(pod, containerName)) {
+					wantRef[container] = state
+				}
+			}
+		}
+
+		assert.NotEmpty(t, wantRef)
+		assert.Equal(t, wantRef, gotIndexed)
+		assert.Equal(t, wantRef, gotSingle)
+	}
+}
+
+func TestPodBlock1SpillPreservesPointerIdentity(t *testing.T) {
+	cluster := NewClusterState(testGcPeriod)
+	podObj := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "ns-1",
+			Name:            "single-ctr-pod",
+			UID:             types.UID("uid-single"),
+			ResourceVersion: "1",
+			Labels:          map[string]string{"app": "single"},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "c1"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	syncGen := cluster.BeginPodSync()
+	ps := cluster.SyncPodUpsert(syncGen, nil, podObj)
+	assert.Equal(t, 1, ps.inlineCap())
+	cluster.SyncPodContainer(ps, "c1", testRequest)
+	assert.True(t, ps.isContainersLazy())
+
+	c1 := cluster.GetContainer(ContainerID{PodID: ps.ID, ContainerName: "c1"})
+	assert.NotNil(t, c1)
+
+	// Adding a 2nd container spills from podBlock1 to Containers map without relocating c1.
+	cluster.SyncPodContainer(ps, "c2", testRequest)
+	assert.False(t, ps.isContainersLazy())
+	assert.Same(t, c1, ps.Containers["c1"])
+	assert.NotNil(t, ps.Containers["c2"])
+	name, ok := ps.containerNameOf(c1)
+	assert.True(t, ok)
+	assert.Equal(t, "c1", name)
+}
+
+func TestGetLabelSetKeyParityInterningAndZeroAlloc(t *testing.T) {
+	cluster := NewClusterState(testGcPeriod)
+	cases := []labels.Set{
+		{},
+		{"app": "web"},
+		{"a": "1", "a-b": "2", "a_b": "3", "a.b": "4", "a=b": "5", "aa": "6"},
+		{"k01": "v01", "k02": "v02", "k03": "v03", "k04": "v04", "k05": "v05", "k06": "v06",
+			"k07": "v07", "k08": "v08", "k09": "v09", "k10": "v10", "k11": "v11", "k12": "v12",
+			"k13": "v13", "k14": "v14", "k15": "v15", "k16": "v16", "k17": "v17", "k18": "v18"},
+		{"long-key-1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"long-key-2": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}
+
+	for _, ls := range cases {
+		k1 := cluster.getLabelSetKey(ls)
+		assert.Equal(t, ls.String(), string(k1))
+		// Second call with a fresh map copy must return the exact same backing string pointer.
+		lsCopy := make(labels.Set, len(ls))
+		maps.Copy(lsCopy, ls)
+		k2 := cluster.getLabelSetKey(lsCopy)
+		assert.Equal(t, k1, k2)
+		if len(k1) > 0 {
+			assert.Equal(t, unsafe.StringData(string(k1)), unsafe.StringData(string(k2)))
+		}
+	}
+
+	// Steady-state cache hit for typical <=16-label, <=256 B sets must allocate 0 bytes.
+	hotLabels := labels.Set{"app": "web", "tier": "frontend", "a": "1", "a-b": "2"}
+	_ = cluster.getLabelSetKey(hotLabels)
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = cluster.getLabelSetKey(hotLabels)
+	})
+	assert.Equal(t, float64(0), allocs)
+}
+
+func TestContainerLastMemorySampleExtremeTimestamps(t *testing.T) {
+	c := &ContainerState{}
+	assert.False(t, c.hasLastMemorySample())
+	assert.True(t, c.lastMemorySampleStart().IsZero())
+
+	timestamps := []time.Time{
+		time.Unix(0, 0).UTC(),
+		time.Date(1600, 1, 2, 3, 4, 5, 987654321, time.UTC),
+		time.Date(2300, 12, 31, 23, 59, 59, 123456789, time.UTC),
+	}
+	for _, ts := range timestamps {
+		c.setLastMemorySampleStart(ts)
+		assert.True(t, c.hasLastMemorySample())
+		assert.Equal(t, ts, c.lastMemorySampleStart())
+		assert.True(t, c.isBeforeLastMemorySample(ts.Add(-time.Nanosecond)))
+		assert.False(t, c.isBeforeLastMemorySample(ts))
+		assert.False(t, c.isBeforeLastMemorySample(ts.Add(time.Nanosecond)))
+	}
+	c.setLastMemorySampleStart(time.Time{})
+	assert.False(t, c.hasLastMemorySample())
+	assert.True(t, c.lastMemorySampleStart().IsZero())
 }

@@ -200,7 +200,7 @@ func buildAggregateContainerStateMapWithIndexAndScratch(vpa *model.Vpa, podIndex
 		return aggregateContainerStateMap
 	}
 	podIndex.ForEachMatchingActiveContainer(vpa, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
-		if now.Before(container.WindowEnd) {
+		if container.IsBeforeWindowEnd(now) {
 			scratch.EnsureOwnedMemoryByState(aggregateContainerState)
 			subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
 		}
@@ -229,7 +229,7 @@ func buildAggregateContainerStateMapWithScratch(vpa *model.Vpa, cluster model.Cl
 	}
 	if indexer, ok := cluster.(model.CheckpointPodIndexer); ok {
 		indexer.ForEachMatchingActiveContainerForVPA(vpa, now, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
-			if now.Before(container.WindowEnd) {
+			if container.IsBeforeWindowEnd(now) {
 				scratch.EnsureOwnedMemoryByState(aggregateContainerState)
 				subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
 			}
@@ -238,7 +238,7 @@ func buildAggregateContainerStateMapWithScratch(vpa *model.Vpa, cluster model.Cl
 	}
 	for _, pod := range cluster.Pods() {
 		for containerName, container := range pod.Containers {
-			if !now.Before(container.WindowEnd) {
+			if !container.IsBeforeWindowEnd(now) {
 				continue
 			}
 			aggregateContainerState, exists := aggregateContainerStateMap[containerName]
@@ -274,7 +274,7 @@ func buildAggregateContainerStateMap(vpa *model.Vpa, cluster model.ClusterState,
 	}
 	for _, pod := range cluster.Pods() {
 		for containerName, container := range pod.Containers {
-			if !now.Before(container.WindowEnd) {
+			if !container.IsBeforeWindowEnd(now) {
 				continue
 			}
 			aggregateContainerState, exists := aggregateContainerStateMap[containerName]
@@ -291,7 +291,7 @@ func buildAggregateContainerStateMap(vpa *model.Vpa, cluster model.ClusterState,
 }
 
 func subtractCurrentContainerMemoryPeak(a *model.AggregateContainerState, container *model.ContainerState, now time.Time) {
-	if now.Before(container.WindowEnd) {
-		a.AggregateMemoryPeaks.SubtractSample(model.BytesFromMemoryAmount(container.GetMaxMemoryPeak()), 1.0, container.WindowEnd)
+	if container.IsBeforeWindowEnd(now) {
+		a.AggregateMemoryPeaks.SubtractSample(model.BytesFromMemoryAmount(container.GetMaxMemoryPeak()), 1.0, container.WindowEnd())
 	}
 }

@@ -485,8 +485,12 @@ func AggregateStateByContainerName[M ~map[K]*AggregateContainerState, K interfac
 // that creates ContainerStateAgregator for container if it is no longer
 // present in the cluster state.
 type ContainerStateAggregatorProxy struct {
-	containerID ContainerID
-	cluster     *clusterState
+	containerID    ContainerID
+	cluster        *clusterState
+	cachedPod      *PodState
+	cachedAgg      *AggregateContainerState
+	cachedLabelKey labelSetKey
+	cachedGen      uint64
 }
 
 // NewContainerStateAggregatorProxy creates a ContainerStateAggregatorProxy
@@ -499,7 +503,23 @@ func NewContainerStateAggregatorProxy(cluster *clusterState, containerID Contain
 }
 
 func (p *ContainerStateAggregatorProxy) resolve() *AggregateContainerState {
-	return p.cluster.findOrCreateAggregateContainerState(p.containerID)
+	if p.cachedAgg != nil &&
+		p.cachedPod != nil &&
+		!p.cachedPod.isDeleted() &&
+		p.cachedPod.labelSetKey == p.cachedLabelKey &&
+		p.cachedGen == p.cluster.gcGeneration {
+		return p.cachedAgg
+	}
+	pod, podExists := p.cluster.pods[p.containerID.PodID]
+	if !podExists {
+		panic(fmt.Sprintf("Pod not present in the ClusterState: %s/%s", p.containerID.Namespace, p.containerID.PodName))
+	}
+	agg := p.cluster.findOrCreateAggregateContainerStateForPod(pod, p.containerID.ContainerName)
+	p.cachedPod = pod
+	p.cachedAgg = agg
+	p.cachedLabelKey = pod.labelSetKey
+	p.cachedGen = p.cluster.gcGeneration
+	return agg
 }
 
 // AddSample adds a container sample to the aggregator.

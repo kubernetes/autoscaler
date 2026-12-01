@@ -59,27 +59,6 @@ const (
 
 var nothingSelectorStr = labels.Nothing().String()
 
-type podSyncer interface {
-	BeginPodSync() uint64
-	SyncPodStart(syncGen uint64, pod *corev1.Pod) (podState *model.PodState, exists, unchanged bool, counts [4]uint16)
-	SyncPodUpsert(syncGen uint64, podState *model.PodState, pod *corev1.Pod) *model.PodState
-	SyncPodContainer(podState *model.PodState, containerName string, request model.Resources)
-	SyncPodFinish(podState *model.PodState, pod *corev1.Pod, counts [4]uint32)
-	CollectUnseenPods(syncGen uint64, dst []model.PodID) []model.PodID
-}
-
-type streamingMetricsFeeder interface {
-	AddContainerMetricsCPUMem(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount, memorySaveMode bool, hint *model.PodState) (*model.PodState, int, int)
-}
-
-type realTimeMetricsFeeder interface {
-	AddContainerMetrics(id model.ContainerID, snapshotTime time.Time, usage model.Resources, memorySaveMode bool, hint *model.PodState) (*model.PodState, int, int)
-}
-
-type selectorWithStringFetcher interface {
-	FetchWithString(ctx context.Context, vpa *vpa_types.VerticalPodAutoscaler) (labels.Selector, string, error)
-}
-
 // ClusterStateFeeder can update state of clusterState object.
 type ClusterStateFeeder interface {
 	// InitFromHistoryProvider loads historical pod spec into clusterState.
@@ -538,7 +517,7 @@ func (feeder *clusterStateFeeder) LoadVPAs(ctx context.Context) {
 // LoadPods loads pod into the cluster state.
 func (feeder *clusterStateFeeder) LoadPods() {
 	if streamer, ok := feeder.specClient.(spec.PodSpecStreamer); ok {
-		if syncer, ok := feeder.clusterState.(podSyncer); ok {
+		if syncer, ok := feeder.clusterState.(model.PodSyncer); ok {
 			feeder.loadPodsStreaming(streamer, syncer)
 			return
 		}
@@ -585,7 +564,7 @@ func (feeder *clusterStateFeeder) LoadPods() {
 	}
 }
 
-func (feeder *clusterStateFeeder) loadPodsStreaming(streamer spec.PodSpecStreamer, syncer podSyncer) {
+func (feeder *clusterStateFeeder) loadPodsStreaming(streamer spec.PodSpecStreamer, syncer model.PodSyncer) {
 	pods, err := streamer.ListPods()
 	if err != nil {
 		klog.ErrorS(err, "Cannot get SimplePodSpecs, skipping LoadPods cycle")
@@ -658,7 +637,7 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 	containerCount := 0
 
 	if streamer, ok := feeder.metricsClient.(metrics.MetricsStreamer); ok {
-		if streamFeeder, ok := feeder.clusterState.(streamingMetricsFeeder); ok {
+		if streamFeeder, ok := feeder.clusterState.(model.StreamingMetricsFeeder); ok {
 			var cachedPod *model.PodState
 			var err error
 			containerCount, err = streamer.StreamContainersMetrics(ctx, func(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount) {
@@ -687,7 +666,7 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 			klog.ErrorS(err, "Cannot get ContainerMetricsSnapshot from MetricsClient")
 		}
 		containerCount = len(containersMetrics)
-		if metricsFeeder, ok := feeder.clusterState.(realTimeMetricsFeeder); ok {
+		if metricsFeeder, ok := feeder.clusterState.(model.RealTimeMetricsFeeder); ok {
 			var cachedPod *model.PodState
 			for _, containerMetrics := range containersMetrics {
 				var added, dropped int
@@ -704,8 +683,7 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 		} else {
 			for _, containerMetrics := range containersMetrics {
 				// Container metrics are fetched for all pods, however, not all pod states are tracked in memory saver mode.
-				if pod, exists := feeder.clusterState.Pods()[containerMetrics.ID.PodID]; exists && pod != nil &&
-					slices.Contains(pod.InitContainers, containerMetrics.ID.ContainerName) {
+				if slices.Contains(feeder.clusterState.GetInitContainers(containerMetrics.ID.PodID), containerMetrics.ID.ContainerName) {
 					if klog.V(3).Enabled() {
 						klog.V(3).InfoS("Skipping metric samples for init container", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName)
 					}
@@ -845,7 +823,7 @@ func (feeder *clusterStateFeeder) getSelector(ctx context.Context, vpa *vpa_type
 		hasSelectorStr bool
 		fetchErr       error
 	)
-	if strFetcher, ok := feeder.selectorFetcher.(selectorWithStringFetcher); ok {
+	if strFetcher, ok := feeder.selectorFetcher.(target.VpaTargetSelectorWithStringFetcher); ok {
 		selector, selectorStr, fetchErr = strFetcher.FetchWithString(ctx, vpa)
 		hasSelectorStr = fetchErr == nil && selector != nil
 	} else {
