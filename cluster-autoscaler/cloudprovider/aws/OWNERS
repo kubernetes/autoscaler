@@ -1,6 +1,5 @@
 approvers:
 - DerekFrank
-- Ignoramuss
 - jmdeal
 emeritus_approvers:
 - Jeffwan
@@ -9,7 +8,6 @@ emeritus_approvers:
 - gjtempleton
 reviewers:
 - DerekFrank
-- Ignoramuss
 - jmdeal
 
 labels:
