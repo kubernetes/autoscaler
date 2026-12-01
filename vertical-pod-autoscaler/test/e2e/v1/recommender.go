@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
+	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/test/e2e/utils"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -532,6 +534,52 @@ var _ = utils.RecommenderE2eDescribe("VPA CRD object", func() {
 				float64(currentMemory)/float64(oomReplicationControllerRequestLimit),
 				int64(customBumpMemory),
 				oomBumpUpRatio))
+	})
+})
+
+var _ = utils.RecommenderE2eDescribe("VPA CRD object with recommendationPercentiles", func() {
+	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
+	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
+
+	f.It("sets ConfigInvalid for a target outside the bounds and clears it once fixed", framework.WithFeatureGate(features.PerVPAConfig), func() {
+		ginkgo.By("Setting up a hamster deployment")
+		_ = SetupHamsterDeployment(f, "100m", "100Mi", 1)
+
+		// 99 is above the recommender's default upper bound percentile (95).
+		ginkgo.By("Setting up a VPA with a CPU target percentile above the upper bound")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithContainer(containerName).
+			Get()
+		vpaCRD.Spec.ResourcePolicy = &vpa_types.PodResourcePolicy{
+			ContainerPolicies: []vpa_types.ContainerResourcePolicy{{
+				ContainerName: containerName,
+				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
+					CPU: &vpa_types.ResourcePercentiles{Target: 99},
+				},
+			}},
+		}
+		utils.InstallVPA(f, vpaCRD)
+		vpaClientSet := utils.GetVpaClientSet(f)
+
+		ginkgo.By("Waiting for ConfigInvalid to be set")
+		_, err := utils.WaitForVPAMatch(vpaClientSet, vpaCRD, vpa_api_util.HasConfigInvalidCondition)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		ginkgo.By("Moving the CPU target percentile inside the bounds")
+		patch := []byte(`[{"op":"replace","path":"/spec/resourcePolicy/containerPolicies/0/recommendationPercentiles/cpu/target","value":90}]`)
+		_, err = vpaClientSet.AutoscalingV1().VerticalPodAutoscalers(f.Namespace.Name).Patch(context.TODO(), vpaCRD.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		ginkgo.By("Waiting for ConfigInvalid to be cleared and a recommendation to be served")
+		_, err = utils.WaitForVPAMatch(vpaClientSet, vpaCRD, func(vpa *vpa_types.VerticalPodAutoscaler) bool {
+			return !vpa_api_util.HasConfigInvalidCondition(vpa) &&
+				vpa.Status.Recommendation != nil && len(vpa.Status.Recommendation.ContainerRecommendations) > 0
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
 })
 

@@ -164,7 +164,7 @@ The feature is internal to the VPA controllers and depends on no new Kubernetes 
 
 **E2E tests:**
 
-- A VPA with a CPU target inside the bounds gets a different CPU target than an identical VPA without the override; memory is unchanged.
+- Moving a VPA's CPU target from outside to inside the bounds removes `ConfigInvalid`, and the VPA gets a recommendation.
 - A VPA with a target outside the bounds gets `ConfigInvalid=True` and its pods are not evicted.
 
 ## Examples

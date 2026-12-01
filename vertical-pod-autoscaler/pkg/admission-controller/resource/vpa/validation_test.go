@@ -207,6 +207,25 @@ func TestAllowPerVPAConfig(t *testing.T) {
 			expected:    true,
 		},
 		{
+			name: "feature disabled but RecommendationPercentiles set returns true",
+			oldObj: &vpa_types.VerticalPodAutoscaler{
+				Spec: vpa_types.VerticalPodAutoscalerSpec{
+					ResourcePolicy: &vpa_types.PodResourcePolicy{
+						ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+							{
+								ContainerName: "app",
+								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
+									CPU: &vpa_types.ResourcePercentiles{Target: 95},
+								},
+							},
+						},
+					},
+				},
+			},
+			featureFlag: false,
+			expected:    true,
+		},
+		{
 			name: "feature disabled and no per-vpa config returns false",
 			oldObj: &vpa_types.VerticalPodAutoscaler{
 				Spec: vpa_types.VerticalPodAutoscalerSpec{
