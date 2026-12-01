@@ -24,3 +24,15 @@ import (
 type RecommendationPostProcessor interface {
 	Process(vpa *vpa_types.VerticalPodAutoscaler, recommendation *vpa_types.RecommendedPodResources) *vpa_types.RecommendedPodResources
 }
+
+// inPlacePostProcessor is an optional internal interface implemented by
+// post-processors that treat input ResourceList maps as immutable
+// (copy-on-write) and may reuse unchanged ResourceList maps from prevRec.
+type inPlacePostProcessor interface {
+	processOwned(
+		vpa *vpa_types.VerticalPodAutoscaler,
+		recommendation *vpa_types.RecommendedPodResources,
+		prevRec *vpa_types.RecommendedPodResources,
+		humanizeMemory bool,
+	) *vpa_types.RecommendedPodResources
+}

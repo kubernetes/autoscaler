@@ -17,14 +17,15 @@ limitations under the License.
 package model
 
 import (
-	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -201,21 +202,21 @@ func TestUpdateRecommendation(t *testing.T) {
 					}
 				}
 
-				vpa.aggregateContainerStates[aggregateStateKey{
+				vpa.putInternalAgg(aggregateStateKey{
 					namespace:     namespace,
 					containerName: container,
-				}] = state
+				}, state)
 			}
 			vpa.UpdateRecommendation(tc.recommendation)
 			assert.Equal(t, vpa.GetRecommendation(), tc.recommendation)
-			for key, state := range vpa.aggregateContainerStates {
-				expected, ok := tc.expectedLast[key.ContainerName()]
+			vpa.forEachAggregation(func(containerName string, state *AggregateContainerState) {
+				expected, ok := tc.expectedLast[containerName]
 				if !ok {
 					assert.Nil(t, state.lastRecommendation)
 				} else {
 					assert.Equal(t, expected, state.lastRecommendation)
 				}
-			}
+			})
 		})
 	}
 }
@@ -367,6 +368,9 @@ func TestUseAggregationIfMatching(t *testing.T) {
 			aggregationUnderTest := &AggregateContainerState{}
 			for _, container := range tc.aggregations {
 				containerKey, aggregation := testAggregation(vpa, container, labels.Set(testLabels).String())
+				if vpa.aggregateContainerStates == nil {
+					vpa.aggregateContainerStates = make(aggregateContainerStatesMap)
+				}
 				vpa.aggregateContainerStates[containerKey] = aggregation
 				if container == tc.container {
 					aggregationUnderTest = aggregation
@@ -375,16 +379,16 @@ func TestUseAggregationIfMatching(t *testing.T) {
 			vpa.SetResourcePolicy(tc.resourcePolicy)
 
 			vpa.UseAggregationIfMatching(key, aggregationUnderTest)
-			assert.Len(t, vpa.aggregateContainerStates, len(tc.expectedNeedsRecommendation), "AggregateContainerStates has unexpected size")
+			assert.Equal(t, len(tc.expectedNeedsRecommendation), vpa.aggregationCount(), "AggregateContainerStates has unexpected size")
 			for container, expectedNeedsRecommendation := range tc.expectedNeedsRecommendation {
 				found := false
-				for key, state := range vpa.aggregateContainerStates {
-					if key.ContainerName() == container {
+				vpa.forEachAggregation(func(containerName string, state *AggregateContainerState) {
+					if containerName == container {
 						found = true
 						assert.Equal(t, expectedNeedsRecommendation, state.NeedsRecommendation(),
 							"Unexpected NeedsRecommendation result for container %s", container)
 					}
-				}
+				})
 				assert.True(t, found, "Container %s not found in aggregateContainerStates", container)
 			}
 			assert.Equal(t, tc.expectedUpdateMode, aggregationUnderTest.GetUpdateMode())
@@ -427,11 +431,13 @@ func TestDeleteAggregation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			vpa := Vpa{
-				aggregateContainerStates: tc.aggregateContainerStates,
+			var vpa Vpa
+			for k, agg := range tc.aggregateContainerStates {
+				ak := k.(aggregateStateKey)
+				vpa.putInternalAgg(ak, agg)
 			}
 			vpa.DeleteAggregation(tc.delet)
-			assert.Equal(t, 0, len(vpa.aggregateContainerStates))
+			assert.Equal(t, 0, vpa.aggregationCount())
 		})
 	}
 }
@@ -584,15 +590,17 @@ func TestSetResourcePolicy(t *testing.T) {
 			vpa := NewVpa(VpaID{Namespace: "test-namespace", VpaName: "my-favourite-vpa"}, selector, anyTime)
 			for _, container := range tc.containers {
 				containerKey, aggregation := testAggregation(vpa, container, labels.Set(testLabels).String())
+				if vpa.aggregateContainerStates == nil {
+					vpa.aggregateContainerStates = make(aggregateContainerStatesMap)
+				}
 				vpa.aggregateContainerStates[containerKey] = aggregation
 			}
 			vpa.SetResourcePolicy(tc.resourcePolicy)
 			assert.Equal(t, tc.resourcePolicy, vpa.ResourcePolicy)
-			for key, state := range vpa.aggregateContainerStates {
-				containerName := key.ContainerName()
+			vpa.forEachAggregation(func(containerName string, state *AggregateContainerState) {
 				assert.Equal(t, tc.expectedScalingMode[containerName], state.GetScalingMode(), "Unexpected scaling mode for container %s", containerName)
 				assert.Equal(t, tc.expectedNeedsRecommendation[containerName], state.NeedsRecommendation(), "Unexpected needs recommendation for container %s", containerName)
-			}
+			})
 		})
 	}
 }
@@ -631,28 +639,187 @@ func (k mockAggregateStateKey) Labels() labels.Labels {
 	return labels
 }
 
-func TestVpaUnboxedInternalAggEntriesAndCheckpointName(t *testing.T) {
-	cluster := NewClusterState(testGcPeriod)
-	vpa := addTestVpa(cluster)
-	assert.Equal(t, "vpa-1-app", vpa.CheckpointName("app"))
-	assert.Equal(t, "vpa-1-app", vpa.CheckpointName("app"))
+func TestAggregateStateScratchParityAndCOW(t *testing.T) {
+	selector, err := labels.Parse(testSelectorStr)
+	assert.NoError(t, err)
 
-	// Populate > internalAggIndexThreshold (16) distinct label sets so the
-	// internalAggIndex map promotion and swap-delete path are exercised.
-	var keys []AggregateStateKey
-	for i := range 20 {
-		podID := PodID{Namespace: testVpaID.Namespace, PodName: fmt.Sprintf("pod-%d", i)}
-		lbls := labels.Set{"label-1": "value-1", "shard": fmt.Sprintf("s-%d", i)}
-		cluster.AddOrUpdatePod(podID, lbls, corev1.PodRunning)
-		cid := ContainerID{PodID: podID, ContainerName: "app"}
-		assert.NoError(t, cluster.AddOrUpdateContainer(cid, testRequest))
-		keys = append(keys, cluster.aggregateStateKeyForContainerID(cid))
+	vpa := NewVpa(VpaID{Namespace: "ns", VpaName: "vpa-scratch"}, selector, anyTime)
+	scalingModeOff := vpa_types.ContainerScalingModeOff
+	scalingModeAuto := vpa_types.ContainerScalingModeAuto
+	vpa.ResourcePolicy = &vpa_types.PodResourcePolicy{
+		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+			{ContainerName: "off-container", Mode: &scalingModeOff},
+			{ContainerName: "single", Mode: &scalingModeAuto},
+		},
 	}
-	assert.Equal(t, 20, vpa.aggregationCount())
-	for _, k := range keys {
-		assert.True(t, vpa.UsesAggregation(k))
+
+	now := time.Unix(1000, 0)
+	addSamples := func(agg *AggregateContainerState, cpuCores float64, memBytes float64, ts time.Time) {
+		agg.AddSample(&ContainerUsageSample{
+			MeasureStart: ts,
+			Usage:        CPUAmountFromCores(cpuCores),
+			Resource:     ResourceCPU,
+		})
+		agg.AddSample(&ContainerUsageSample{
+			MeasureStart: ts,
+			Usage:        MemoryAmountFromBytes(memBytes),
+			Resource:     ResourceMemory,
+		})
 	}
-	vpa.DeleteAggregation(keys[3])
-	assert.False(t, vpa.UsesAggregation(keys[3]))
-	assert.Equal(t, 19, vpa.aggregationCount())
+
+	vpa.aggregateContainerStates = aggregateContainerStatesMap{}
+
+	// Single-contributor container (borrows live histogram until COW).
+	singleAgg := NewAggregateContainerState()
+	addSamples(singleAgg, 1.5, 256*1024*1024, now)
+	vpa.aggregateContainerStates[mockAggregateStateKey{namespace: "ns", containerName: "single", labels: "a=1"}] = singleAgg
+
+	// Multi-contributor container (2 live aggregations + 1 initial checkpoint aggregation).
+	multiAgg1 := NewAggregateContainerState()
+	addSamples(multiAgg1, 0.5, 128*1024*1024, now)
+	multiAgg2 := NewAggregateContainerState()
+	addSamples(multiAgg2, 2.0, 512*1024*1024, now.Add(time.Minute))
+	multiInit := NewAggregateContainerState()
+	addSamples(multiInit, 1.0, 300*1024*1024, now.Add(-time.Minute))
+	vpa.aggregateContainerStates[mockAggregateStateKey{namespace: "ns", containerName: "multi", labels: "a=1"}] = multiAgg1
+	vpa.aggregateContainerStates[mockAggregateStateKey{namespace: "ns", containerName: "multi", labels: "a=2"}] = multiAgg2
+	vpa.ContainersInitialAggregateState["multi"] = multiInit
+
+	// Off-mode container must be skipped by PolicyWithScratch, included by CheckpointWithScratch.
+	offAgg := NewAggregateContainerState()
+	addSamples(offAgg, 3.0, 64*1024*1024, now)
+	vpa.aggregateContainerStates[mockAggregateStateKey{namespace: "ns", containerName: "off-container", labels: "a=1"}] = offAgg
+
+	scratch := NewAggregateStateScratch()
+
+	// 1. Policy-filtered aggregation parity across repeated scratch reuse.
+	refAll := vpa.AggregateStateByContainerName()
+	for iter := range 3 {
+		gotPolicy := vpa.AggregateStateByContainerNameForPolicyWithScratch(scratch)
+		assert.NotContains(t, gotPolicy, "off-container")
+		assert.Contains(t, gotPolicy, "single")
+		assert.Contains(t, gotPolicy, "multi")
+		assert.Nil(t, singleAgg.ScalingMode, "live singleAgg ScalingMode must not be mutated")
+		assert.NotNil(t, gotPolicy["single"].ScalingMode)
+		assert.Equal(t, scalingModeAuto, *gotPolicy["single"].ScalingMode)
+
+		for _, name := range []string{"single", "multi"} {
+			assert.True(t, gotPolicy[name].AggregateCPUUsage.Equals(refAll[name].AggregateCPUUsage), "iter %d cpu %s", iter, name)
+			assert.True(t, gotPolicy[name].AggregateMemoryPeaks.Equals(refAll[name].AggregateMemoryPeaks), "iter %d mem %s", iter, name)
+			assert.Equal(t, refAll[name].TotalSamplesCount, gotPolicy[name].TotalSamplesCount)
+			assert.True(t, gotPolicy[name].FirstSampleStart.Equal(refAll[name].FirstSampleStart))
+			assert.True(t, gotPolicy[name].LastSampleStart.Equal(refAll[name].LastSampleStart))
+		}
+	}
+
+	// Verify slice-based AggregateStateEntriesForPolicyWithScratch parity.
+	gotEntries := vpa.AggregateStateEntriesForPolicyWithScratch(scratch)
+	assert.Len(t, gotEntries, 2)
+	for _, entry := range gotEntries {
+		assert.Contains(t, []string{"single", "multi"}, entry.ContainerName)
+		assert.True(t, entry.State.AggregateCPUUsage.Equals(refAll[entry.ContainerName].AggregateCPUUsage))
+		assert.True(t, entry.State.AggregateMemoryPeaks.Equals(refAll[entry.ContainerName].AggregateMemoryPeaks))
+	}
+
+	// 2. Checkpoint aggregation includes off-container and COW protects live memory histograms.
+	singleMemBefore := singleAgg.AggregateMemoryPeaks.Percentile(0.9)
+	gotCheckpoint := vpa.AggregateStateByContainerNameForCheckpointWithScratch(scratch)
+	assert.Contains(t, gotCheckpoint, "off-container")
+	assert.Contains(t, gotCheckpoint, "single")
+	assert.Contains(t, gotCheckpoint, "multi")
+
+	scratch.EnsureOwnedMemoryByState(gotCheckpoint["single"])
+	gotCheckpoint["single"].SubtractSample(&ContainerUsageSample{
+		MeasureStart: now,
+		Usage:        MemoryAmountFromBytes(256 * 1024 * 1024),
+		Resource:     ResourceMemory,
+	})
+	assert.True(t, gotCheckpoint["single"].AggregateMemoryPeaks.IsEmpty(), "scratch memory should have sample subtracted")
+	assert.False(t, singleAgg.AggregateMemoryPeaks.IsEmpty(), "live singleAgg memory must remain intact after COW")
+	assert.Equal(t, singleMemBefore, singleAgg.AggregateMemoryPeaks.Percentile(0.9))
+}
+
+func TestVpaSliceConditionsParityAndCOW(t *testing.T) {
+	vpa := NewVpa(VpaID{Namespace: "ns", VpaName: "vpa-conds"}, labels.Nothing(), anyTime)
+
+	// Empty conditions returns non-nil empty slice matching legacy AsList().
+	st0 := vpa.AsStatus()
+	assert.NotNil(t, st0.Conditions)
+	assert.Empty(t, st0.Conditions)
+	assert.True(t, vpa.HasMatchedPods())
+
+	// SetCondition preserves sorted order and LastTransitionTime when status is unchanged.
+	vpa.SetCondition(vpa_types.RecommendationProvided, true, "", "")
+	vpa.SetCondition(vpa_types.FetchingHistory, true, "Fetching", "loading")
+	st1 := vpa.AsStatus()
+	assert.Len(t, st1.Conditions, 2)
+	assert.Equal(t, vpa_types.FetchingHistory, st1.Conditions[0].Type)
+	assert.Equal(t, vpa_types.RecommendationProvided, st1.Conditions[1].Type)
+	origTransition := st1.Conditions[1].LastTransitionTime
+
+	// Re-setting same status with different reason preserves LastTransitionTime and COW-isolates st1.
+	vpa.SetCondition(vpa_types.RecommendationProvided, true, "Updated", "msg")
+	st2 := vpa.AsStatus()
+	assert.Equal(t, "", st1.Conditions[1].Reason, "prior AsStatus snapshot must not be mutated")
+	assert.Equal(t, "Updated", st2.Conditions[1].Reason)
+	assert.True(t, origTransition.Time.Equal(st2.Conditions[1].LastTransitionTime.Time))
+
+	// SetConditionsFromAPI handles unsorted input and last-wins deduplication.
+	t1 := metav1.NewTime(time.Unix(100, 0).UTC())
+	t2 := metav1.NewTime(time.Unix(200, 0).UTC())
+	vpa.SetConditionsFromAPI([]vpa_types.VerticalPodAutoscalerCondition{
+		{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionFalse, Reason: "first", LastTransitionTime: t1},
+		{Type: vpa_types.NoPodsMatched, Status: corev1.ConditionTrue, Reason: "NoPodsMatched", LastTransitionTime: t1},
+		{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, Reason: "second", LastTransitionTime: t2},
+	})
+	st3 := vpa.AsStatus()
+	assert.Len(t, st3.Conditions, 2)
+	assert.Equal(t, vpa_types.NoPodsMatched, st3.Conditions[0].Type)
+	assert.Equal(t, vpa_types.RecommendationProvided, st3.Conditions[1].Type)
+	assert.Equal(t, corev1.ConditionTrue, st3.Conditions[1].Status)
+	assert.Equal(t, "second", st3.Conditions[1].Reason)
+	assert.False(t, vpa.HasMatchedPods())
+
+	// Repeating the same unsorted/duplicate API conditions allocates 0 times.
+	unsortedDup := []vpa_types.VerticalPodAutoscalerCondition{
+		{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionFalse, Reason: "first", LastTransitionTime: t1},
+		{Type: vpa_types.NoPodsMatched, Status: corev1.ConditionTrue, Reason: "NoPodsMatched", LastTransitionTime: t1},
+		{Type: vpa_types.RecommendationProvided, Status: corev1.ConditionTrue, Reason: "second", LastTransitionTime: t2},
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		vpa.SetConditionsFromAPI(unsortedDup)
+	})
+	assert.Equal(t, 0.0, allocs, "unchanged unsorted/duplicate conditions must allocate 0 times")
+
+	// SetConditionsMap backfills missing Type field from map key.
+	vpaMap := NewVpa(VpaID{Namespace: "ns", VpaName: "vpa-map"}, labels.Nothing(), anyTime)
+	vpaMap.SetConditionsMap(vpaConditionsMap{
+		vpa_types.NoPodsMatched: {Status: corev1.ConditionTrue, Reason: "NoPodsMatched"},
+	})
+	assert.True(t, vpaMap.ConditionActive(vpa_types.NoPodsMatched))
+	assert.False(t, vpaMap.HasMatchedPods())
+
+	// DeleteCondition removes NoPodsMatched without mutating st3.
+	vpa.DeleteCondition(vpa_types.NoPodsMatched)
+	assert.Len(t, st3.Conditions, 2)
+	assert.True(t, vpa.HasMatchedPods())
+	assert.Len(t, vpa.AsStatus().Conditions, 1)
+
+	// Concurrent UpdateConditions and AsStatus reads must be race-free under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				vpa.UpdateConditions((id+i)%2 == 0)
+				st := vpa.AsStatus()
+				for _, c := range st.Conditions {
+					_ = c.Type
+					_ = c.Status
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

@@ -296,14 +296,6 @@ func (cluster *clusterState) RecordOOM(containerID ContainerID, timestamp time.T
 func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAutoscaler, selector labels.Selector) error {
 	vpaID := VpaID{Namespace: apiObject.Namespace, VpaName: apiObject.Name}
 	annotationsMap := apiObject.Annotations
-	conditionsMap := make(vpaConditionsMap)
-	for _, condition := range apiObject.Status.Conditions {
-		conditionsMap[condition.Type] = condition
-	}
-	var currentRecommendation *vpa_types.RecommendedPodResources
-	if conditionsMap[vpa_types.RecommendationProvided].Status == corev1.ConditionTrue {
-		currentRecommendation = apiObject.Status.Recommendation
-	}
 
 	vpa, vpaExists := cluster.vpas[vpaID]
 	if vpaExists && (vpa.PodSelector.String() != selector.String()) {
@@ -322,7 +314,11 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 	}
 	vpa.TargetRef = apiObject.Spec.TargetRef
 	vpa.Annotations = annotationsMap
-	vpa.SetConditionsMap(conditionsMap)
+	vpa.SetConditionsFromAPI(apiObject.Status.Conditions)
+	var currentRecommendation *vpa_types.RecommendedPodResources
+	if vpa.ConditionActive(vpa_types.RecommendationProvided) {
+		currentRecommendation = apiObject.Status.Recommendation
+	}
 	vpa.SetRecommendationDirect(currentRecommendation)
 	vpa.SetUpdateMode(apiObject.Spec.UpdatePolicy)
 	vpa.SetResourcePolicy(apiObject.Spec.ResourcePolicy)
@@ -711,20 +707,32 @@ func (cluster *clusterState) ForEachMatchingActiveContainerForVPA(vpa *Vpa, now 
 // keep track of empty recommendations and log information about them
 // periodically.
 func (cluster *clusterState) RecordRecommendation(vpa *Vpa, now time.Time) error {
-	cluster.mutex.Lock()
-	defer cluster.mutex.Unlock()
-	if vpa.HasRecommendation() {
-		delete(cluster.emptyVPAs, vpa.ID)
+	return cluster.RecordRecommendationForID(vpa.ID, vpa.HasRecommendation(), now)
+}
+
+// RecordRecommendationForID updates empty-recommendation tracking for vpaID
+// using a pre-computed hasRecommendation flag without re-locking vpa.mutex.
+func (cluster *clusterState) RecordRecommendationForID(vpaID VpaID, hasRecommendation bool, now time.Time) error {
+	if hasRecommendation {
+		cluster.mutex.RLock()
+		_, wasEmpty := cluster.emptyVPAs[vpaID]
+		cluster.mutex.RUnlock()
+		if !wasEmpty {
+			return nil
+		}
+		cluster.mutex.Lock()
+		delete(cluster.emptyVPAs, vpaID)
+		cluster.mutex.Unlock()
 		return nil
 	}
-	lastLogged, ok := cluster.emptyVPAs[vpa.ID]
+	cluster.mutex.Lock()
+	defer cluster.mutex.Unlock()
+	lastLogged, ok := cluster.emptyVPAs[vpaID]
 	if !ok {
-		cluster.emptyVPAs[vpa.ID] = now
-	} else {
-		if lastLogged.Add(RecommendationMissingMaxDuration).Before(now) {
-			cluster.emptyVPAs[vpa.ID] = now
-			return fmt.Errorf("VPA %s/%s is missing recommendation for more than %v", vpa.ID.Namespace, vpa.ID.VpaName, RecommendationMissingMaxDuration)
-		}
+		cluster.emptyVPAs[vpaID] = now
+	} else if lastLogged.Add(RecommendationMissingMaxDuration).Before(now) {
+		cluster.emptyVPAs[vpaID] = now
+		return fmt.Errorf("VPA %s/%s is missing recommendation for more than %v", vpaID.Namespace, vpaID.VpaName, RecommendationMissingMaxDuration)
 	}
 	return nil
 }

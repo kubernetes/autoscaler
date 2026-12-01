@@ -36,7 +36,9 @@ limitations under the License.
 package model
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -65,6 +67,9 @@ const (
 var (
 	// DefaultControlledResources is a default value of Spec.ResourcePolicy.ContainerPolicies[].ControlledResources.
 	DefaultControlledResources = []ResourceName{ResourceCPU, ResourceMemory}
+	// defaultScalingModeAuto is a shared read-only default value to avoid
+	// per-call heap allocations in UpdateFromPolicy.
+	defaultScalingModeAuto = vpa_types.ContainerScalingModeAuto
 )
 
 // ContainerStateAggregator is an interface for objects that consume and
@@ -99,47 +104,61 @@ type ContainerStateAggregator interface {
 // (see NewAggregateContainerState()).
 // Implements ContainerStateAggregator interface.
 type AggregateContainerState struct {
+	// Pointer-bearing fields are grouped at the start of the struct to minimize
+	// Go GC pointer bitmap scan length (ptrdata).
 	// AggregateCPUUsage is a distribution of all CPU samples.
 	AggregateCPUUsage util.Histogram
 	// AggregateMemoryPeaks is a distribution of memory peaks from all containers:
 	// each container should add one peak per memory aggregation interval (e.g. once every 24h).
 	AggregateMemoryPeaks util.Histogram
 	// Note: first/last sample timestamps as well as the sample count are based only on CPU samples.
-	FirstSampleStart  time.Time
-	LastSampleStart   time.Time
-	TotalSamplesCount int
-	CreationTime      time.Time
+	FirstSampleStart time.Time
+	LastSampleStart  time.Time
+	CreationTime     time.Time
 
 	// Following fields are needed to correctly report quality metrics
 	// for VPA. When we record a new sample in an AggregateContainerState
 	// we want to know if it needs recommendation, if the recommendation
 	// is present and if the automatic updates are on (are we able to
 	// apply the recommendation to the pods).
-	lastRecommendation                corev1.ResourceList
-	IsUnderVPA                        bool
-	UpdateMode                        *vpa_types.UpdateMode
-	ScalingMode                       *vpa_types.ContainerScalingMode
+	lastRecommendation  corev1.ResourceList
+	UpdateMode          *vpa_types.UpdateMode
+	ScalingMode         *vpa_types.ContainerScalingMode
+	ControlledResources *[]ResourceName
+
+	// Pure-scalar tail (no pointers; skipped by GC pointer scanning).
+	TotalSamplesCount                 int
 	OOMBumpUpRatio                    float64
 	OOMMinBumpUp                      float64
 	MemoryAggregationIntervalDuration time.Duration
 	MemoryAggregationIntervalCount    int64
-	ControlledResources               *[]ResourceName
-
-	mutex sync.RWMutex
+	mutex                             sync.Mutex
+	IsUnderVPA                        bool
 }
 
 // GetLastRecommendation returns last recorded recommendation in a thread-safe manner.
 func (a *AggregateContainerState) GetLastRecommendation() corev1.ResourceList {
-	a.mutex.RLock()
-	defer a.mutex.RUnlock()
-	return a.lastRecommendation
+	a.mutex.Lock()
+	rec := a.lastRecommendation
+	a.mutex.Unlock()
+	return rec
 }
 
 // SetLastRecommendation sets the last recorded recommendation in a thread-safe manner.
 func (a *AggregateContainerState) SetLastRecommendation(recommendation corev1.ResourceList) {
 	a.mutex.Lock()
-	defer a.mutex.Unlock()
 	a.lastRecommendation = recommendation
+	a.mutex.Unlock()
+}
+
+// SwapLastRecommendation sets the last recorded recommendation and returns the
+// previous recommendation under a single mutex acquisition.
+func (a *AggregateContainerState) SwapLastRecommendation(recommendation corev1.ResourceList) corev1.ResourceList {
+	a.mutex.Lock()
+	prev := a.lastRecommendation
+	a.lastRecommendation = recommendation
+	a.mutex.Unlock()
+	return prev
 }
 
 // NeedsRecommendation returns true if the state should have recommendation calculated.
@@ -208,18 +227,31 @@ func (a *AggregateContainerState) MergeContainerState(other *AggregateContainerS
 	a.TotalSamplesCount += other.TotalSamplesCount
 }
 
+// aggregateContainerStateBlock co-allocates an AggregateContainerState with
+// its two decaying histograms in a single 352 B heap object (ptrdata 296 B),
+// avoiding two separate histogram heap allocations per live container state
+// while preserving the exact *decayingHistogram interface concrete types.
+type aggregateContainerStateBlock struct {
+	cpu   util.DecayingHistogramStorage
+	mem   util.DecayingHistogramStorage
+	state AggregateContainerState
+}
+
 // NewAggregateContainerState returns a new, empty AggregateContainerState.
 func NewAggregateContainerState() *AggregateContainerState {
 	config := GetAggregationsConfig()
-	return &AggregateContainerState{
-		AggregateCPUUsage:                 util.NewDecayingHistogram(config.CPUHistogramOptions, config.CPUHistogramDecayHalfLife),
-		AggregateMemoryPeaks:              util.NewDecayingHistogram(config.MemoryHistogramOptions, config.MemoryHistogramDecayHalfLife),
-		CreationTime:                      time.Now(),
-		OOMBumpUpRatio:                    config.OOMBumpUpRatio,
-		OOMMinBumpUp:                      config.OOMMinBumpUp,
-		MemoryAggregationIntervalDuration: config.MemoryAggregationIntervalDuration,
-		MemoryAggregationIntervalCount:    config.MemoryAggregationIntervalCount,
+	block := &aggregateContainerStateBlock{
+		state: AggregateContainerState{
+			CreationTime:                      time.Now(),
+			OOMBumpUpRatio:                    config.OOMBumpUpRatio,
+			OOMMinBumpUp:                      config.OOMMinBumpUp,
+			MemoryAggregationIntervalDuration: config.MemoryAggregationIntervalDuration,
+			MemoryAggregationIntervalCount:    config.MemoryAggregationIntervalCount,
+		},
 	}
+	block.state.AggregateCPUUsage = block.cpu.Init(config.CPUHistogramOptions, config.CPUHistogramDecayHalfLife)
+	block.state.AggregateMemoryPeaks = block.mem.Init(config.MemoryHistogramOptions, config.MemoryHistogramDecayHalfLife)
+	return &block.state
 }
 
 // AddSample aggregates a single usage sample.
@@ -283,6 +315,60 @@ func (a *AggregateContainerState) SaveToCheckpoint() (*vpa_types.VerticalPodAuto
 	}, nil
 }
 
+// AppendCheckpointPatchJSON appends an RFC 6902 JSON patch replacing /status with
+// the serialized VerticalPodAutoscalerCheckpointStatus directly into dst, avoiding
+// intermediate HistogramCheckpoint map allocations when histograms implement
+// util.CheckpointJSONAppender.
+func (a *AggregateContainerState) AppendCheckpointPatchJSON(dst []byte, lastUpdateTime time.Time) ([]byte, error) {
+	dst = append(dst, `[{"op":"replace","path":"/status","value":{"lastUpdateTime":`...)
+	dst = appendCheckpointTimeJSON(dst, lastUpdateTime)
+	dst = append(dst, `,"version":"`+SupportedCheckpointVersion+`","cpuHistogram":`...)
+	var err error
+	dst, err = appendHistogramCheckpointJSON(dst, a.AggregateCPUUsage)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `,"memoryHistogram":`...)
+	dst, err = appendHistogramCheckpointJSON(dst, a.AggregateMemoryPeaks)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `,"firstSampleStart":`...)
+	dst = appendCheckpointTimeJSON(dst, a.FirstSampleStart)
+	dst = append(dst, `,"lastSampleStart":`...)
+	dst = appendCheckpointTimeJSON(dst, a.LastSampleStart)
+	if a.TotalSamplesCount != 0 {
+		dst = append(dst, `,"totalSamplesCount":`...)
+		dst = strconv.AppendInt(dst, int64(a.TotalSamplesCount), 10)
+	}
+	dst = append(dst, `}}]`...)
+	return dst, nil
+}
+
+func appendHistogramCheckpointJSON(dst []byte, h util.Histogram) ([]byte, error) {
+	if appender, ok := h.(util.CheckpointJSONAppender); ok {
+		return appender.AppendCheckpointJSON(dst)
+	}
+	cp, err := h.SaveToChekpoint()
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, b...), nil
+}
+
+func appendCheckpointTimeJSON(dst []byte, t time.Time) []byte {
+	if t.IsZero() {
+		return append(dst, "null"...)
+	}
+	dst = append(dst, '"')
+	dst = t.UTC().AppendFormat(dst, time.RFC3339)
+	return append(dst, '"')
+}
+
 // LoadFromCheckpoint deserializes data from VerticalPodAutoscalerCheckpointStatus
 // into the AggregateContainerState.
 func (a *AggregateContainerState) LoadFromCheckpoint(checkpoint *vpa_types.VerticalPodAutoscalerCheckpointStatus) error {
@@ -330,8 +416,7 @@ func (a *AggregateContainerState) getMemoryAggregationWindowLength() time.Durati
 // policy of the VPA object.
 func (a *AggregateContainerState) UpdateFromPolicy(resourcePolicy *vpa_types.ContainerResourcePolicy) {
 	// ContainerScalingModeAuto is the default scaling mode
-	scalingModeAuto := vpa_types.ContainerScalingModeAuto
-	a.ScalingMode = &scalingModeAuto
+	a.ScalingMode = &defaultScalingModeAuto
 	if resourcePolicy != nil && resourcePolicy.Mode != nil {
 		a.ScalingMode = resourcePolicy.Mode
 	}
@@ -381,7 +466,7 @@ func (a *AggregateContainerState) UpdateFromPolicy(resourcePolicy *vpa_types.Con
 // from all input containers with the given name.
 func AggregateStateByContainerName[M ~map[K]*AggregateContainerState, K interface {
 	comparable
-	AggregateStateKey
+	ContainerName() string
 }](aggregateContainerStateMap M) ContainerNameToAggregateStateMap {
 	containerNameToAggregateStateMap := make(ContainerNameToAggregateStateMap)
 	for aggregationKey, aggregation := range aggregateContainerStateMap {
@@ -407,61 +492,59 @@ type ContainerStateAggregatorProxy struct {
 // NewContainerStateAggregatorProxy creates a ContainerStateAggregatorProxy
 // pointing to the cluster state.
 func NewContainerStateAggregatorProxy(cluster *clusterState, containerID ContainerID) ContainerStateAggregator {
-	return &ContainerStateAggregatorProxy{containerID, cluster}
+	return &ContainerStateAggregatorProxy{
+		containerID: containerID,
+		cluster:     cluster,
+	}
+}
+
+func (p *ContainerStateAggregatorProxy) resolve() *AggregateContainerState {
+	return p.cluster.findOrCreateAggregateContainerState(p.containerID)
 }
 
 // AddSample adds a container sample to the aggregator.
 func (p *ContainerStateAggregatorProxy) AddSample(sample *ContainerUsageSample) {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	aggregator.AddSample(sample)
+	p.resolve().AddSample(sample)
 }
 
 // SubtractSample subtracts a container sample from the aggregator.
 func (p *ContainerStateAggregatorProxy) SubtractSample(sample *ContainerUsageSample) {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	aggregator.SubtractSample(sample)
+	p.resolve().SubtractSample(sample)
 }
 
 // GetLastRecommendation returns last recorded recommendation.
 func (p *ContainerStateAggregatorProxy) GetLastRecommendation() corev1.ResourceList {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetLastRecommendation()
+	return p.resolve().GetLastRecommendation()
 }
 
 // NeedsRecommendation returns true if the aggregator should have recommendation calculated.
 func (p *ContainerStateAggregatorProxy) NeedsRecommendation() bool {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.NeedsRecommendation()
+	return p.resolve().NeedsRecommendation()
 }
 
 // GetUpdateMode returns update mode of VPA controlling the aggregator.
 func (p *ContainerStateAggregatorProxy) GetUpdateMode() *vpa_types.UpdateMode {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetUpdateMode()
+	return p.resolve().GetUpdateMode()
 }
 
 // GetScalingMode returns scaling mode of container represented by the aggregator.
 func (p *ContainerStateAggregatorProxy) GetScalingMode() *vpa_types.ContainerScalingMode {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetScalingMode()
+	return p.resolve().GetScalingMode()
 }
 
 // GetOOMMinBumpUp returns the minimum amount to bump up resources when OOM is detected.
 // This implementation returns 0 to satisfy the interface requirement.
 func (p *ContainerStateAggregatorProxy) GetOOMMinBumpUp() float64 {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetOOMMinBumpUp()
+	return p.resolve().GetOOMMinBumpUp()
 }
 
 // GetOOMBumpUpRatio returns the ratio to increase resources when OOM is detected.
 // This implementation returns 0 to satisfy the interface requirement.
 func (p *ContainerStateAggregatorProxy) GetOOMBumpUpRatio() float64 {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetOOMBumpUpRatio()
+	return p.resolve().GetOOMBumpUpRatio()
 }
 
 // GetMemoryAggregationIntervalDuration returns the memory aggregation interval from the underlying aggregate container state.
 func (p *ContainerStateAggregatorProxy) GetMemoryAggregationIntervalDuration() time.Duration {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetMemoryAggregationIntervalDuration()
+	return p.resolve().GetMemoryAggregationIntervalDuration()
 }

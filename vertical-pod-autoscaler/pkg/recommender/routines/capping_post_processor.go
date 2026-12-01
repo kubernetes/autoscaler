@@ -28,7 +28,10 @@ type cappingPostProcessor struct {
 	globalMaxAllowed corev1.ResourceList
 }
 
-var _ RecommendationPostProcessor = &cappingPostProcessor{}
+var (
+	_ RecommendationPostProcessor = &cappingPostProcessor{}
+	_ inPlacePostProcessor        = &cappingPostProcessor{}
+)
 
 // NewCappingRecommendationProcessor constructs new RecommendationPostProcessor that adjusts recommendation
 // for given pod to obey VPA resources policy and a global max allowed configuration.
@@ -42,6 +45,21 @@ func NewCappingRecommendationProcessor(globalMaxAllowed corev1.ResourceList) Rec
 func (c cappingPostProcessor) Process(vpa *vpa_types.VerticalPodAutoscaler, recommendation *vpa_types.RecommendedPodResources) *vpa_types.RecommendedPodResources {
 	// TODO: maybe rename the vpa_utils.ApplyVPAPolicy to something that mention that it is doing capping only
 	cappedRecommendation, err := vpa_utils.ApplyVPAPolicy(recommendation, vpa.Spec.ResourcePolicy, c.globalMaxAllowed)
+	if err != nil {
+		klog.ErrorS(err, "Failed to apply policy for VPA", "vpa", klog.KObj(vpa))
+		return recommendation
+	}
+	return cappedRecommendation
+}
+
+func (c cappingPostProcessor) processOwned(
+	vpa *vpa_types.VerticalPodAutoscaler,
+	recommendation *vpa_types.RecommendedPodResources,
+	prevRec *vpa_types.RecommendedPodResources,
+	humanizeMemory bool,
+) *vpa_types.RecommendedPodResources {
+	cappedRecommendation, err := vpa_utils.ApplyVPAPolicyInPlaceWithPrev(
+		recommendation, vpa.Spec.ResourcePolicy, c.globalMaxAllowed, prevRec, humanizeMemory)
 	if err != nil {
 		klog.ErrorS(err, "Failed to apply policy for VPA", "vpa", klog.KObj(vpa))
 		return recommendation

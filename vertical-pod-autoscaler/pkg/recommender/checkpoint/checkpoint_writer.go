@@ -17,6 +17,7 @@ limitations under the License.
 package checkpoint
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -31,6 +33,8 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
+
+const maxReusableCheckpointBufCap = 64 * 1024
 
 // CheckpointWriter persistently stores aggregated historical usage of containers
 // controlled by VPA objects. This state can be restored to initialize the model after restart.
@@ -74,43 +78,67 @@ func getVpasToCheckpoint(clusterVpas map[model.VpaID]*model.Vpa) []*model.Vpa {
 	return vpas
 }
 
-func processCheckpointUpdateForVPA(vpa *model.Vpa, writer *checkpointWriter, podIndex *model.CheckpointPodIndex) {
+func processCheckpointUpdateForVPAWithBuf(vpa *model.Vpa, writer *checkpointWriter, podIndex *model.CheckpointPodIndex, scratch *model.AggregateStateScratch, jsonBuf []byte) []byte {
 	now := time.Now()
 	var aggregateContainerStateMap map[string]*model.AggregateContainerState
 	if podIndex != nil {
-		aggregateContainerStateMap = buildAggregateContainerStateMapWithIndex(vpa, podIndex, now)
+		aggregateContainerStateMap = buildAggregateContainerStateMapWithIndexAndScratch(vpa, podIndex, now, scratch)
 	} else {
-		aggregateContainerStateMap = buildAggregateContainerStateMap(vpa, writer.cluster, now)
+		aggregateContainerStateMap = buildAggregateContainerStateMapWithScratch(vpa, writer.cluster, now, scratch)
 	}
 	if len(aggregateContainerStateMap) == 0 {
-		return
+		return jsonBuf
 	}
 	checkpointClient := writer.vpaCheckpointClient.VerticalPodAutoscalerCheckpoints(vpa.ID.Namespace)
+	_, recordsActions := checkpointClient.(interface{ Actions() []k8stesting.Action })
 	for container, aggregatedContainerState := range aggregateContainerStateMap {
-		containerCheckpoint, err := aggregatedContainerState.SaveToCheckpoint()
+		if cap(jsonBuf) > maxReusableCheckpointBufCap {
+			jsonBuf = nil
+		}
+		var err error
+		jsonBuf, err = aggregatedContainerState.AppendCheckpointPatchJSON(jsonBuf[:0], now)
 		if err != nil {
 			klog.ErrorS(err, "Cannot serialize checkpoint", "vpa", klog.KRef(vpa.ID.Namespace, vpa.ID.VpaName), "container", container)
 			continue
 		}
 		checkpointName := vpa.CheckpointName(container)
-		vpaCheckpoint := vpa_types.VerticalPodAutoscalerCheckpoint{
-			ObjectMeta: metav1.ObjectMeta{Name: checkpointName},
-			Spec: vpa_types.VerticalPodAutoscalerCheckpointSpec{
-				ContainerName: container,
-				VPAObjectName: vpa.ID.VpaName,
-			},
-			Status: *containerCheckpoint,
+		patchBytes := jsonBuf
+		if recordsActions {
+			// client-go testing.Fake retains PatchAction slices across calls; clone only for fake clients.
+			patchBytes = bytes.Clone(jsonBuf)
 		}
-		err = api_util.CreateOrUpdateVpaCheckpoint(checkpointClient, &vpaCheckpoint)
+		err = api_util.PatchOrCreateVpaCheckpointRaw(
+			checkpointClient,
+			vpa.ID.Namespace,
+			checkpointName,
+			container,
+			patchBytes,
+			func() (*vpa_types.VerticalPodAutoscalerCheckpoint, error) {
+				containerCheckpoint, saveErr := aggregatedContainerState.SaveToCheckpoint()
+				if saveErr != nil {
+					return nil, saveErr
+				}
+				containerCheckpoint.LastUpdateTime = metav1.NewTime(now)
+				return &vpa_types.VerticalPodAutoscalerCheckpoint{
+					ObjectMeta: metav1.ObjectMeta{Name: checkpointName},
+					Spec: vpa_types.VerticalPodAutoscalerCheckpointSpec{
+						ContainerName: container,
+						VPAObjectName: vpa.ID.VpaName,
+					},
+					Status: *containerCheckpoint,
+				}, nil
+			},
+		)
 		if err != nil {
-			klog.ErrorS(err, "Cannot save checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpaCheckpoint.Spec.VPAObjectName), "container", vpaCheckpoint.Spec.ContainerName)
+			klog.ErrorS(err, "Cannot save checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpa.ID.VpaName), "container", container)
 		} else {
 			if klog.V(3).Enabled() {
-				klog.V(3).InfoS("Saved checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpaCheckpoint.Spec.VPAObjectName), "container", vpaCheckpoint.Spec.ContainerName)
+				klog.V(3).InfoS("Saved checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpa.ID.VpaName), "container", container)
 			}
 			vpa.CheckpointWritten = now
 		}
 	}
+	return jsonBuf
 }
 
 func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrentWorkers int) {
@@ -137,12 +165,15 @@ func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrent
 	// Start workers. Each worker processes at least one checkpoint before checking for a cancelled context.
 	for range workers {
 		wg.Go(func() {
+			scratch := model.AcquireAggregateStateScratch()
+			defer model.ReleaseAggregateStateScratch(scratch)
+			jsonBuf := make([]byte, 0, 4096)
 			for {
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(vpas) {
 					return
 				}
-				processCheckpointUpdateForVPA(vpas[idx], writer, podIndex)
+				jsonBuf = processCheckpointUpdateForVPAWithBuf(vpas[idx], writer, podIndex, scratch, jsonBuf)
 				select {
 				case <-ctx.Done():
 					return
@@ -152,11 +183,29 @@ func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrent
 		})
 	}
 
+	// Wait for all workers to finish
 	wg.Wait()
 
 	if ctx.Err() != nil {
 		klog.V(0).InfoS("Failed to store all checkpoints within the configured `checkpoints-timeout`", "err", ctx.Err())
 	}
+}
+
+func buildAggregateContainerStateMapWithIndexAndScratch(vpa *model.Vpa, podIndex *model.CheckpointPodIndex, now time.Time, scratch *model.AggregateStateScratch) map[string]*model.AggregateContainerState {
+	if scratch == nil {
+		return buildAggregateContainerStateMapWithIndex(vpa, podIndex, now)
+	}
+	aggregateContainerStateMap := vpa.AggregateStateByContainerNameForCheckpointWithScratch(scratch)
+	if len(aggregateContainerStateMap) == 0 {
+		return aggregateContainerStateMap
+	}
+	podIndex.ForEachMatchingActiveContainer(vpa, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
+		if now.Before(container.WindowEnd) {
+			scratch.EnsureOwnedMemoryByState(aggregateContainerState)
+			subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+		}
+	})
+	return aggregateContainerStateMap
 }
 
 func buildAggregateContainerStateMapWithIndex(vpa *model.Vpa, podIndex *model.CheckpointPodIndex, now time.Time) map[string]*model.AggregateContainerState {
@@ -170,8 +219,45 @@ func buildAggregateContainerStateMapWithIndex(vpa *model.Vpa, podIndex *model.Ch
 	return aggregateContainerStateMap
 }
 
-// buildAggregateContainerStateMap merges a VPA's usage history for checkpointing,
-// excluding current memory peaks.
+func buildAggregateContainerStateMapWithScratch(vpa *model.Vpa, cluster model.ClusterState, now time.Time, scratch *model.AggregateStateScratch) map[string]*model.AggregateContainerState {
+	if scratch == nil {
+		return buildAggregateContainerStateMap(vpa, cluster, now)
+	}
+	aggregateContainerStateMap := vpa.AggregateStateByContainerNameForCheckpointWithScratch(scratch)
+	if len(aggregateContainerStateMap) == 0 {
+		return aggregateContainerStateMap
+	}
+	if indexer, ok := cluster.(model.CheckpointPodIndexer); ok {
+		indexer.ForEachMatchingActiveContainerForVPA(vpa, now, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
+			if now.Before(container.WindowEnd) {
+				scratch.EnsureOwnedMemoryByState(aggregateContainerState)
+				subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+			}
+		})
+		return aggregateContainerStateMap
+	}
+	for _, pod := range cluster.Pods() {
+		for containerName, container := range pod.Containers {
+			if !now.Before(container.WindowEnd) {
+				continue
+			}
+			aggregateContainerState, exists := aggregateContainerStateMap[containerName]
+			if !exists {
+				continue
+			}
+			aggregateKey := cluster.MakeAggregateStateKey(pod, containerName)
+			if vpa.UsesAggregation(aggregateKey) {
+				scratch.EnsureOwnedMemoryByState(aggregateContainerState)
+				subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+			}
+		}
+	}
+	return aggregateContainerStateMap
+}
+
+// Build the AggregateContainerState for the purpose of the checkpoint. This is an aggregation of state of all
+// containers that belong to pods matched by the VPA.
+// Note however that we exclude the most recent memory peak for each container (see below).
 func buildAggregateContainerStateMap(vpa *model.Vpa, cluster model.ClusterState, now time.Time) map[string]*model.AggregateContainerState {
 	aggregateContainerStateMap := vpa.AggregateStateByContainerName()
 	if len(aggregateContainerStateMap) == 0 {

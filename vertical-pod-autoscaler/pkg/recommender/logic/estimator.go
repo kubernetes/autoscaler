@@ -192,16 +192,41 @@ func getConfidence(s *model.AggregateContainerState, confidenceInterval time.Dur
 	return math.Min(lifespanInDays, samplesAmount)
 }
 
+func confidenceScale(multiplier, confidence, exponent float64) float64 {
+	if confidence > 0 || (confidence == 0 && multiplier > 0) {
+		base := 1.0 + multiplier/confidence
+		switch exponent {
+		case 1.0:
+			return base
+		case -1.0:
+			return 1.0 / base
+		case 2.0:
+			return base * base
+		case -2.0:
+			inv := 1.0 / base
+			return inv * inv
+		}
+		return math.Pow(base, exponent)
+	}
+	return math.Pow(1.0+multiplier/confidence, exponent)
+}
+
 func (e *cpuConfidenceMultiplier) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	confidence := getConfidence(s, e.confidenceInterval)
+	if confidence == 0 && e.multiplier > 0 && e.exponent < 0 {
+		return 0
+	}
 	base := e.baseEstimator.GetCPUEstimation(s)
-	return model.ScaleResource(base, math.Pow(1.+e.multiplier/confidence, e.exponent))
+	return model.ScaleResource(base, confidenceScale(e.multiplier, confidence, e.exponent))
 }
 
 func (e *memoryConfidenceMultiplier) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	confidence := getConfidence(s, e.confidenceInterval)
+	if confidence == 0 && e.multiplier > 0 && e.exponent < 0 {
+		return 0
+	}
 	base := e.baseEstimator.GetMemoryEstimation(s)
-	return model.ScaleResource(base, math.Pow(1.+e.multiplier/confidence, e.exponent))
+	return model.ScaleResource(base, confidenceScale(e.multiplier, confidence, e.exponent))
 }
 
 // WithCPUMinResource returns a CPUEstimator that returns at least minResource
