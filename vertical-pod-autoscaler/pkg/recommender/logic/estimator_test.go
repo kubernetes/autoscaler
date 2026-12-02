@@ -159,6 +159,17 @@ func TestConfidenceMultiplierNoHistory(t *testing.T) {
 		testedEstimator.GetResourceEstimation(s)[model.ResourceCPU])
 }
 
+// Verifies that with no history the confidenceMultiplier of an upper bound
+// returns the maximum resource amount when the base estimate is zero, as it
+// is for an empty histogram (0 * +INF is not a number).
+func TestConfidenceMultiplierNoHistoryEmptyHistogram(t *testing.T) {
+	testedCPU := WithCPUConfidenceMultiplier(1.0, 1.0, NewPercentileCPUEstimator(0.95), defaultConfidenceInterval)
+	testedMemory := WithMemoryConfidenceMultiplier(1.0, 1.0, NewPercentileMemoryEstimator(0.95), defaultConfidenceInterval)
+	s := model.NewAggregateContainerState()
+	assert.Equal(t, model.MaxResourceAmount, testedCPU.GetCPUEstimation(s))
+	assert.Equal(t, model.MaxResourceAmount, testedMemory.GetMemoryEstimation(s))
+}
+
 // Verifies that the MarginEstimator adds margin to the originally
 // estimated resources.
 func TestMarginEstimator(t *testing.T) {
