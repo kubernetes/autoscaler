@@ -372,6 +372,101 @@ func TestErrors(t *testing.T) {
 			expectedErrorClass: cloudprovider.OtherErrorClass,
 		},
 		{
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The system can't create the instance because there aren't enough resources in the my-reservation reservation. Create fewer instances or use a reservation with available resources. (Category: MACHINE_UNAVAILABLE_IN_RESERVATION)",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "MACHINE_UNAVAILABLE_IN_RESERVATION",
+						Metadatas: map[string]string{
+							"reservation": "my-reservation",
+						},
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The reservation reason follows details with another reason and a localized message.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The system can't create the instance because there aren't enough resources in the my-reservation reservation.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					LocalizedMessage: &gce_api.LocalizedMessage{
+						Locale:  "en-US",
+						Message: "Not enough resources in reservation.",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The reservation reason is part of a comma-separated list.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON,MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The comma-separated list has spaces after the commas.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON, MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// UNAVAILABLE_WITH_DETAILS with non-matching reasons falls through to OTHER.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON,ANOTHER_REASON",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "UNRELATED_REASON",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeOther,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
 			errorCodes:         []string{"CONDITION_NOT_MET"},
 			errorMessage:       "No available resources in specified reservations 'rsv-name'",
 			expectedErrorCode:  "RESERVATION_INCOMPATIBLE",
