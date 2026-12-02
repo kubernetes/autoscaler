@@ -153,7 +153,7 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If X is set, replicas or limits must also be set
+            - message: If podTemplateRef is set, replicas or limits must also be set
               rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
             - message: You must define either PodTemplateRef or ScalableRef, but not
                 both
@@ -399,7 +399,7 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If X is set, replicas or limits must also be set
+            - message: If podTemplateRef is set, replicas or limits must also be set
               rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
             - message: You must define either PodTemplateRef or ScalableRef, but not
                 both
