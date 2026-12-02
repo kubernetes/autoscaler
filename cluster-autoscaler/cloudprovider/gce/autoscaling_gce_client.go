@@ -86,6 +86,8 @@ const (
 	// be scaled up because the associated reservation's capacity has been exceeded.
 	ErrorReservationCapacityExceeded = "RESERVATION_CAPACITY_EXCEEDED"
 
+	errorDetailReasonMachineUnavailableInReservation = "MACHINE_UNAVAILABLE_IN_RESERVATION"
+
 	// ErrorReservationIncompatible is an error code for InstanceErrorInfo if the node group couldn't
 	// be scaled up because the associated reservation is not compatible with the node group.
 	ErrorReservationIncompatible = "RESERVATION_INCOMPATIBLE"
@@ -710,7 +712,7 @@ func GetInstanceErrorInfo(instanceError InstanceError, previousErrorInfo *cloudp
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationNotFound,
 		}
-	} else if isReservationCapacityExceeded(instanceError.Message) {
+	} else if isReservationCapacityExceeded(instanceError.Message, instanceError.Reasons) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationCapacityExceeded,
@@ -863,7 +865,12 @@ func isReservationNotFound(errorMessage string) bool {
 	return re.MatchString(errorMessage)
 }
 
-func isReservationCapacityExceeded(errorMessage string) bool {
+// isReservationCapacityExceeded reports whether an instance creation error indicates
+// that the target reservation has no available capacity for the request.
+func isReservationCapacityExceeded(errorMessage string, errorDetailReasons []string) bool {
+	if slices.Contains(errorDetailReasons, errorDetailReasonMachineUnavailableInReservation) {
+		return true
+	}
 	re := regexp.MustCompile("Specified reservation (.*) does not have available resources for the request.")
 	return re.MatchString(errorMessage)
 }
