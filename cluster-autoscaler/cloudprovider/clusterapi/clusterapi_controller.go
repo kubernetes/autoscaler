@@ -1116,9 +1116,11 @@ func (c *machineController) allowedAccessToInfrastructureResource(resource schem
 			Create(ctx, sar, metav1.CreateOptions{})
 		cancel()
 		if err != nil {
+			klog.Warningf("Unable to validate infrastructure reference authorization for resource %q (verb %q) in namespace %q: %v", resource, verb, watchNamespace, err)
 			return false, err
 		}
 		if !resp.Status.Allowed {
+			klog.Warningf("Access to infrastructure resource %q (verb %q) in namespace %q is not allowed", resource, verb, watchNamespace)
 			c.infraAccessCache.Store(key, infraAccessCacheEntry{
 				allowed:  false,
 				cachedAt: time.Now(),
@@ -1138,7 +1140,6 @@ func (c *machineController) allowedAccessToInfrastructureResource(resource schem
 func (c *machineController) getInfrastructureResource(resource schema.GroupVersionResource, name string, namespace string) (*unstructured.Unstructured, error) {
 	allowed, err := c.allowedAccessToInfrastructureResource(resource)
 	if err != nil || !allowed {
-		klog.V(4).Infof("Unable to validate infrastructure reference authorization, error: %v", err)
 		return nil, err
 	}
 
