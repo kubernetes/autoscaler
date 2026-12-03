@@ -103,13 +103,20 @@ jq -n \
     nodeSelector: {"kubernetes.azure.com/mode": "system", "kubernetes.io/os": "linux"},
     tolerations: [{key: "CriticalAddonsOnly", operator: "Exists", effect: "NoSchedule"}],
     priorityClassName: "system-cluster-critical",
-    rbac: {serviceAccount: {
-      name: "cluster-autoscaler",
-      annotations: {
-        "azure.workload.identity/client-id": $clientID,
-        "azure.workload.identity/tenant-id": $tenant
-      }
-    }},
+    rbac: {
+      serviceAccount: {
+        name: "cluster-autoscaler",
+        annotations: {
+          "azure.workload.identity/client-id": $clientID,
+          "azure.workload.identity/tenant-id": $tenant
+        }
+      },
+      additionalRules: [{
+        apiGroups: ["resource.k8s.io"],
+        resources: ["resourceslices", "deviceclasses", "resourceclaims"],
+        verbs: ["watch", "list", "get"]
+      }]
+    },
     resources: {requests: {cpu: "100m", memory: "512Mi"}, limits: {memory: "1Gi"}},
     extraArgs: {
       v: 4,

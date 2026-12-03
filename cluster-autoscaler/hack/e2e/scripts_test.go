@@ -292,6 +292,10 @@ func TestAzureE2ERunner(t *testing.T) {
 						"--bypassed-scheduler-names=non-existing-bypassed-scheduler",
 						"--enable-dynamic-resource-allocation=true",
 						"name: ARM_USE_WORKLOAD_IDENTITY_EXTENSION",
+						"- resource.k8s.io",
+						"- resourceslices",
+						"- deviceclasses",
+						"- resourceclaims",
 					} {
 						if !strings.Contains(string(rendered), want) {
 							t.Errorf("rendered deployment is missing %q", want)
