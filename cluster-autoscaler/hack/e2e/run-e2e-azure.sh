@@ -116,6 +116,7 @@ jq -n \
       "logtostderr": true,
       "stderrthreshold": "info",
       "bypassed-scheduler-names": "non-existing-bypassed-scheduler",
+      "enable-dynamic-resource-allocation": true,
       "unremovable-node-recheck-timeout": "1m",
       "scale-down-unneeded-time": "1m",
       "scale-down-delay-after-add": "1m"
