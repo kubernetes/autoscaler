@@ -61,10 +61,14 @@ const (
 	rcCreationRetryDelay   = 20 * time.Second
 	makeSchedulableTimeout = 10 * time.Minute
 	makeSchedulableDelay   = 20 * time.Second
+	nodeCountStableFor     = 20 * time.Second
+	nodeCountPollInterval  = 5 * time.Second
 	freshStatusLimit       = 20 * time.Second
+	cacheRefreshTimeout    = 30 * time.Second
 
 	disabledTaint           = "DisabledForAutoscalingTest"
 	criticalAddonsOnlyTaint = "CriticalAddonsOnly"
+	toBeDeletedTaint        = "ToBeDeletedByClusterAutoscaler"
 
 	caNoScaleUpStatus      = "NoActivity"
 	caOngoingScaleUpStatus = "InProgress"
@@ -110,16 +114,22 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 
 		framework.ExpectNoError(addKubeSystemPdbs(ctx, f))
 
-		nodes, err := e2enode.GetReadySchedulableNodes(ctx, c)
-		framework.ExpectNoError(err)
+		var nodes *v1.NodeList
 
 		if !nodeCountSet {
+			nodes, err = e2enode.GetReadySchedulableNodes(ctx, c)
+			framework.ExpectNoError(err)
+
 			// Guard the same number of schedulable nodes in every test case.
 			nodeCount = len(nodes.Items)
 			gomega.Expect(nodes.Items).ToNot(gomega.BeEmpty(), "Initial cluster must have at least one schedulable node")
 			nodeCountSet = true
 			ginkgo.By(fmt.Sprintf("Captured initial cluster size: %v", nodeCount))
 		}
+
+		ginkgo.By(fmt.Sprintf("Waiting for initial cluster size to be stable at %v ready schedulable nodes", nodeCount))
+		nodes, err = waitForStableReadySchedulableNodeCount(ctx, c, nodeCount, scaleDownTimeout)
+		framework.ExpectNoError(err)
 
 		gomega.Expect(nodes.Items).To(gomega.HaveLen(nodeCount), "Cluster size should match the initial baseline size (test isolation failure)")
 		ginkgo.By(fmt.Sprintf("Initial number of schedulable nodes: %v", nodeCount))
@@ -149,6 +159,10 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			break
 		}
 		klog.Infof("Made nodes schedulable again in %v", time.Since(s).String())
+
+		ginkgo.By("Waiting for node deletions to finish and the initial cluster size to stabilize")
+		_, err = waitForStableReadySchedulableNodeCount(ctx, c, nodeCount, scaleDownTimeout)
+		framework.ExpectNoError(err)
 	}
 
 	f.Context("Standard Autoscaling", func() {
@@ -338,9 +352,9 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			defer func() {
 				framework.ExpectNoError(cleanupFunc())
 			}()
-			// Verify that cluster size is not changed
+			// Verify that the cluster size increased.
 			framework.ExpectNoError(WaitForClusterSizeFunc(ctx, f.ClientSet,
-				func(size int) bool { return size > nodeCount }, time.Second))
+				func(size int) bool { return size > nodeCount }, scaleUpTimeout))
 		})
 
 		f.It("shouldn't scale up when expendable pod is preempted", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -482,7 +496,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 
 			// Verify that cluster size is not changed.
 			framework.ExpectNoError(WaitForClusterSizeFunc(ctx, f.ClientSet,
-				func(size int) bool { return size == nodeCount }, time.Second))
+				func(size int) bool { return size == nodeCount }, cacheRefreshTimeout))
 		})
 
 		f.It("should correctly scale down with DRA node draining", feature.ClusterSizeAutoscalingScaleDown, func(ctx context.Context) {
@@ -658,6 +672,63 @@ func WaitForClusterSizeFuncWithUnready(ctx context.Context, c clientset.Interfac
 		klog.Infof("Waiting for cluster with func, current size %d, not ready nodes %d", numNodes, numNodes-numReady)
 	}
 	return fmt.Errorf("timeout waiting %v for appropriate cluster size", timeout)
+}
+
+func waitForStableReadySchedulableNodeCount(ctx context.Context, c clientset.Interface, expected int, timeout time.Duration) (*v1.NodeList, error) {
+	logger := klog.FromContext(ctx)
+	var nodes *v1.NodeList
+	var stableSince time.Time
+
+	err := wait.PollUntilContextTimeout(ctx, nodeCountPollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+		currentNodes, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			stableSince = time.Time{}
+			klog.Warningf("Failed to list nodes while waiting for a stable cluster size: %v", err)
+			return false, nil
+		}
+
+		// Cordoned nodes leave the schedulable count before deletion finishes.
+		// Restarting CA would uncordon them and change the next test's baseline.
+		for _, node := range currentNodes.Items {
+			deleting := node.DeletionTimestamp != nil
+			for _, taint := range node.Spec.Taints {
+				deleting = deleting || taint.Key == toBeDeletedTaint
+			}
+			if deleting {
+				stableSince = time.Time{}
+				klog.Infof("Waiting for node %s to finish deletion", node.Name)
+				return false, nil
+			}
+		}
+
+		e2enode.Filter(currentNodes, func(node v1.Node) bool {
+			return e2enode.IsNodeSchedulable(logger, &node) && !isNodeTainted(&node)
+		})
+
+		nodes = currentNodes
+		current := len(currentNodes.Items)
+		if current == 0 || current != expected {
+			stableSince = time.Time{}
+			klog.Infof("Waiting for %d ready schedulable nodes, current size %d", expected, current)
+			return false, nil
+		}
+
+		if stableSince.IsZero() {
+			stableSince = time.Now()
+			klog.Infof("Cluster has %d ready schedulable nodes, waiting %s for stability", expected, nodeCountStableFor)
+			return false, nil
+		}
+
+		if time.Since(stableSince) >= nodeCountStableFor {
+			klog.Infof("Cluster stayed at %d ready schedulable nodes for %s", expected, nodeCountStableFor)
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nodes, fmt.Errorf("waiting up to %v for %d stable ready schedulable nodes with no pending deletions: %w", timeout, expected, err)
+	}
+	return nodes, nil
 }
 
 func waitForCaPodsReadyInNamespace(ctx context.Context, f *framework.Framework, c clientset.Interface, tolerateUnreadyCount int) error {
