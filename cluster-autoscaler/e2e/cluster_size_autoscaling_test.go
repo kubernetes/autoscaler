@@ -26,6 +26,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -222,6 +223,82 @@ func TestWaitForStableReadySchedulableNodeCount(t *testing.T) {
 					t.Errorf("ready schedulable nodes = %v, want %v", names, want)
 				}
 			})
+		})
+	}
+}
+
+func TestExistingPdbCoveringPods(t *testing.T) {
+	pod := func(namespace, name string, podLabels map[string]string) *v1.Pod {
+		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: podLabels}}
+	}
+	pdb := func(name string, selector *metav1.LabelSelector) policyv1.PodDisruptionBudget {
+		return policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: name},
+			Spec:       policyv1.PodDisruptionBudgetSpec{Selector: selector},
+		}
+	}
+	coredns := pod("kube-system", "coredns-1", map[string]string{"k8s-app": "kube-dns", "version": "v20"})
+	otherNamespaceDNS := pod("default", "dns-1", map[string]string{"k8s-app": "kube-dns"})
+	dnsLabels := map[string]string{"k8s-app": "kube-dns"}
+
+	tests := []struct {
+		name string
+		pods []runtime.Object
+		pdbs []policyv1.PodDisruptionBudget
+		want string
+	}{
+		{
+			name: "no existing pdbs",
+			pods: []runtime.Object{coredns},
+		},
+		{
+			name: "existing pdb selects the pods",
+			pods: []runtime.Object{coredns},
+			pdbs: []policyv1.PodDisruptionBudget{
+				pdb("metrics-server-pdb", &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "metrics-server"}}),
+				pdb("coredns-pdb", &metav1.LabelSelector{MatchLabels: dnsLabels}),
+			},
+			want: "coredns-pdb",
+		},
+		{
+			name: "existing pdb selects the pods with an expression",
+			pods: []runtime.Object{coredns},
+			pdbs: []policyv1.PodDisruptionBudget{pdb("coredns-pdb", &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "version", Operator: metav1.LabelSelectorOpIn, Values: []string{"v20"}}},
+			})},
+			want: "coredns-pdb",
+		},
+		{
+			name: "empty selector selects every pod",
+			pods: []runtime.Object{coredns},
+			pdbs: []policyv1.PodDisruptionBudget{pdb("all-pods", &metav1.LabelSelector{})},
+			want: "all-pods",
+		},
+		{
+			name: "nil selector selects no pods",
+			pods: []runtime.Object{coredns},
+			pdbs: []policyv1.PodDisruptionBudget{pdb("no-pods", nil)},
+		},
+		{
+			name: "existing pdb selects other pods",
+			pods: []runtime.Object{coredns},
+			pdbs: []policyv1.PodDisruptionBudget{pdb("metrics-server-pdb", &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "metrics-server"}})},
+		},
+		{
+			name: "only pods in another namespace match",
+			pods: []runtime.Object{otherNamespaceDNS},
+			pdbs: []policyv1.PodDisruptionBudget{pdb("coredns-pdb", &metav1.LabelSelector{MatchLabels: dnsLabels})},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := existingPdbCoveringPods(context.Background(), fake.NewClientset(tc.pods...), "kube-system", tc.pdbs, dnsLabels)
+			if err != nil {
+				t.Fatalf("existingPdbCoveringPods() error = %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("existingPdbCoveringPods() = %q, want %q", got, tc.want)
+			}
 		})
 	}
 }
