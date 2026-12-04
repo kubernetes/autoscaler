@@ -26,7 +26,7 @@ REMAINING_ARGS=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --presubmit)
-      export EXTRA_CA_FLAGS="${EXTRA_CA_FLAGS:-} --unremovable-node-recheck-timeout=1m --scale-down-unneeded-time=1m --scale-down-delay-after-add=1m"
+      export EXTRA_CA_FLAGS="${EXTRA_CA_FLAGS:-} --unremovable-node-recheck-timeout=1m --scale-down-unneeded-time=1m --scale-down-delay-after-add=1m --initial-node-group-backoff-duration=1m"
       shift
       ;;
     *)

@@ -169,6 +169,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("shouldn't increase cluster size if pending pod is too large", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -462,6 +463,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			}
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("should scale up when pods request DRA resources", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -1031,6 +1033,29 @@ func increaseClusterSizeWithTimeout(ctx context.Context, f *framework.Framework,
 
 func increaseClusterSize(ctx context.Context, f *framework.Framework, c clientset.Interface, targetNodeCount int) func() error {
 	return increaseClusterSizeWithTimeout(ctx, f, c, targetNodeCount, scaleUpTimeout)
+}
+
+// dumpClusterAutoscalerStateOnFailure logs CA state to help debug test failures.
+func dumpClusterAutoscalerStateOnFailure(ctx context.Context, c clientset.Interface) {
+	if !ginkgo.CurrentSpecReport().Failed() {
+		return
+	}
+	configMap, err := c.CoreV1().ConfigMaps("kube-system").Get(ctx, "cluster-autoscaler-status", metav1.GetOptions{})
+	if err != nil {
+		klog.Infof("Failed to get cluster-autoscaler-status ConfigMap: %v", err)
+	} else {
+		klog.Infof("cluster-autoscaler-status:\n%s", configMap.Data["status"])
+	}
+	events, err := c.CoreV1().Events("kube-system").List(ctx, metav1.ListOptions{
+		FieldSelector: "involvedObject.name=cluster-autoscaler-status",
+	})
+	if err != nil {
+		klog.Infof("Failed to list Cluster Autoscaler events: %v", err)
+		return
+	}
+	for _, e := range events.Items {
+		klog.Infof("Cluster Autoscaler event at %v: %s %s (x%d): %s", e.LastTimestamp, e.Type, e.Reason, e.Count, e.Message)
+	}
 }
 
 type scaleUpStatus struct {
