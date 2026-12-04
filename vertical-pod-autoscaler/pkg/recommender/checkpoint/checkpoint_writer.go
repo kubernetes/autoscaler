@@ -18,9 +18,9 @@ package checkpoint
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,11 +43,9 @@ type CheckpointWriter interface {
 type checkpointWriter struct {
 	vpaCheckpointClient vpa_api.VerticalPodAutoscalerCheckpointsGetter
 	cluster             model.ClusterState
+	podIndexMu          sync.Mutex
+	podIndex            *model.CheckpointPodIndex
 }
-
-// containersAggregateMap groups containers that contribute to the same usage
-// aggregate. Replicas with the same labels and container names share a key.
-type containersAggregateMap map[model.AggregateStateKey][]*model.ContainerState
 
 // NewCheckpointWriter returns new instance of a CheckpointWriter
 func NewCheckpointWriter(cluster model.ClusterState, vpaCheckpointClient vpa_api.VerticalPodAutoscalerCheckpointsGetter) CheckpointWriter {
@@ -76,16 +74,25 @@ func getVpasToCheckpoint(clusterVpas map[model.VpaID]*model.Vpa) []*model.Vpa {
 	return vpas
 }
 
-func processCheckpointUpdateForVPA(vpa *model.Vpa, writer *checkpointWriter, containers containersAggregateMap) {
+func processCheckpointUpdateForVPA(vpa *model.Vpa, writer *checkpointWriter, podIndex *model.CheckpointPodIndex) {
 	now := time.Now()
-	aggregateContainerStateMap := buildAggregateContainerStateMap(vpa, containers, now)
+	var aggregateContainerStateMap map[string]*model.AggregateContainerState
+	if podIndex != nil {
+		aggregateContainerStateMap = buildAggregateContainerStateMapWithIndex(vpa, podIndex, now)
+	} else {
+		aggregateContainerStateMap = buildAggregateContainerStateMap(vpa, writer.cluster, now)
+	}
+	if len(aggregateContainerStateMap) == 0 {
+		return
+	}
+	checkpointClient := writer.vpaCheckpointClient.VerticalPodAutoscalerCheckpoints(vpa.ID.Namespace)
 	for container, aggregatedContainerState := range aggregateContainerStateMap {
 		containerCheckpoint, err := aggregatedContainerState.SaveToCheckpoint()
 		if err != nil {
 			klog.ErrorS(err, "Cannot serialize checkpoint", "vpa", klog.KRef(vpa.ID.Namespace, vpa.ID.VpaName), "container", container)
 			continue
 		}
-		checkpointName := fmt.Sprintf("%s-%s", vpa.ID.VpaName, container)
+		checkpointName := vpa.CheckpointName(container)
 		vpaCheckpoint := vpa_types.VerticalPodAutoscalerCheckpoint{
 			ObjectMeta: metav1.ObjectMeta{Name: checkpointName},
 			Spec: vpa_types.VerticalPodAutoscalerCheckpointSpec{
@@ -94,11 +101,13 @@ func processCheckpointUpdateForVPA(vpa *model.Vpa, writer *checkpointWriter, con
 			},
 			Status: *containerCheckpoint,
 		}
-		err = api_util.CreateOrUpdateVpaCheckpoint(writer.vpaCheckpointClient.VerticalPodAutoscalerCheckpoints(vpa.ID.Namespace), &vpaCheckpoint)
+		err = api_util.CreateOrUpdateVpaCheckpoint(checkpointClient, &vpaCheckpoint)
 		if err != nil {
 			klog.ErrorS(err, "Cannot save checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpaCheckpoint.Spec.VPAObjectName), "container", vpaCheckpoint.Spec.ContainerName)
 		} else {
-			klog.V(3).InfoS("Saved checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpaCheckpoint.Spec.VPAObjectName), "container", vpaCheckpoint.Spec.ContainerName)
+			if klog.V(3).Enabled() {
+				klog.V(3).InfoS("Saved checkpoint for VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpaCheckpoint.Spec.VPAObjectName), "container", vpaCheckpoint.Spec.ContainerName)
+			}
 			vpa.CheckpointWritten = now
 		}
 	}
@@ -107,22 +116,33 @@ func processCheckpointUpdateForVPA(vpa *model.Vpa, writer *checkpointWriter, con
 func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrentWorkers int) {
 	vpas := getVpasToCheckpoint(writer.cluster.VPAs())
 
-	// Build this map once per pass.
-	var containers containersAggregateMap
-	if len(vpas) > 0 {
-		containers = groupContainersByAggregate(writer.cluster)
+	var podIndex *model.CheckpointPodIndex
+	if len(vpas) > 1 {
+		if indexerInto, ok := writer.cluster.(model.CheckpointPodIndexerInto); ok {
+			writer.podIndexMu.Lock()
+			writer.podIndex = indexerInto.BuildCheckpointPodIndexInto(time.Now(), writer.podIndex)
+			podIndex = writer.podIndex
+			defer func() {
+				writer.podIndex.Reset()
+				writer.podIndexMu.Unlock()
+			}()
+		} else if indexer, ok := writer.cluster.(model.CheckpointPodIndexer); ok {
+			podIndex = indexer.BuildCheckpointPodIndex(time.Now())
+		}
 	}
 
-	// Create a channel to send VPA updates to workers
-	vpaCheckpointUpdates := make(chan *model.Vpa, len(vpas))
-
-	// Create a wait group to wait for all workers to finish
+	workers := min(concurrentWorkers, len(vpas))
+	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 	// Start workers. Each worker processes at least one checkpoint before checking for a cancelled context.
-	for range concurrentWorkers {
+	for range workers {
 		wg.Go(func() {
-			for vpaToCheckpoint := range vpaCheckpointUpdates {
-				processCheckpointUpdateForVPA(vpaToCheckpoint, writer, containers)
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(vpas) {
+					return
+				}
+				processCheckpointUpdateForVPA(vpas[idx], writer, podIndex)
 				select {
 				case <-ctx.Done():
 					return
@@ -132,15 +152,6 @@ func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrent
 		})
 	}
 
-	// Send VPA Checkpoint updates to the workers
-	for _, vpa := range vpas {
-		vpaCheckpointUpdates <- vpa
-	}
-
-	// Close the channel to signal workers to stop after draining the channel
-	close(vpaCheckpointUpdates)
-
-	// Wait for all workers to finish
 	wg.Wait()
 
 	if ctx.Err() != nil {
@@ -148,34 +159,49 @@ func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrent
 	}
 }
 
-func groupContainersByAggregate(cluster model.ClusterState) containersAggregateMap {
-	groups := make(containersAggregateMap)
-	for _, pod := range cluster.Pods() {
-		for name, container := range pod.Containers {
-			key := cluster.MakeAggregateStateKey(pod, name)
-			groups[key] = append(groups[key], container)
-		}
+func buildAggregateContainerStateMapWithIndex(vpa *model.Vpa, podIndex *model.CheckpointPodIndex, now time.Time) map[string]*model.AggregateContainerState {
+	aggregateContainerStateMap := vpa.AggregateStateByContainerName()
+	if len(aggregateContainerStateMap) == 0 {
+		return aggregateContainerStateMap
 	}
-	return groups
+	podIndex.ForEachMatchingActiveContainer(vpa, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
+		subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+	})
+	return aggregateContainerStateMap
 }
 
-// buildAggregateContainerStateMap merges a VPAs usage history for checkpointing,
+// buildAggregateContainerStateMap merges a VPA's usage history for checkpointing,
 // excluding current memory peaks.
-func buildAggregateContainerStateMap(vpa *model.Vpa, containers containersAggregateMap, now time.Time) map[string]*model.AggregateContainerState {
-	states := vpa.AggregateStateByContainerName()
+func buildAggregateContainerStateMap(vpa *model.Vpa, cluster model.ClusterState, now time.Time) map[string]*model.AggregateContainerState {
+	aggregateContainerStateMap := vpa.AggregateStateByContainerName()
+	if len(aggregateContainerStateMap) == 0 {
+		return aggregateContainerStateMap
+	}
 	// Note: the memory peak from the current (ongoing) aggregation interval is not included in the
 	// checkpoint to avoid having multiple peaks in the same interval after the state is restored from
 	// the checkpoint. Therefore we are extracting the current peak from all containers.
-	for key := range vpa.AggregationKeys() {
-		state, exists := states[key.ContainerName()]
-		if !exists {
-			continue
-		}
-		for _, container := range containers[key] {
-			subtractCurrentContainerMemoryPeak(state, container, now)
+	if indexer, ok := cluster.(model.CheckpointPodIndexer); ok {
+		indexer.ForEachMatchingActiveContainerForVPA(vpa, now, aggregateContainerStateMap, func(aggregateContainerState *model.AggregateContainerState, container *model.ContainerState) {
+			subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+		})
+		return aggregateContainerStateMap
+	}
+	for _, pod := range cluster.Pods() {
+		for containerName, container := range pod.Containers {
+			if !now.Before(container.WindowEnd) {
+				continue
+			}
+			aggregateContainerState, exists := aggregateContainerStateMap[containerName]
+			if !exists {
+				continue
+			}
+			aggregateKey := cluster.MakeAggregateStateKey(pod, containerName)
+			if vpa.UsesAggregation(aggregateKey) {
+				subtractCurrentContainerMemoryPeak(aggregateContainerState, container, now)
+			}
 		}
 	}
-	return states
+	return aggregateContainerStateMap
 }
 
 func subtractCurrentContainerMemoryPeak(a *model.AggregateContainerState, container *model.ContainerState, now time.Time) {
