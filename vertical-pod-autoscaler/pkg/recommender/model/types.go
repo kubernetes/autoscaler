@@ -19,11 +19,12 @@ package model
 import (
 	"errors"
 	"fmt"
-	"math"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
+
+	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
 
 // ResourceName represents the name of the resource monitored by recommender.
@@ -82,48 +83,152 @@ func ScaleResource(amount ResourceAmount, factor float64) ResourceAmount {
 	return resourceAmountFromFloat(float64(amount) * factor)
 }
 
+// CPUQuantityFromAmount formats a CPU ResourceAmount into a resource.Quantity
+// applying optional millicore rounding identically to ResourcesAsResourceList.
+func CPUQuantityFromAmount(resourceAmount ResourceAmount, roundCPUMillicores int) resource.Quantity {
+	if roundCPUMillicores != 1 && resourceAmount != 0 {
+		roundedValues, err := RoundUpToScale(resourceAmount, roundCPUMillicores)
+		if err != nil {
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Error rounding CPU value; leaving unchanged", "rawValue", resourceAmount, "scale", roundCPUMillicores, "error", err)
+			}
+		} else {
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Successfully rounded CPU value", "rawValue", resourceAmount, "roundedValue", roundedValues)
+			}
+			resourceAmount = roundedValues
+		}
+	}
+	return QuantityFromCPUAmount(resourceAmount)
+}
+
+// MemoryQuantityFromAmount formats a memory ResourceAmount into a resource.Quantity
+// applying optional byte rounding and humanization identically to ResourcesAsResourceList.
+func MemoryQuantityFromAmount(resourceAmount ResourceAmount, humanizeMemory bool, roundMemoryBytes int) resource.Quantity {
+	if roundMemoryBytes != 1 && resourceAmount != 0 {
+		roundedValues, err := RoundUpToScale(resourceAmount, roundMemoryBytes)
+		if err != nil {
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Error rounding memory value; leaving unchanged", "rawValue", resourceAmount, "scale", roundMemoryBytes, "error", err)
+			}
+		} else {
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Successfully rounded memory value", "rawValue", resourceAmount, "roundedValue", roundedValues)
+			}
+			resourceAmount = roundedValues
+		}
+	}
+	quantity := QuantityFromMemoryAmount(resourceAmount)
+	if humanizeMemory && !quantity.IsZero() {
+		rawValues := quantity.Value()
+		humanizedValue := HumanizeMemoryQuantity(rawValues)
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("DEPRECATED: Converting raw value to humanized value. Use --round-memory-bytes instead.", "rawValue", rawValues, "humanizedValue", humanizedValue)
+		}
+		quantity = resource.MustParse(humanizedValue)
+	}
+	return quantity
+}
+
+// ResourceQuantitiesFromAmounts computes formatted CPU and memory quantities on the stack
+// without allocating a corev1.ResourceList map.
+func ResourceQuantitiesFromAmounts(hasCPU bool, cpuAmount ResourceAmount, hasMem bool, memAmount ResourceAmount, humanizeMemory bool, roundCPUMillicores, roundMemoryBytes int) (cpuQ, memQ resource.Quantity) {
+	if hasCPU {
+		cpuQ = CPUQuantityFromAmount(cpuAmount, roundCPUMillicores)
+	}
+	if hasMem {
+		memQ = MemoryQuantityFromAmount(memAmount, humanizeMemory, roundMemoryBytes)
+	}
+	return cpuQ, memQ
+}
+
+func quantityMatchesForReuse(existing, want resource.Quantity) bool {
+	if existing == want {
+		return true
+	}
+	if existing.Format != want.Format || existing.Cmp(want) != 0 {
+		return false
+	}
+	return existing.String() == want.String()
+}
+
+// ResourceListMatchesQuantities returns true iff list is a non-nil ResourceList
+// containing the exact specified CPU and memory quantities with matching formats
+// and string representations.
+func ResourceListMatchesQuantities(list corev1.ResourceList, hasCPU bool, cpuQ resource.Quantity, hasMem bool, memQ resource.Quantity) bool {
+	if list == nil {
+		return false
+	}
+	expectedLen := 0
+	if hasCPU {
+		expectedLen++
+	}
+	if hasMem {
+		expectedLen++
+	}
+	if len(list) != expectedLen {
+		return false
+	}
+	if hasCPU {
+		q, ok := list[corev1.ResourceCPU]
+		if !ok || !quantityMatchesForReuse(q, cpuQ) {
+			return false
+		}
+	}
+	if hasMem {
+		q, ok := list[corev1.ResourceMemory]
+		if !ok || !quantityMatchesForReuse(q, memQ) {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildResourceListFromQuantities allocates a tightly sized corev1.ResourceList
+// populated with the provided CPU and/or memory quantities.
+func BuildResourceListFromQuantities(hasCPU bool, cpuQ resource.Quantity, hasMem bool, memQ resource.Quantity) corev1.ResourceList {
+	size := 0
+	if hasCPU {
+		size++
+	}
+	if hasMem {
+		size++
+	}
+	result := make(corev1.ResourceList, size)
+	if hasCPU {
+		result[corev1.ResourceCPU] = cpuQ
+	}
+	if hasMem {
+		result[corev1.ResourceMemory] = memQ
+	}
+	return result
+}
+
+// BuildResourceListFromAmounts converts CPU and memory ResourceAmounts directly into
+// a corev1.ResourceList without an intermediate model.Resources map.
+func BuildResourceListFromAmounts(hasCPU bool, cpuAmount ResourceAmount, hasMem bool, memAmount ResourceAmount, humanizeMemory bool, roundCPUMillicores, roundMemoryBytes int) corev1.ResourceList {
+	cpuQ, memQ := ResourceQuantitiesFromAmounts(hasCPU, cpuAmount, hasMem, memAmount, humanizeMemory, roundCPUMillicores, roundMemoryBytes)
+	return BuildResourceListFromQuantities(hasCPU, cpuQ, hasMem, memQ)
+}
+
+// InternResourceListFromQuantities returns a shared read-only corev1.ResourceList
+// for the given optional CPU and memory quantities. Callers must not mutate it.
+func InternResourceListFromQuantities(hasCPU bool, cpu resource.Quantity, hasMem bool, mem resource.Quantity) corev1.ResourceList {
+	return vpa_api_util.InternResourceListFromQuantities(hasCPU, cpu, hasMem, mem)
+}
+
 // ResourcesAsResourceList converts internal Resources representation to ResourcesList.
 func ResourcesAsResourceList(resources Resources, humanizeMemory bool, roundCPUMillicores, roundMemoryBytes int) corev1.ResourceList {
-	result := make(corev1.ResourceList)
+	result := make(corev1.ResourceList, len(resources))
 	for key, resourceAmount := range resources {
-		var newKey corev1.ResourceName
-		var quantity resource.Quantity
 		switch key {
 		case ResourceCPU:
-			newKey = corev1.ResourceCPU
-			quantity = QuantityFromCPUAmount(resourceAmount)
-			if roundCPUMillicores != 1 && !quantity.IsZero() {
-				roundedValues, err := RoundUpToScale(resourceAmount, roundCPUMillicores)
-				if err != nil {
-					klog.V(4).InfoS("Error rounding CPU value; leaving unchanged", "rawValue", resourceAmount, "scale", roundCPUMillicores, "error", err)
-				} else {
-					klog.V(4).InfoS("Successfully rounded CPU value", "rawValue", resourceAmount, "roundedValue", roundedValues)
-				}
-				quantity = QuantityFromCPUAmount(roundedValues)
-			}
+			result[corev1.ResourceCPU] = CPUQuantityFromAmount(resourceAmount, roundCPUMillicores)
 		case ResourceMemory:
-			newKey = corev1.ResourceMemory
-			quantity = QuantityFromMemoryAmount(resourceAmount)
-			if roundMemoryBytes != 1 && !quantity.IsZero() {
-				roundedValues, err := RoundUpToScale(resourceAmount, roundMemoryBytes)
-				if err != nil {
-					klog.V(4).InfoS("Error rounding memory value; leaving unchanged", "rawValue", resourceAmount, "scale", roundMemoryBytes, "error", err)
-				} else {
-					klog.V(4).InfoS("Successfully rounded memory value", "rawValue", resourceAmount, "roundedValue", roundedValues)
-				}
-				quantity = QuantityFromMemoryAmount(roundedValues)
-			}
-			if humanizeMemory && !quantity.IsZero() {
-				rawValues := quantity.Value()
-				humanizedValue := HumanizeMemoryQuantity(rawValues)
-				klog.V(4).InfoS("DEPRECATED: Converting raw value to humanized value. Use --round-memory-bytes instead.", "rawValue", rawValues, "humanizedValue", humanizedValue)
-				quantity = resource.MustParse(humanizedValue)
-			}
+			result[corev1.ResourceMemory] = MemoryQuantityFromAmount(resourceAmount, humanizeMemory, roundMemoryBytes)
 		default:
 			klog.ErrorS(nil, "Cannot translate resource name", "resourceName", key)
-			continue
 		}
-		result[newKey] = quantity
 	}
 	return result
 }
@@ -194,9 +299,19 @@ func RoundUpToScale(value ResourceAmount, scale int) (ResourceAmount, error) {
 	if scale <= 0 {
 		return value, errors.New("scale must be greater than zero")
 	}
+	if scale == 1 || value == 0 {
+		return value, nil
+	}
 	scale64 := int64(scale)
-	roundedValue := int64(math.Ceil(float64(value)/float64(scale64))) * scale64
-	return ResourceAmount(roundedValue), nil
+	v := int64(value)
+	if v > 0 {
+		rem := v % scale64
+		if rem == 0 {
+			return value, nil
+		}
+		return ResourceAmount(v + (scale64 - rem)), nil
+	}
+	return ResourceAmount((v / scale64) * scale64), nil
 }
 
 // PodID contains information needed to identify a Pod within a cluster.

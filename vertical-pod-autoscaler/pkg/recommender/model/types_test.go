@@ -755,3 +755,76 @@ func TestResourceAmountFromFloat(t *testing.T) {
 		})
 	}
 }
+
+func TestRoundUpToScaleAndBuildResourceListParity(t *testing.T) {
+	t.Run("RoundUpToScaleEdgeCases", func(t *testing.T) {
+		cases := []struct {
+			value ResourceAmount
+			scale int
+			want  ResourceAmount
+			err   bool
+		}{
+			{0, 1, 0, false},
+			{12345, 1, 12345, false},
+			{100, 10, 100, false},
+			{101, 10, 110, false},
+			{MaxResourceAmount - 3, 10, MaxResourceAmount, false},
+			{-7, 5, -5, false},
+			{-10, 5, -10, false},
+			{-1, 5, 0, false},
+			{100, 0, 100, true},
+			{100, -3, 100, true},
+		}
+		for _, tc := range cases {
+			got, err := RoundUpToScale(tc.value, tc.scale)
+			if tc.err {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, got)
+		}
+	})
+
+	t.Run("BuildResourceListFromAmountsParity", func(t *testing.T) {
+		configs := []struct {
+			name        string
+			hasCPU      bool
+			cpu         ResourceAmount
+			hasMem      bool
+			mem         ResourceAmount
+			humanize    bool
+			roundCPU    int
+			roundMemory int
+		}{
+			{"both default", true, 250, true, 262144000, false, 1, 1},
+			{"both zero scale defensive", true, 250, true, 262144000, false, 0, 0},
+			{"cpu only rounded", true, 123, false, 0, false, 10, 1},
+			{"mem only humanized and rounded", false, 0, true, 262144000, true, 1, 268435456},
+			{"neither controlled", false, 0, false, 0, false, 1, 1},
+			{"zero amounts with rounding", true, 0, true, 0, false, 25, 1048576},
+		}
+		for _, cfg := range configs {
+			t.Run(cfg.name, func(t *testing.T) {
+				res := Resources{}
+				if cfg.hasCPU {
+					res[ResourceCPU] = cfg.cpu
+				}
+				if cfg.hasMem {
+					res[ResourceMemory] = cfg.mem
+				}
+				want := ResourcesAsResourceList(res, cfg.humanize, cfg.roundCPU, cfg.roundMemory)
+				got := BuildResourceListFromAmounts(cfg.hasCPU, cfg.cpu, cfg.hasMem, cfg.mem, cfg.humanize, cfg.roundCPU, cfg.roundMemory)
+				assert.Equal(t, want, got)
+
+				cpuQ, memQ := ResourceQuantitiesFromAmounts(cfg.hasCPU, cfg.cpu, cfg.hasMem, cfg.mem, cfg.humanize, cfg.roundCPU, cfg.roundMemory)
+				assert.True(t, ResourceListMatchesQuantities(got, cfg.hasCPU, cpuQ, cfg.hasMem, memQ))
+				assert.False(t, ResourceListMatchesQuantities(nil, cfg.hasCPU, cpuQ, cfg.hasMem, memQ))
+				if cfg.hasCPU {
+					diffCPU := QuantityFromCPUAmount(cfg.cpu + 100)
+					assert.False(t, ResourceListMatchesQuantities(got, cfg.hasCPU, diffCPU, cfg.hasMem, memQ))
+				}
+			})
+		}
+	})
+}

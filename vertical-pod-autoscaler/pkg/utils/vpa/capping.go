@@ -19,6 +19,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -187,6 +188,287 @@ func applyVPAPolicy(recommendation corev1.ResourceList, policy *vpa_types.Contai
 	return annotations
 }
 
+func lookupMaxAllowed(resourceName corev1.ResourceName, policyMaxAllowed, globalMaxAllowed corev1.ResourceList) (resource.Quantity, bool) {
+	if policyMaxAllowed != nil {
+		if q, ok := policyMaxAllowed[resourceName]; ok {
+			return q, true
+		}
+	}
+	if globalMaxAllowed != nil {
+		if q, ok := globalMaxAllowed[resourceName]; ok {
+			return q, true
+		}
+	}
+	return resource.Quantity{}, false
+}
+
+func capQuantity(q resource.Quantity, resourceName corev1.ResourceName, minAllowed, policyMaxAllowed, globalMaxAllowed corev1.ResourceList) (resource.Quantity, bool) {
+	capped := q
+	changed := false
+	if len(minAllowed) > 0 {
+		if minVal, ok := minAllowed[resourceName]; ok && !minVal.IsZero() && capped.Cmp(minVal) < 0 {
+			capped = minVal
+			changed = true
+		}
+	}
+	if len(policyMaxAllowed) > 0 || len(globalMaxAllowed) > 0 {
+		if maxVal, ok := lookupMaxAllowed(resourceName, policyMaxAllowed, globalMaxAllowed); ok && !maxVal.IsZero() && capped.Cmp(maxVal) > 0 {
+			capped = maxVal
+			changed = true
+		}
+	}
+	return capped, changed
+}
+
+// CapQuantityWithPolicy applies VPA container minAllowed and policy/global maxAllowed
+// bounds to a single resource quantity without requiring a corev1.ResourceList map.
+func CapQuantityWithPolicy(q resource.Quantity, resourceName corev1.ResourceName, minAllowed, policyMax, globalMax corev1.ResourceList) resource.Quantity {
+	if len(minAllowed) > 0 {
+		if minResource, found := minAllowed[resourceName]; found && !minResource.IsZero() && q.Cmp(minResource) < 0 {
+			q = minResource
+		}
+	}
+	if maxResource, found := lookupMaxAllowed(resourceName, policyMax, globalMax); found && !maxResource.IsZero() && q.Cmp(maxResource) > 0 {
+		q = maxResource
+	}
+	return q
+}
+
+const containerPolicyLinearThreshold = 4
+
+// ContainerPolicyIndex provides lookup of ContainerResourcePolicy by container name
+// with semantics identical to GetContainerResourcePolicy (first exact match wins;
+// otherwise the last wildcard "*" entry wins). For small policies (<= 4 entries) no
+// map is allocated.
+type ContainerPolicyIndex struct {
+	policy        *vpa_types.PodResourcePolicy
+	byName        map[string]*vpa_types.ContainerResourcePolicy
+	defaultPolicy *vpa_types.ContainerResourcePolicy
+}
+
+// NewContainerPolicyIndex builds an index over policy.
+func NewContainerPolicyIndex(policy *vpa_types.PodResourcePolicy) ContainerPolicyIndex {
+	if policy == nil || len(policy.ContainerPolicies) <= containerPolicyLinearThreshold {
+		return ContainerPolicyIndex{policy: policy}
+	}
+	byName := make(map[string]*vpa_types.ContainerResourcePolicy, len(policy.ContainerPolicies))
+	var defaultPolicy *vpa_types.ContainerResourcePolicy
+	for i := range policy.ContainerPolicies {
+		cp := &policy.ContainerPolicies[i]
+		if _, exists := byName[cp.ContainerName]; !exists {
+			byName[cp.ContainerName] = cp
+		}
+		if cp.ContainerName == vpa_types.DefaultContainerResourcePolicy {
+			defaultPolicy = cp
+		}
+	}
+	return ContainerPolicyIndex{
+		policy:        policy,
+		byName:        byName,
+		defaultPolicy: defaultPolicy,
+	}
+}
+
+// Lookup returns the matching ContainerResourcePolicy for containerName, or nil if none applies.
+func (idx *ContainerPolicyIndex) Lookup(containerName string) *vpa_types.ContainerResourcePolicy {
+	if idx.policy == nil {
+		return nil
+	}
+	if idx.byName == nil {
+		return GetContainerResourcePolicy(containerName, idx.policy)
+	}
+	if cp, ok := idx.byName[containerName]; ok {
+		return cp
+	}
+	return idx.defaultPolicy
+}
+
+func quantityMatchesCOW(prev, cur resource.Quantity, exactString bool) bool {
+	if prev == cur {
+		return true
+	}
+	if prev.Cmp(cur) != 0 {
+		return false
+	}
+	if exactString {
+		return prev.String() == cur.String()
+	}
+	return true
+}
+
+func resourceListMatchesCOW(prev, cur corev1.ResourceList, humanizeMemory bool, preserveNilEmpty bool) bool {
+	if len(prev) != len(cur) {
+		return false
+	}
+	if len(cur) == 0 {
+		return !preserveNilEmpty || (prev == nil) == (cur == nil)
+	}
+	for k, curQ := range cur {
+		prevQ, ok := prev[k]
+		if !ok || !quantityMatchesCOW(prevQ, curQ, humanizeMemory && k == corev1.ResourceMemory) {
+			return false
+		}
+	}
+	return true
+}
+
+func findPrevContainerRecommendation(prevRec *vpa_types.RecommendedPodResources, name string, hintIdx int) *vpa_types.RecommendedContainerResources {
+	if prevRec == nil {
+		return nil
+	}
+	recs := prevRec.ContainerRecommendations
+	if hintIdx < len(recs) && recs[hintIdx].ContainerName == name {
+		return &recs[hintIdx]
+	}
+	for i := range recs {
+		if recs[i].ContainerName == name {
+			return &recs[i]
+		}
+	}
+	return nil
+}
+
+// capResourceListCOW applies minAllowed and maxAllowed capping without mutating
+// list or prevList. If no resource changes, list is returned as-is. If capping
+// changes values and the post-cap result matches prevList, prevList is reused.
+func capResourceListCOW(
+	list, prevList, minAllowed, policyMaxAllowed, globalMaxAllowed corev1.ResourceList,
+	humanizeMemory bool,
+) corev1.ResourceList {
+	if len(list) == 0 || (len(minAllowed) == 0 && len(policyMaxAllowed) == 0 && len(globalMaxAllowed) == 0) {
+		return list
+	}
+	needsCap := false
+	for resourceName, q := range list {
+		if _, changed := capQuantity(q, resourceName, minAllowed, policyMaxAllowed, globalMaxAllowed); changed {
+			needsCap = true
+			break
+		}
+	}
+	if !needsCap {
+		return list
+	}
+	if len(prevList) == len(list) {
+		matchesPrev := true
+		for resourceName, q := range list {
+			capped, _ := capQuantity(q, resourceName, minAllowed, policyMaxAllowed, globalMaxAllowed)
+			prevQ, ok := prevList[resourceName]
+			if !ok || !quantityMatchesCOW(prevQ, capped, humanizeMemory && resourceName == corev1.ResourceMemory) {
+				matchesPrev = false
+				break
+			}
+		}
+		if matchesPrev {
+			return prevList
+		}
+	}
+	if len(list) <= 2 {
+		var hasCPU, hasMem bool
+		var cpuQ, memQ resource.Quantity
+		known := 0
+		for resourceName, q := range list {
+			capped, _ := capQuantity(q, resourceName, minAllowed, policyMaxAllowed, globalMaxAllowed)
+			switch resourceName {
+			case corev1.ResourceCPU:
+				hasCPU = true
+				cpuQ = capped
+				known++
+			case corev1.ResourceMemory:
+				hasMem = true
+				memQ = capped
+				known++
+			default:
+			}
+		}
+		if known == len(list) {
+			return InternResourceListFromQuantities(hasCPU, cpuQ, hasMem, memQ)
+		}
+	}
+	out := make(corev1.ResourceList, len(list))
+	for resourceName, q := range list {
+		capped, _ := capQuantity(q, resourceName, minAllowed, policyMaxAllowed, globalMaxAllowed)
+		out[resourceName] = capped
+	}
+	return out
+}
+
+const resourceListInternBuckets = 2048
+
+type internedResourceListEntry struct {
+	hasCPU bool
+	hasMem bool
+	cpu    resource.Quantity
+	mem    resource.Quantity
+	list   corev1.ResourceList
+}
+
+var (
+	emptyReadOnlyResourceList   = corev1.ResourceList{}
+	internedResourceListBuckets [resourceListInternBuckets]atomic.Pointer[internedResourceListEntry]
+)
+
+func hashResourceQuantities(hasCPU bool, cpu resource.Quantity, hasMem bool, mem resource.Quantity) uint64 {
+	var h uint64 = 0x9e3779b97f4a7c15
+	if hasCPU {
+		h ^= uint64(cpu.MilliValue()) * 0xbf58476d1ce4e5b9
+		h = (h << 27) | (h >> 37)
+		h ^= uint64(len(cpu.Format)) + 1
+	}
+	if hasMem {
+		h ^= uint64(mem.Value()) * 0x94d049bb133111eb
+		h = (h << 31) | (h >> 33)
+		h ^= uint64(len(mem.Format)) + 3
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
+}
+
+// InternResourceListFromQuantities returns a shared read-only corev1.ResourceList
+// for the given optional CPU and memory quantities using a bounded lock-free cache.
+// Callers MUST treat the returned map as immutable.
+func InternResourceListFromQuantities(hasCPU bool, cpu resource.Quantity, hasMem bool, mem resource.Quantity) corev1.ResourceList {
+	n := 0
+	if hasCPU {
+		n++
+	}
+	if hasMem {
+		n++
+	}
+	if n == 0 {
+		return emptyReadOnlyResourceList
+	}
+	idx := hashResourceQuantities(hasCPU, cpu, hasMem, mem) & (resourceListInternBuckets - 1)
+	if entry := internedResourceListBuckets[idx].Load(); entry != nil {
+		if entry.hasCPU == hasCPU && entry.hasMem == hasMem && (!hasCPU || entry.cpu == cpu) && (!hasMem || entry.mem == mem) {
+			return entry.list
+		}
+	}
+	rl := make(corev1.ResourceList, n)
+	if hasCPU {
+		rl[corev1.ResourceCPU] = cpu
+	}
+	if hasMem {
+		rl[corev1.ResourceMemory] = mem
+	}
+	// Only publish entries whose Quantity structs support exact Go value equality
+	// (no heap *inf.Dec pointer), so future lookups hit entry.cpu == cpu.
+	var probeCPU, probeMem resource.Quantity
+	if (!hasCPU || cpu == probeCPU || cpu.Format == resource.DecimalSI || cpu.Format == resource.BinarySI) &&
+		(!hasMem || mem == probeMem || mem.Format == resource.BinarySI || mem.Format == resource.DecimalSI) {
+		internedResourceListBuckets[idx].Store(&internedResourceListEntry{
+			hasCPU: hasCPU,
+			hasMem: hasMem,
+			cpu:    cpu,
+			mem:    mem,
+			list:   rl,
+		})
+	}
+	return rl
+}
+
 func applyVPAPolicyForContainer(containerName string,
 	containerRecommendation *vpa_types.RecommendedContainerResources,
 	policy *vpa_types.PodResourcePolicy,
@@ -197,37 +479,19 @@ func applyVPAPolicyForContainer(containerName string,
 	cappedRecommendations := containerRecommendation.DeepCopy()
 	containerPolicy := GetContainerResourcePolicy(containerName, policy)
 
-	var minAllowed corev1.ResourceList
+	var minAllowed, policyMaxAllowed corev1.ResourceList
 	if containerPolicy != nil {
 		minAllowed = containerPolicy.MinAllowed
+		policyMaxAllowed = containerPolicy.MaxAllowed
 	}
-
-	var maxAllowed corev1.ResourceList
-	if containerPolicy != nil {
-		// Deep copy containerPolicy.MaxAllowed as maxAllowed can later on be merged with globalMaxAllowed.
-		// Deep copy is needed to prevent unwanted modifications to containerPolicy.MaxAllowed.
-		maxAllowed = containerPolicy.MaxAllowed.DeepCopy()
-	}
-	if maxAllowed == nil {
-		maxAllowed = globalMaxAllowed
-	} else {
-		// Set resources from the global max allowed if the VPA max allowed is missing them.
-		for resourceName, quantity := range globalMaxAllowed {
-			if _, ok := maxAllowed[resourceName]; !ok {
-				maxAllowed[resourceName] = quantity
-			}
-		}
+	if len(minAllowed) == 0 && len(policyMaxAllowed) == 0 && len(globalMaxAllowed) == 0 {
+		return cappedRecommendations, nil
 	}
 
 	process := func(recommendation corev1.ResourceList) {
-		for resourceName := range recommendation {
-			if minAllowed != nil {
-				cappedToMin, _ := maybeCapToMin(recommendation[resourceName], resourceName, minAllowed)
-				recommendation[resourceName] = cappedToMin
-			}
-			if maxAllowed != nil {
-				cappedToMax, _ := maybeCapToMax(recommendation[resourceName], resourceName, maxAllowed)
-				recommendation[resourceName] = cappedToMax
+		for resourceName, q := range recommendation {
+			if capped, changed := capQuantity(q, resourceName, minAllowed, policyMaxAllowed, globalMaxAllowed); changed {
+				recommendation[resourceName] = capped
 			}
 		}
 	}
@@ -274,7 +538,7 @@ func ApplyVPAPolicy(podRecommendation *vpa_types.RecommendedPodResources,
 		return nil, nil
 	}
 
-	updatedRecommendations := []vpa_types.RecommendedContainerResources{}
+	updatedRecommendations := make([]vpa_types.RecommendedContainerResources, 0, len(podRecommendation.ContainerRecommendations))
 	for _, containerRecommendation := range podRecommendation.ContainerRecommendations {
 		containerName := containerRecommendation.ContainerName
 		updatedContainerResources, err := applyVPAPolicyForContainer(containerName,
@@ -285,6 +549,104 @@ func ApplyVPAPolicy(podRecommendation *vpa_types.RecommendedPodResources,
 		updatedRecommendations = append(updatedRecommendations, *updatedContainerResources)
 	}
 	return &vpa_types.RecommendedPodResources{ContainerRecommendations: updatedRecommendations}, nil
+}
+
+// ApplyVPAPolicyInPlaceWithPrev applies VPA policy capping to podRecommendation
+// using copy-on-write semantics on all ResourceList maps (never mutating input
+// maps or prevRec) and reuses matching ResourceList maps from prevRec when
+// post-cap values match.
+func ApplyVPAPolicyInPlaceWithPrev(
+	podRecommendation *vpa_types.RecommendedPodResources,
+	policy *vpa_types.PodResourcePolicy,
+	globalMaxAllowed corev1.ResourceList,
+	prevRec *vpa_types.RecommendedPodResources,
+	humanizeMemory bool,
+) (*vpa_types.RecommendedPodResources, error) {
+	if podRecommendation == nil {
+		return nil, nil
+	}
+	if policy == nil && len(globalMaxAllowed) == 0 {
+		return podRecommendation, nil
+	}
+	clonedContainerSlice := podRecommendation != prevRec
+	out := podRecommendation
+	for i := range out.ContainerRecommendations {
+		cr := &out.ContainerRecommendations[i]
+		containerPolicy := GetContainerResourcePolicy(cr.ContainerName, policy)
+		var minAllowed, policyMaxAllowed corev1.ResourceList
+		if containerPolicy != nil {
+			minAllowed = containerPolicy.MinAllowed
+			policyMaxAllowed = containerPolicy.MaxAllowed
+		}
+		if len(minAllowed) == 0 && len(policyMaxAllowed) == 0 && len(globalMaxAllowed) == 0 {
+			continue
+		}
+		prev := findPrevContainerRecommendation(prevRec, cr.ContainerName, i)
+		var prevTarget, prevLower, prevUpper corev1.ResourceList
+		if prev != nil {
+			prevTarget = prev.Target
+			prevLower = prev.LowerBound
+			prevUpper = prev.UpperBound
+		}
+		newTarget := capResourceListCOW(cr.Target, prevTarget, minAllowed, policyMaxAllowed, globalMaxAllowed, humanizeMemory)
+		newLower := capResourceListCOW(cr.LowerBound, prevLower, minAllowed, policyMaxAllowed, globalMaxAllowed, humanizeMemory)
+		newUpper := capResourceListCOW(cr.UpperBound, prevUpper, minAllowed, policyMaxAllowed, globalMaxAllowed, humanizeMemory)
+		if !clonedContainerSlice {
+			// Avoid mutating prevRec when caller passed podRecommendation == prevRec.
+			if resourceListMatchesCOW(cr.Target, newTarget, humanizeMemory, true) &&
+				resourceListMatchesCOW(cr.LowerBound, newLower, humanizeMemory, false) &&
+				resourceListMatchesCOW(cr.UpperBound, newUpper, humanizeMemory, false) {
+				continue
+			}
+			copied := make([]vpa_types.RecommendedContainerResources, len(out.ContainerRecommendations))
+			copy(copied, out.ContainerRecommendations)
+			out = &vpa_types.RecommendedPodResources{ContainerRecommendations: copied}
+			cr = &out.ContainerRecommendations[i]
+			clonedContainerSlice = true
+		}
+		cr.Target = newTarget
+		cr.LowerBound = newLower
+		cr.UpperBound = newUpper
+	}
+	return out, nil
+}
+
+// ApplyVPAPolicyInPlace applies VPA policy capping copy-on-write without a previous recommendation.
+func ApplyVPAPolicyInPlace(
+	podRecommendation *vpa_types.RecommendedPodResources,
+	policy *vpa_types.PodResourcePolicy,
+	globalMaxAllowed corev1.ResourceList,
+) (*vpa_types.RecommendedPodResources, error) {
+	return ApplyVPAPolicyInPlaceWithPrev(podRecommendation, policy, globalMaxAllowed, nil, false)
+}
+
+// ReuseUnchangedRecommendation returns prevRec if newRec is equivalent to
+// prevRec across all containers and resource lists, allowing callers to retain
+// the previous object pointer and hit O(1) pointer fast paths in equality checks.
+func ReuseUnchangedRecommendation(newRec, prevRec *vpa_types.RecommendedPodResources, humanizeMemory bool) *vpa_types.RecommendedPodResources {
+	if newRec == prevRec || newRec == nil || prevRec == nil {
+		return newRec
+	}
+	if len(newRec.ContainerRecommendations) != len(prevRec.ContainerRecommendations) {
+		return newRec
+	}
+	if len(newRec.ContainerRecommendations) == 0 && (newRec.ContainerRecommendations == nil) != (prevRec.ContainerRecommendations == nil) {
+		return newRec
+	}
+	for i := range newRec.ContainerRecommendations {
+		a := &newRec.ContainerRecommendations[i]
+		b := &prevRec.ContainerRecommendations[i]
+		if a.ContainerName != b.ContainerName {
+			return newRec
+		}
+		if !resourceListMatchesCOW(b.Target, a.Target, humanizeMemory, true) ||
+			!resourceListMatchesCOW(b.LowerBound, a.LowerBound, humanizeMemory, false) ||
+			!resourceListMatchesCOW(b.UpperBound, a.UpperBound, humanizeMemory, false) ||
+			!resourceListMatchesCOW(b.UncappedTarget, a.UncappedTarget, humanizeMemory, false) {
+			return newRec
+		}
+	}
+	return prevRec
 }
 
 func getRecommendationForContainer(containerName string, resources []vpa_types.RecommendedContainerResources) *vpa_types.RecommendedContainerResources {
