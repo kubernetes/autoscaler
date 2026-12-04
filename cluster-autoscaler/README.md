@@ -88,7 +88,7 @@ Starting from Kubernetes 1.12, versioning scheme was changed to match Kubernetes
 
 <sup>*</sup>Cluster Autoscaler 0.5.X is the official version shipped with k8s 1.6. We've done some basic tests using k8s 1.6 / CA 0.6 and we're not aware of any problems with this setup. However, Cluster Autoscaler internally simulates Kubernetes' scheduler and using different versions of scheduler code can lead to subtle issues.
 
-<sup>**</sup>Chart version 9.57.0 added the RBAC permissions required by Cluster Autoscaler 1.36.x (`ProvisioningRequest` `v1` and `CapacityBuffer` `v1beta1`). Because charts 9.57.0–9.59.0 default `image.tag` to `v1.35.0` and 9.60.0+ default to `v1.37.0`, override `image.tag` to a `v1.36.x` release when deploying on Kubernetes 1.36.x.
+<sup>**</sup>Chart version 9.57.0 added the RBAC permissions required by Cluster Autoscaler 1.36.x (`ProvisioningRequest` and `PodTemplate`). Because charts 9.57.0–9.59.0 default `image.tag` to `v1.35.0` and 9.60.0+ default to `v1.37.0`, override `image.tag` to a `v1.36.x` release when deploying on Kubernetes 1.36.x.
 
 ## Schedule
 
