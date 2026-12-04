@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -379,4 +381,113 @@ func TestMaintainCheckpointsGCUsesIndependentTimeout(t *testing.T) {
 
 	// Ensure that garbage collection was invoked and succeeded
 	assert.False(t, r.lastCheckpointGC.IsZero())
+}
+
+func TestFusedCappingWithIntegerCPUAndConcurrentInterner(t *testing.T) {
+	vpaCount := 24
+	apiObjectVPAs := make([]*vpaautoscalingv1.VerticalPodAutoscaler, vpaCount)
+	fakedClient := make([]runtime.Object, vpaCount)
+
+	for i := range vpaCount {
+		vpaName := fmt.Sprintf("fused-vpa-%d", i)
+		v := test.VerticalPodAutoscaler().
+			WithName(vpaName).
+			WithNamespace("default").
+			WithContainer("app").
+			Get()
+		v.Spec.ResourcePolicy = &vpaautoscalingv1.PodResourcePolicy{
+			ContainerPolicies: []vpaautoscalingv1.ContainerResourcePolicy{
+				{
+					ContainerName: "app",
+					MinAllowed: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("200m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+					MaxAllowed: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1500m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			},
+		}
+		if i%3 == 0 {
+			v.Annotations = map[string]string{
+				"vpa-post-processor.kubernetes.io/app_integerCPU": "true",
+			}
+		}
+		apiObjectVPAs[i] = v
+		fakedClient[i] = v
+	}
+
+	orders := [][]RecommendationPostProcessor{
+		{NewCappingRecommendationProcessor(nil), &IntegerCPUPostProcessor{}},
+		{&IntegerCPUPostProcessor{}, NewCappingRecommendationProcessor(nil)},
+	}
+
+	for orderIdx, postProcessors := range orders {
+		fakeClient := vpa_fake.NewSimpleClientset(fakedClient...).AutoscalingV1() //nolint:staticcheck
+		cs := model.NewClusterState(time.Minute)
+		selector, err := labels.Parse("app=test")
+		assert.NoError(t, err)
+		for _, apiVpa := range apiObjectVPAs {
+			assert.NoError(t, cs.AddOrUpdateVpa(apiVpa, selector))
+		}
+		cs.SetObservedVPAs(apiObjectVPAs)
+
+		podID := model.PodID{Namespace: "default", PodName: "p1"}
+		cs.AddOrUpdatePod(podID, labels.Set{"app": "test"}, corev1.PodRunning)
+		assert.NoError(t, cs.AddOrUpdateContainer(model.ContainerID{PodID: podID, ContainerName: "app"}, model.Resources{
+			model.ResourceCPU:    model.CPUAmountFromCores(0.5),
+			model.ResourceMemory: model.MemoryAmountFromBytes(256 * 1024 * 1024),
+		}))
+		now := time.Now()
+		assert.NoError(t, cs.AddSample(&model.ContainerUsageSampleWithKey{
+			Container:            model.ContainerID{PodID: podID, ContainerName: "app"},
+			ContainerUsageSample: model.ContainerUsageSample{MeasureStart: now, Usage: model.CPUAmountFromCores(0.6), Resource: model.ResourceCPU},
+		}))
+		assert.NoError(t, cs.AddSample(&model.ContainerUsageSampleWithKey{
+			Container:            model.ContainerID{PodID: podID, ContainerName: "app"},
+			ContainerUsageSample: model.ContainerUsageSample{MeasureStart: now, Usage: model.MemoryAmountFromBytes(256 * 1024 * 1024), Resource: model.ResourceMemory},
+		}))
+
+		podRec := logic.CreatePodResourceRecommender(logic.RecommendationConfig{
+			SafetyMarginFraction:       0.15,
+			PodMinCPUMillicores:        25,
+			PodMinMemoryMb:             250,
+			TargetCPUPercentile:        0.9,
+			LowerBoundCPUPercentile:    0.5,
+			UpperBoundCPUPercentile:    0.95,
+			ConfidenceIntervalCPU:      time.Hour,
+			TargetMemoryPercentile:     0.9,
+			LowerBoundMemoryPercentile: 0.5,
+			UpperBoundMemoryPercentile: 0.95,
+			ConfidenceIntervalMemory:   time.Hour,
+		})
+		r := &recommender{
+			clusterState:                cs,
+			vpaClient:                   fakeClient,
+			podResourceRecommender:      podRec,
+			recommendationFormat:        logic.RecommendationFormat{RoundCPUMillicores: 1, RoundMemoryBytes: 1},
+			recommendationPostProcessor: postProcessors,
+			updateWorkerCount:           4,
+		}
+
+		// Two consecutive passes exercise fresh build + interning + steady-state reuse.
+		r.UpdateVPAs()
+		r.UpdateVPAs()
+
+		for _, apiVpa := range apiObjectVPAs {
+			vpa := cs.VPAs()[model.VpaID{Namespace: apiVpa.Namespace, VpaName: apiVpa.Name}]
+			rec := vpa.GetRecommendation()
+			assert.NotNil(t, rec, "order=%d vpa=%s", orderIdx, apiVpa.Name)
+
+			// Compare against reference unfused path.
+			aggMap := getContainerNameToAggregateStateMapWithScratch(vpa, nil)
+			ref := logic.MapToListOfRecommendedContainerResources(podRec.GetRecommendedPodResources(aggMap), r.recommendationFormat)
+			for _, pp := range postProcessors {
+				ref = pp.Process(apiVpa, ref)
+			}
+			assert.Equal(t, ref, rec, "order=%d vpa=%s", orderIdx, apiVpa.Name)
+		}
+	}
 }

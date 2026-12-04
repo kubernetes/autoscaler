@@ -32,6 +32,19 @@ var (
 	maxDecayExponent = 100
 )
 
+const (
+	refTimeSetBit uint32 = 1 << 31
+	minutesPerDay        = 24 * 60
+)
+
+var decay24hMinuteLUT = func() [minutesPerDay + 1]float64 {
+	var lut [minutesPerDay + 1]float64
+	for m := 0; m <= minutesPerDay; m++ {
+		lut[m] = math.Exp2(float64(m) / float64(minutesPerDay))
+	}
+	return lut
+}()
+
 // A histogram that gives newer samples a higher weight than the old samples,
 // gradually decaying ("forgetting") the past samples. The weight of each sample
 // is multiplied by the factor of 2^((sampleTime - referenceTimestamp) / halfLife).
@@ -42,20 +55,94 @@ var (
 // weights by a constant. In practice the referenceTimestamp is shifted forward whenever
 // the exponents become too large, to avoid floating point arithmetics overflow.
 type decayingHistogram struct {
+	// Embed histogram first so all pointer fields (options, bucketWeight.ptr)
+	// remain within the first 24 B (ptrdata = 24 B) and histogram.aux stores
+	// refTime nanoseconds + refTimeSetBit inside the 64 B histogram footprint.
+	// Total size: 64 + 8 + 8 = 80 B exact (ptrdata 24 B).
 	histogram
 	// Decay half life period.
 	halfLife time.Duration
-	// Reference time for determining the relative age of samples.
-	// It is always an integer multiple of halfLife.
-	referenceTimestamp time.Time
+	// Reference time UTC Unix seconds (valid iff histogram.aux&refTimeSetBit != 0).
+	// Full time.Time range is preserved without int64 nanosecond overflow.
+	refSec int64
+}
+
+func (h *decayingHistogram) refTime() time.Time {
+	if h.aux&refTimeSetBit == 0 {
+		return time.Time{}
+	}
+	return time.Unix(h.refSec, int64(h.histogram.aux&^refTimeSetBit)).UTC()
+}
+
+func (h *decayingHistogram) setRefTime(t time.Time) {
+	if t.IsZero() {
+		h.refSec = 0
+		h.aux = 0
+		return
+	}
+	u := t.UTC()
+	h.refSec = u.Unix()
+	h.aux = refTimeSetBit | uint32(u.Nanosecond())
+}
+
+// DecayingHistogramStorage embeds a decayingHistogram inline so callers can
+// co-allocate decaying histograms alongside owning structs or per-worker
+// scratch buffers without separate heap allocations while preserving the
+// exact *decayingHistogram runtime type required by Merge and Equals.
+type DecayingHistogramStorage struct {
+	h decayingHistogram
+}
+
+// Init initializes the embedded decaying histogram and returns it as a Histogram.
+func (s *DecayingHistogramStorage) Init(options HistogramOptions, halfLife time.Duration) Histogram {
+	s.h = decayingHistogram{
+		histogram: histogram{
+			options:   options,
+			minBucket: int32(options.NumBuckets() - 1),
+		},
+		halfLife: halfLife,
+	}
+	return &s.h
+}
+
+// ResetReuse resets the embedded decaying histogram to empty while retaining
+// any previously allocated bucket slice capacity for zero-allocation reuse.
+func (s *DecayingHistogramStorage) ResetReuse(options HistogramOptions, halfLife time.Duration) Histogram {
+	s.h.resetReuse(options)
+	s.h.halfLife = halfLife
+	s.h.refSec = 0
+	return &s.h
+}
+
+// CloneFrom copies src into the embedded decaying histogram, reusing any
+// previously allocated bucket slice capacity. Returns nil if src is not a
+// *decayingHistogram.
+func (s *DecayingHistogramStorage) CloneFrom(src Histogram) Histogram {
+	o, ok := src.(*decayingHistogram)
+	if !ok {
+		return nil
+	}
+	o.cloneInto(&s.h.histogram)
+	s.h.halfLife = o.halfLife
+	s.h.refSec = o.refSec
+	s.h.aux = o.aux
+	return &s.h
+}
+
+// Release returns any pooled backing bucketWeight slice held by s and resets s to empty.
+func (s *DecayingHistogramStorage) Release() {
+	recycleHistSlice(s.h.bucketWeight)
+	s.h = decayingHistogram{}
 }
 
 // NewDecayingHistogram returns a new DecayingHistogram instance using given options.
 func NewDecayingHistogram(options HistogramOptions, halfLife time.Duration) Histogram {
 	return &decayingHistogram{
-		histogram:          *NewHistogram(options).(*histogram),
-		halfLife:           halfLife,
-		referenceTimestamp: time.Time{},
+		histogram: histogram{
+			options:   options,
+			minBucket: int32(options.NumBuckets() - 1),
+		},
+		halfLife: halfLife,
 	}
 }
 
@@ -76,18 +163,28 @@ func (h *decayingHistogram) Merge(other Histogram) {
 	if h.halfLife != o.halfLife {
 		panic("can't merge decaying histograms with different half life periods")
 	}
-	// Align the older referenceTimestamp with the younger one.
-	if h.referenceTimestamp.Before(o.referenceTimestamp) {
-		h.shiftReferenceTimestamp(o.referenceTimestamp)
-	} else if o.referenceTimestamp.Before(h.referenceTimestamp) {
-		o.shiftReferenceTimestamp(h.referenceTimestamp)
+	if h == o || (h.refSec == o.refSec && h.aux == o.aux) {
+		h.mergeScaled(&o.histogram, 1.0, false)
+		return
 	}
-	h.histogram.Merge(&o.histogram)
+	// Align the older referenceTimestamp with the younger one without mutating other.
+	hRef := h.refTime()
+	oRef := o.refTime()
+	if hRef.Before(oRef) {
+		h.shiftReferenceTimestamp(oRef)
+		h.mergeScaled(&o.histogram, 1.0, false)
+	} else if oRef.Before(hRef) {
+		newRef := hRef.Round(o.halfLife)
+		exponent := round(float64(oRef.Sub(newRef)) / float64(o.halfLife))
+		h.mergeScaled(&o.histogram, math.Ldexp(1., exponent), true)
+	} else {
+		h.mergeScaled(&o.histogram, 1.0, false)
+	}
 }
 
 func (h *decayingHistogram) Equals(other Histogram) bool {
 	h2, typesMatch := (other).(*decayingHistogram)
-	return typesMatch && h.halfLife == h2.halfLife && h.referenceTimestamp.Equal(h2.referenceTimestamp) && h.histogram.Equals(&h2.histogram)
+	return typesMatch && h.halfLife == h2.halfLife && h.refSec == h2.refSec && h.aux == h2.aux && h.histogram.Equals(&h2.histogram)
 }
 
 func (h *decayingHistogram) IsEmpty() bool {
@@ -95,28 +192,43 @@ func (h *decayingHistogram) IsEmpty() bool {
 }
 
 func (h *decayingHistogram) String() string {
-	return fmt.Sprintf("referenceTimestamp: %v, halfLife: %v\n%s", h.referenceTimestamp, h.halfLife, h.histogram.String())
+	return fmt.Sprintf("referenceTimestamp: %v, halfLife: %v\n%s", h.refTime(), h.halfLife, h.histogram.String())
 }
 
 func (h *decayingHistogram) shiftReferenceTimestamp(newreferenceTimestamp time.Time) {
 	// Make sure the decay start is an integer multiple of halfLife.
 	newreferenceTimestamp = newreferenceTimestamp.Round(h.halfLife)
-	exponent := round(float64(h.referenceTimestamp.Sub(newreferenceTimestamp)) / float64(h.halfLife))
-	h.scale(math.Ldexp(1., exponent)) // Scale all weights by 2^exponent.
-	h.referenceTimestamp = newreferenceTimestamp
+	if h.totalWeight != 0.0 || h.minBucket <= h.maxBucket {
+		exponent := round(float64(h.refTime().Sub(newreferenceTimestamp)) / float64(h.halfLife))
+		h.scale(math.Ldexp(1., exponent)) // Scale all weights by 2^exponent.
+	}
+	h.setRefTime(newreferenceTimestamp)
 }
 
 func (h *decayingHistogram) decayFactor(timestamp time.Time) float64 {
 	// Max timestamp before the exponent grows too large.
-	maxAllowedTimestamp := h.referenceTimestamp.Add(
+	ref := h.refTime()
+	maxAllowedTimestamp := ref.Add(
 		time.Duration(int64(h.halfLife) * int64(maxDecayExponent)))
 	if timestamp.After(maxAllowedTimestamp) {
 		// The exponent has grown too large. Renormalize the histogram by
 		// shifting the referenceTimestamp to the current timestamp and rescaling
 		// the weights accordingly.
 		h.shiftReferenceTimestamp(timestamp)
+		ref = h.refTime()
 	}
-	return math.Exp2(float64(timestamp.Sub(h.referenceTimestamp)) / float64(h.halfLife))
+	delta := timestamp.Sub(ref)
+	if h.halfLife == 24*time.Hour && delta%time.Minute == 0 {
+		totalMins := int(delta / time.Minute)
+		days := totalMins / minutesPerDay
+		remMins := totalMins % minutesPerDay
+		if remMins < 0 {
+			remMins += minutesPerDay
+			days--
+		}
+		return math.Ldexp(decay24hMinuteLUT[remMins], days)
+	}
+	return math.Exp2(float64(delta) / float64(h.halfLife))
 }
 
 func (h *decayingHistogram) SaveToChekpoint() (*vpa_types.HistogramCheckpoint, error) {
@@ -124,8 +236,14 @@ func (h *decayingHistogram) SaveToChekpoint() (*vpa_types.HistogramCheckpoint, e
 	if err != nil {
 		return checkpoint, err
 	}
-	checkpoint.ReferenceTimestamp = metav1.NewTime(h.referenceTimestamp)
+	checkpoint.ReferenceTimestamp = metav1.NewTime(h.refTime())
 	return checkpoint, nil
+}
+
+// AppendCheckpointJSON appends the JSON encoding of h's HistogramCheckpoint directly
+// to dst without allocating an intermediate HistogramCheckpoint or BucketWeights map.
+func (h *decayingHistogram) AppendCheckpointJSON(dst []byte) ([]byte, error) {
+	return h.appendCheckpointJSON(dst, h.refTime())
 }
 
 func (h *decayingHistogram) LoadFromCheckpoint(checkpoint *vpa_types.HistogramCheckpoint) error {
@@ -133,7 +251,7 @@ func (h *decayingHistogram) LoadFromCheckpoint(checkpoint *vpa_types.HistogramCh
 	if err != nil {
 		return err
 	}
-	h.referenceTimestamp = checkpoint.ReferenceTimestamp.Time
+	h.setRefTime(checkpoint.ReferenceTimestamp.Time)
 	return nil
 }
 

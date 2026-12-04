@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
 
 // IntegerCPUPostProcessor ensures that the recommendation delivers an integer value for CPU
@@ -37,16 +38,37 @@ const (
 	vpaPostProcessorIntegerCPUValue  = "true"
 )
 
-var _ RecommendationPostProcessor = &IntegerCPUPostProcessor{}
+var (
+	_ RecommendationPostProcessor = &IntegerCPUPostProcessor{}
+	_ inPlacePostProcessor        = &IntegerCPUPostProcessor{}
+)
+
+func hasIntegerCPUAnnotation(vpa *vpa_types.VerticalPodAutoscaler) bool {
+	if vpa == nil || len(vpa.Annotations) == 0 {
+		return false
+	}
+	for key, value := range vpa.Annotations {
+		if value == vpaPostProcessorIntegerCPUValue && extractContainerName(key, vpaPostProcessorPrefix, vpaPostProcessorIntegerCPUSuffix) != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // Process apply the capping post-processing to the recommendation.
 // For this post processor the CPU value is rounded up to an integer
 func (*IntegerCPUPostProcessor) Process(vpa *vpa_types.VerticalPodAutoscaler, recommendation *vpa_types.RecommendedPodResources) *vpa_types.RecommendedPodResources {
 	amendedRecommendation := recommendation.DeepCopy()
+	if amendedRecommendation == nil || !hasIntegerCPUAnnotation(vpa) {
+		return amendedRecommendation
+	}
 
 	for key, value := range vpa.Annotations {
+		if value != vpaPostProcessorIntegerCPUValue {
+			continue
+		}
 		containerName := extractContainerName(key, vpaPostProcessorPrefix, vpaPostProcessorIntegerCPUSuffix)
-		if containerName == "" || value != vpaPostProcessorIntegerCPUValue {
+		if containerName == "" {
 			continue
 		}
 
@@ -63,13 +85,120 @@ func (*IntegerCPUPostProcessor) Process(vpa *vpa_types.VerticalPodAutoscaler, re
 	return amendedRecommendation
 }
 
-func setIntegerCPURecommendation(recommendation corev1.ResourceList) {
-	for resourceName, recommended := range recommendation {
-		if resourceName != corev1.ResourceCPU {
+func (*IntegerCPUPostProcessor) processOwned(
+	vpa *vpa_types.VerticalPodAutoscaler,
+	recommendation *vpa_types.RecommendedPodResources,
+	prevRec *vpa_types.RecommendedPodResources,
+	humanizeMemory bool,
+) *vpa_types.RecommendedPodResources {
+	if recommendation == nil || !hasIntegerCPUAnnotation(vpa) {
+		return recommendation
+	}
+
+	out := recommendation
+	clonedSlice := out != prevRec
+	for key, value := range vpa.Annotations {
+		if value != vpaPostProcessorIntegerCPUValue {
 			continue
 		}
+		containerName := extractContainerName(key, vpaPostProcessorPrefix, vpaPostProcessorIntegerCPUSuffix)
+		if containerName == "" {
+			continue
+		}
+
+		for i := range out.ContainerRecommendations {
+			if out.ContainerRecommendations[i].ContainerName != containerName {
+				continue
+			}
+			var prevTarget, prevLower, prevUpper, prevUncapped corev1.ResourceList
+			if prevRec != nil {
+				for j := range prevRec.ContainerRecommendations {
+					if prevRec.ContainerRecommendations[j].ContainerName == containerName {
+						prevTarget = prevRec.ContainerRecommendations[j].Target
+						prevLower = prevRec.ContainerRecommendations[j].LowerBound
+						prevUpper = prevRec.ContainerRecommendations[j].UpperBound
+						prevUncapped = prevRec.ContainerRecommendations[j].UncappedTarget
+						break
+					}
+				}
+			}
+			r := &out.ContainerRecommendations[i]
+			newTarget, tChanged := roundUpIntegerCPUCOW(r.Target, prevTarget, humanizeMemory)
+			newLower, lChanged := roundUpIntegerCPUCOW(r.LowerBound, prevLower, humanizeMemory)
+			newUpper, uChanged := roundUpIntegerCPUCOW(r.UpperBound, prevUpper, humanizeMemory)
+			newUncapped, unChanged := roundUpIntegerCPUCOW(r.UncappedTarget, prevUncapped, humanizeMemory)
+			if !tChanged && !lChanged && !uChanged && !unChanged {
+				continue
+			}
+			if !clonedSlice {
+				copied := make([]vpa_types.RecommendedContainerResources, len(out.ContainerRecommendations))
+				copy(copied, out.ContainerRecommendations)
+				out = &vpa_types.RecommendedPodResources{ContainerRecommendations: copied}
+				r = &out.ContainerRecommendations[i]
+				clonedSlice = true
+			}
+			r.Target = newTarget
+			r.LowerBound = newLower
+			r.UpperBound = newUpper
+			r.UncappedTarget = newUncapped
+		}
+	}
+	return out
+}
+
+func roundUpIntegerCPUCOW(list, prevList corev1.ResourceList, humanizeMemory bool) (corev1.ResourceList, bool) {
+	cpu, ok := list[corev1.ResourceCPU]
+	if !ok {
+		return list, false
+	}
+	rounded := cpu
+	rounded.RoundUp(resource.Scale(0))
+	if rounded == cpu {
+		return list, false
+	}
+	if len(prevList) == len(list) {
+		matchesPrev := true
+		for k, v := range list {
+			want := v
+			if k == corev1.ResourceCPU {
+				want = rounded
+			}
+			prevV, exists := prevList[k]
+			if !exists {
+				matchesPrev = false
+				break
+			}
+			exactString := k == corev1.ResourceCPU || (humanizeMemory && k == corev1.ResourceMemory)
+			if prevV != want && (prevV.Cmp(want) != 0 || (exactString && prevV.String() != want.String())) {
+				matchesPrev = false
+				break
+			}
+		}
+		if matchesPrev {
+			return prevList, true
+		}
+	}
+	if len(list) <= 2 {
+		mem, hasMem := list[corev1.ResourceMemory]
+		if len(list) == 1 || (len(list) == 2 && hasMem) {
+			return vpa_api_util.InternResourceListFromQuantities(true, rounded, hasMem, mem), true
+		}
+	}
+	out := make(corev1.ResourceList, len(list))
+	for k, v := range list {
+		if k == corev1.ResourceCPU {
+			out[k] = rounded
+		} else {
+			out[k] = v
+		}
+	}
+	return out, true
+}
+
+func setIntegerCPURecommendation(recommendation corev1.ResourceList) {
+	if recommended, ok := recommendation[corev1.ResourceCPU]; ok {
 		recommended.RoundUp(resource.Scale(0))
-		recommendation[resourceName] = recommended
+		recommendation[corev1.ResourceCPU] = recommended
 	}
 }
 
