@@ -19,8 +19,11 @@ package gce
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -349,6 +352,8 @@ func newTestGceManager(t *testing.T, testServerURL string, regional bool) *gceMa
 		instanceTemplatesCache:           map[GceRef]*gce.InstanceTemplate{},
 		kubeEnvCache:                     map[GceRef]KubeEnv{},
 		migBaseNameCache:                 map[GceRef]string{},
+		basenameToMigsCache:              map[migBasenameKey][]GceRef{},
+		migBasenameFallbackState:         map[migZoneKey]migBasenameFallbackState{},
 		migInstancesStateCountCache:      map[GceRef]map[cloudprovider.InstanceState]int64{},
 		listManagedInstancesResultsCache: map[GceRef]string{},
 		migListingErrors:                 map[string]error{},
@@ -422,7 +427,7 @@ func setupTestDefaultPool(manager *gceManagerImpl, setupBaseName bool) *gceMig {
 	}
 	manager.cache.migs[mig.GceRef()] = mig
 	if setupBaseName {
-		manager.cache.migBaseNameCache[mig.GceRef()] = defaultPoolMigName
+		manager.cache.SetMigBasename(mig.GceRef(), defaultPoolMigName)
 	}
 	return mig
 }
@@ -440,7 +445,7 @@ func setupTestExtraPool(manager *gceManagerImpl, setupBaseName bool) *gceMig {
 	}
 	manager.cache.migs[mig.GceRef()] = mig
 	if setupBaseName {
-		manager.cache.migBaseNameCache[mig.GceRef()] = extraPoolMigName
+		manager.cache.SetMigBasename(mig.GceRef(), extraPoolMigName)
 	}
 	return mig
 }
@@ -458,7 +463,7 @@ func setupTestExtraPool2(manager *gceManagerImpl, setupBaseName bool) *gceMig {
 	}
 	manager.cache.migs[mig.GceRef()] = mig
 	if setupBaseName {
-		manager.cache.migBaseNameCache[mig.GceRef()] = extraPool2MigName
+		manager.cache.SetMigBasename(mig.GceRef(), extraPool2MigName)
 	}
 	return mig
 }
@@ -709,6 +714,140 @@ func TestGetMigForInstance(t *testing.T) {
 	assert.True(t, found)
 
 	mock.AssertExpectationsForObjects(t, server)
+}
+
+func TestRefreshPreservesMigBasenamesAcrossLoops(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu        sync.Mutex
+		responses map[string]string
+		requests  []string
+	)
+	setResponses := func(m map[string]string) {
+		mu.Lock()
+		defer mu.Unlock()
+		responses = m
+		requests = nil
+	}
+	recordedRequests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(requests))
+		copy(out, requests)
+		return out
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		body, ok := responses[r.URL.Path]
+		mu.Unlock()
+		if !ok {
+			t.Errorf("unexpected GCE HTTP request: %s", r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	g := newTestGceManager(t, server.URL, false)
+	setupTestDefaultPool(g, false)
+	setupTestExtraPool(g, false)
+	defaultMigRef := GceRef{Project: projectId, Zone: zoneB, Name: defaultPoolMigName}
+	extraMigRef := GceRef{Project: projectId, Zone: zoneB, Name: extraPoolMigName}
+	g.explicitlyConfigured[defaultMigRef] = true
+	// extraMigRef is intentionally not in explicitlyConfigured to simulate an auto-discovered MIG.
+	g.lastRefresh = time.Now()
+
+	inst1 := GceRef{Project: projectId, Zone: zoneB, Name: "gke-cluster-1-default-pool-f7607aac-f1hm"}
+	inst2 := GceRef{Project: projectId, Zone: zoneB, Name: "gke-cluster-1-default-pool-f7607aac-9j4g"}
+	unknownInst := GceRef{Project: projectId, Zone: zoneB, Name: "unmanaged-node-9999"}
+
+	zoneMigsPath := "/projects/project1/zones/us-central1-b/instanceGroupManagers"
+	listDefaultInstancesPath := "/projects/project1/zones/us-central1-b/instanceGroupManagers/gke-cluster-1-default-pool/listManagedInstances"
+	defaultTemplatePath := "/projects/project1/global/instanceTemplates/gke-blah-default-pool-67b773a0"
+
+	// Loop 1: cold cache lists zone MIGs once and lists default pool instances once.
+	setResponses(map[string]string{
+		zoneMigsPath: buildListInstanceGroupManagersResponse(
+			buildListInstanceGroupManagersResponsePart(defaultPoolMigName, zoneB, 7),
+			buildListInstanceGroupManagersResponsePart(extraPoolMigName, zoneB, 0),
+		),
+		listDefaultInstancesPath: buildFourRunningInstancesOnDefaultMigManagedInstancesResponse(zoneB),
+	})
+
+	mig, err := g.GetMigForInstance(ctx, inst1)
+	assert.NoError(t, err)
+	assert.NotNil(t, mig)
+	assert.Equal(t, defaultMigRef, mig.GceRef())
+	assert.Equal(t, []string{zoneMigsPath, listDefaultInstancesPath}, recordedRequests())
+	assert.False(t, g.cache.tryStartMigBasenameFallback(projectId, zoneB), "fallback gate must be closed after Loop 1")
+
+	// Fast-path per-loop Refresh makes 0 HTTP calls, preserves basenames, and resets the fallback gate and listing errors.
+	setResponses(map[string]string{})
+	g.cache.SetMigListingError(zoneB, fmt.Errorf("loop1 transient"))
+	assert.NoError(t, g.Refresh(ctx))
+	assert.Empty(t, recordedRequests())
+	assert.Nil(t, g.cache.GetMigListingError(zoneB))
+	assert.False(t, g.cache.isMigBasenameFallbackComplete(projectId, zoneB), "fast Refresh must reset fallback gate")
+	basename, found := g.cache.GetMigBasename(defaultMigRef)
+	assert.True(t, found)
+	assert.Equal(t, defaultPoolMigName, basename)
+	assert.Equal(t, []GceRef{defaultMigRef}, g.cache.GetMigsByBasename(projectId, zoneB, defaultPoolMigName))
+	basename, found = g.cache.GetMigBasename(extraMigRef)
+	assert.True(t, found)
+	assert.Equal(t, extraPoolMigName, basename)
+
+	// Clear instancesToMig to simulate a new node appearing in Loop 2.
+	// Lookup must resolve via persisted basename cache with 0 instanceGroupManagers fetches (only listManagedInstances).
+	setResponses(map[string]string{
+		listDefaultInstancesPath: buildFourRunningInstancesOnDefaultMigManagedInstancesResponse(zoneB),
+	})
+	g.cache.InvalidateAllInstancesToMig(ctx)
+	mig, err = g.GetMigForInstance(ctx, inst2)
+	assert.NoError(t, err)
+	assert.NotNil(t, mig)
+	assert.Equal(t, defaultMigRef, mig.GceRef())
+	assert.Equal(t, []string{listDefaultInstancesPath}, recordedRequests())
+	assert.True(t, g.cache.isMigBasenameFallbackComplete(projectId, zoneB))
+
+	// Unrelated instance misses in O(1) with strictly 0 GCE HTTP requests.
+	setResponses(map[string]string{})
+	mig, err = g.GetMigForInstance(ctx, unknownInst)
+	assert.NoError(t, err)
+	assert.Nil(t, mig)
+	assert.Empty(t, recordedRequests())
+
+	// Full Refresh (past refreshInterval) unregisters missing auto-discovered MIGs (extraMigRef)
+	// and prunes orphaned basename entries (orphanRef) via DropMigBasenamesForUnregisteredMigs,
+	// while cleanly refreshing remaining explicit MIGs with zero unexpected HTTP calls.
+	orphanRef := GceRef{Project: projectId, Zone: zoneB, Name: "orphan-mig"}
+	g.cache.SetMigBasename(orphanRef, "orphan-base")
+	g.lastRefresh = time.Now().Add(-2 * refreshInterval)
+	setResponses(map[string]string{
+		zoneMigsPath: buildListInstanceGroupManagersResponse(
+			buildListInstanceGroupManagersResponsePart(defaultPoolMigName, zoneB, 7),
+		),
+		listDefaultInstancesPath: buildFourRunningInstancesOnDefaultMigManagedInstancesResponse(zoneB),
+		defaultTemplatePath:      strings.Replace(instanceTemplate, `"name": "gke-cluster-1-default-pool"`, `"name": "gke-blah-default-pool-67b773a0"`, 1),
+	})
+	assert.NoError(t, g.Refresh(ctx))
+	assert.Equal(t, []string{listDefaultInstancesPath, zoneMigsPath, defaultTemplatePath}, recordedRequests())
+
+	_, found = g.cache.GetMig(extraMigRef)
+	assert.False(t, found, "missing auto-discovered MIG must be unregistered on full Refresh")
+	_, found = g.cache.GetMigBasename(extraMigRef)
+	assert.False(t, found)
+	assert.Empty(t, g.cache.GetMigsByBasename(projectId, zoneB, extraPoolMigName))
+
+	_, found = g.cache.GetMigBasename(orphanRef)
+	assert.False(t, found)
+	assert.Empty(t, g.cache.GetMigsByBasename(projectId, zoneB, "orphan-base"))
+
+	_, found = g.cache.GetMigBasename(defaultMigRef)
+	assert.True(t, found)
+	assert.Equal(t, []GceRef{defaultMigRef}, g.cache.GetMigsByBasename(projectId, zoneB, defaultPoolMigName))
 }
 
 func TestGetMigNodesBasic(t *testing.T) {
