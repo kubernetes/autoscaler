@@ -290,6 +290,7 @@ func TestAzureE2ERunner(t *testing.T) {
 						"--cloud-provider=azure",
 						"--nodes=3:6:aks-linux-vmss",
 						"--bypassed-scheduler-names=non-existing-bypassed-scheduler",
+						"--skip-nodes-with-local-storage=false",
 						"name: ARM_USE_WORKLOAD_IDENTITY_EXTENSION",
 					} {
 						if !strings.Contains(string(rendered), want) {
