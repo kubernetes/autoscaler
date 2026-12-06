@@ -25,7 +25,7 @@ import (
 // GetContainerNameToAggregateStateMap returns ContainerNameToAggregateStateMap for pods.
 func GetContainerNameToAggregateStateMap(vpa *model.Vpa) model.ContainerNameToAggregateStateMap {
 	containerNameToAggregateStateMap := vpa.AggregateStateByContainerName()
-	filteredContainerNameToAggregateStateMap := make(model.ContainerNameToAggregateStateMap)
+	filteredContainerNameToAggregateStateMap := make(model.ContainerNameToAggregateStateMap, len(containerNameToAggregateStateMap))
 
 	for containerName, aggregatedContainerState := range containerNameToAggregateStateMap {
 		containerResourcePolicy := api_utils.GetContainerResourcePolicy(containerName, vpa.ResourcePolicy)
@@ -37,4 +37,22 @@ func GetContainerNameToAggregateStateMap(vpa *model.Vpa) model.ContainerNameToAg
 		}
 	}
 	return filteredContainerNameToAggregateStateMap
+}
+
+// getContainerNameToAggregateStateMapWithScratch builds the policy-filtered
+// container aggregation map for vpa using the caller's reusable per-worker
+// scratch space. The returned map and entries are valid until the next call
+// with the same scratch instance and must be treated as read-only.
+func getContainerNameToAggregateStateMapWithScratch(vpa *model.Vpa, scratch *model.AggregateStateScratch) model.ContainerNameToAggregateStateMap {
+	if scratch == nil {
+		return GetContainerNameToAggregateStateMap(vpa)
+	}
+	return vpa.AggregateStateByContainerNameForPolicyWithScratch(scratch)
+}
+
+func getContainerNameToAggregateStateEntriesWithScratch(vpa *model.Vpa, scratch *model.AggregateStateScratch) []model.AggregateStateEntry {
+	if scratch == nil {
+		scratch = model.NewAggregateStateScratch()
+	}
+	return vpa.AggregateStateEntriesForPolicyWithScratch(scratch)
 }

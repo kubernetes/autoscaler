@@ -19,8 +19,10 @@ package routines
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	vpaautoscalingv1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -66,6 +68,7 @@ type recommender struct {
 	lastAggregateContainerStateGC time.Time
 	recommendationPostProcessor   []RecommendationPostProcessor
 	updateWorkerCount             int
+	interner                      *logic.ResourceListInterner
 }
 
 func (r *recommender) GetClusterState() model.ClusterState {
@@ -76,24 +79,166 @@ func (r *recommender) GetClusterStateFeeder() input.ClusterStateFeeder {
 	return r.clusterStateFeeder
 }
 
+const maxRetainedPatchBufCap = 65536
+
+type recommendationStatusRecorder interface {
+	RecordRecommendationForID(vpaID model.VpaID, hasRecommendation bool, now time.Time) error
+}
+
+func allInPlacePostProcessors(processors []RecommendationPostProcessor) bool {
+	for _, p := range processors {
+		if _, ok := p.(inPlacePostProcessor); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func findFusableCappingPostProcessor(postProcessors []RecommendationPostProcessor, observedVpa *vpaautoscalingv1.VerticalPodAutoscaler) (int, corev1.ResourceList, bool) {
+	for i, pp := range postProcessors {
+		switch p := pp.(type) {
+		case *cappingPostProcessor:
+			return i, p.globalMaxAllowed, true
+		case cappingPostProcessor:
+			return i, p.globalMaxAllowed, true
+		case *IntegerCPUPostProcessor:
+			if hasIntegerCPUAnnotation(observedVpa) {
+				return -1, nil, false
+			}
+		default:
+			return -1, nil, false
+		}
+	}
+	return -1, nil, false
+}
+
+func hasActivePostProcessor(postProcessors []RecommendationPostProcessor, observedVpa *vpaautoscalingv1.VerticalPodAutoscaler) bool {
+	for _, pp := range postProcessors {
+		switch pp.(type) {
+		case *IntegerCPUPostProcessor:
+			if hasIntegerCPUAnnotation(observedVpa) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func processVPAUpdate(r *recommender, vpa *model.Vpa, observedVpa *vpaautoscalingv1.VerticalPodAutoscaler) {
-	resources := r.podResourceRecommender.GetRecommendedPodResources(GetContainerNameToAggregateStateMap(vpa))
-	had := vpa.HasRecommendation()
+	processVPAUpdateWithBuffers(r, vpa, observedVpa, nil, nil, nil)
+}
 
-	listOfResourceRecommendation := logic.MapToListOfRecommendedContainerResources(resources, r.recommendationFormat)
+func processVPAUpdateWithBuffers(
+	r *recommender,
+	vpa *model.Vpa,
+	observedVpa *vpaautoscalingv1.VerticalPodAutoscaler,
+	scratch *model.AggregateStateScratch,
+	patchBuf []byte,
+	interner *logic.ResourceListInterner,
+) []byte {
+	prevRec := vpa.GetRecommendation()
+	had := prevRec != nil && len(prevRec.ContainerRecommendations) > 0
 
-	for _, postProcessor := range r.recommendationPostProcessor {
-		listOfResourceRecommendation = postProcessor.Process(observedVpa, listOfResourceRecommendation)
+	var listOfResourceRecommendation *vpaautoscalingv1.RecommendedPodResources
+	handled := false
+	if allInPlacePostProcessors(r.recommendationPostProcessor) {
+		if sliceFusedRec, ok := r.podResourceRecommender.(logic.SliceFusedPolicyPodResourceRecommender); ok {
+			if len(r.recommendationPostProcessor) == 0 {
+				aggEntries := getContainerNameToAggregateStateEntriesWithScratch(vpa, scratch)
+				listOfResourceRecommendation = sliceFusedRec.GetRecommendedPodResourcesSliceWithPrevAndPolicy(
+					aggEntries, r.recommendationFormat, prevRec, nil, nil, interner)
+				handled = true
+			} else if capIdx, globalMax, canFuse := findFusableCappingPostProcessor(r.recommendationPostProcessor, observedVpa); canFuse {
+				aggEntries := getContainerNameToAggregateStateEntriesWithScratch(vpa, scratch)
+				listOfResourceRecommendation = sliceFusedRec.GetRecommendedPodResourcesSliceWithPrevAndPolicy(
+					aggEntries, r.recommendationFormat, prevRec, observedVpa.Spec.ResourcePolicy, globalMax, interner)
+				remaining := r.recommendationPostProcessor[capIdx+1:]
+				if hasActivePostProcessor(remaining, observedVpa) {
+					if listOfResourceRecommendation == prevRec && prevRec != nil {
+						clonedRecs := make([]vpaautoscalingv1.RecommendedContainerResources, len(prevRec.ContainerRecommendations))
+						copy(clonedRecs, prevRec.ContainerRecommendations)
+						listOfResourceRecommendation = &vpaautoscalingv1.RecommendedPodResources{
+							ContainerRecommendations: clonedRecs,
+						}
+					}
+					for _, postProcessor := range remaining {
+						listOfResourceRecommendation = postProcessor.(inPlacePostProcessor).processOwned(
+							observedVpa, listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+					}
+					listOfResourceRecommendation = vpa_utils.ReuseUnchangedRecommendation(
+						listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+				}
+				handled = true
+			}
+		}
+		if !handled {
+			aggMap := getContainerNameToAggregateStateMapWithScratch(vpa, scratch)
+			if fusedRec, ok := r.podResourceRecommender.(logic.FusedPolicyPodResourceRecommender); ok {
+				if len(r.recommendationPostProcessor) == 0 {
+					listOfResourceRecommendation = fusedRec.GetRecommendedPodResourcesListWithPrevAndPolicy(
+						aggMap, r.recommendationFormat, prevRec, nil, nil, interner)
+					handled = true
+				} else if capIdx, globalMax, canFuse := findFusableCappingPostProcessor(r.recommendationPostProcessor, observedVpa); canFuse {
+					listOfResourceRecommendation = fusedRec.GetRecommendedPodResourcesListWithPrevAndPolicy(
+						aggMap, r.recommendationFormat, prevRec, observedVpa.Spec.ResourcePolicy, globalMax, interner)
+					remaining := r.recommendationPostProcessor[capIdx+1:]
+					if hasActivePostProcessor(remaining, observedVpa) {
+						if listOfResourceRecommendation == prevRec && prevRec != nil {
+							clonedRecs := make([]vpaautoscalingv1.RecommendedContainerResources, len(prevRec.ContainerRecommendations))
+							copy(clonedRecs, prevRec.ContainerRecommendations)
+							listOfResourceRecommendation = &vpaautoscalingv1.RecommendedPodResources{
+								ContainerRecommendations: clonedRecs,
+							}
+						}
+						for _, postProcessor := range remaining {
+							listOfResourceRecommendation = postProcessor.(inPlacePostProcessor).processOwned(
+								observedVpa, listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+						}
+						listOfResourceRecommendation = vpa_utils.ReuseUnchangedRecommendation(
+							listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+					}
+					handled = true
+				}
+			}
+			if !handled {
+				if directRec, ok := r.podResourceRecommender.(logic.DirectPodResourceRecommender); ok {
+					listOfResourceRecommendation = directRec.GetRecommendedPodResourcesListWithPrev(aggMap, r.recommendationFormat, prevRec)
+					for _, postProcessor := range r.recommendationPostProcessor {
+						listOfResourceRecommendation = postProcessor.(inPlacePostProcessor).processOwned(
+							observedVpa, listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+					}
+					listOfResourceRecommendation = vpa_utils.ReuseUnchangedRecommendation(
+						listOfResourceRecommendation, prevRec, r.recommendationFormat.HumanizeMemory)
+					handled = true
+				}
+			}
+		}
+	}
+	if !handled {
+		aggMap := getContainerNameToAggregateStateMapWithScratch(vpa, scratch)
+		resources := r.podResourceRecommender.GetRecommendedPodResources(aggMap)
+		listOfResourceRecommendation = logic.MapToListOfRecommendedContainerResources(resources, r.recommendationFormat)
+		for _, postProcessor := range r.recommendationPostProcessor {
+			listOfResourceRecommendation = postProcessor.Process(observedVpa, listOfResourceRecommendation)
+		}
 	}
 
-	vpa.UpdateRecommendation(listOfResourceRecommendation)
-	if vpa.HasRecommendation() && !had {
+	hasMatchingPods := vpa.PodCount > 0
+	var status vpaautoscalingv1.VerticalPodAutoscalerStatus
+	hasRec := vpa.ApplyRecommendationIntoStatus(listOfResourceRecommendation, hasMatchingPods, &status)
+	if hasRec && !had {
 		metrics_recommender.ObserveRecommendationLatency(vpa.Created)
 	}
-	hasMatchingPods := vpa.PodCount > 0
-	vpa.UpdateConditions(hasMatchingPods)
-	if err := r.clusterState.RecordRecommendation(vpa, time.Now()); err != nil {
-		klog.V(0).InfoS("", "err", err)
+	var recordErr error
+	if recorder, ok := r.clusterState.(recommendationStatusRecorder); ok {
+		recordErr = recorder.RecordRecommendationForID(vpa.ID, hasRec, time.Now())
+	} else {
+		recordErr = r.clusterState.RecordRecommendation(vpa, time.Now())
+	}
+	if recordErr != nil {
+		klog.V(0).InfoS("", "err", recordErr)
 		if klog.V(4).Enabled() {
 			pods := r.clusterState.GetMatchingPods(vpa)
 			if len(pods) != vpa.PodCount {
@@ -103,11 +248,15 @@ func processVPAUpdate(r *recommender, vpa *model.Vpa, observedVpa *vpaautoscalin
 		}
 	}
 
-	_, err := vpa_utils.UpdateVpaStatusIfNeeded(
-		r.vpaClient.VerticalPodAutoscalers(vpa.ID.Namespace), vpa.ID.VpaName, vpa.AsStatus(), &observedVpa.Status)
+	_, patchBuf, err := vpa_utils.UpdateVpaStatusIfNeededWithBuf(
+		r.vpaClient.VerticalPodAutoscalers(vpa.ID.Namespace), vpa.ID.VpaName, &status, &observedVpa.Status, patchBuf)
 	if err != nil {
 		klog.ErrorS(err, "Cannot update VPA", "vpa", klog.KRef(vpa.ID.Namespace, vpa.ID.VpaName))
 	}
+	if cap(patchBuf) > maxRetainedPatchBufCap {
+		patchBuf = nil
+	}
+	return patchBuf
 }
 
 // UpdateVPAs update VPA CRD objects' status.
@@ -115,38 +264,55 @@ func (r *recommender) UpdateVPAs() {
 	cnt := metrics_recommender.NewObjectCounter()
 	defer cnt.Observe()
 
-	// Create a channel to send VPA updates to workers
-	vpaUpdates := make(chan *vpaautoscalingv1.VerticalPodAutoscaler, len(r.clusterState.ObservedVPAs()))
+	observedVPAs := r.clusterState.ObservedVPAs()
+	if len(observedVPAs) == 0 {
+		return
+	}
+	vpas := r.clusterState.VPAs()
 
-	// Create a wait group to wait for all workers to finish
+	var interner *logic.ResourceListInterner
+	if !r.recommendationFormat.HumanizeMemory && allInPlacePostProcessors(r.recommendationPostProcessor) {
+		switch r.podResourceRecommender.(type) {
+		case logic.SliceFusedPolicyPodResourceRecommender, logic.FusedPolicyPodResourceRecommender:
+			if r.interner == nil {
+				r.interner = logic.NewResourceListInterner(len(observedVPAs))
+			}
+			interner = r.interner
+			defer interner.Reset()
+		default:
+		}
+	}
+
+	workers := min(r.updateWorkerCount, len(observedVPAs))
+	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 
 	// Start workers
-	for i := 0; i < r.updateWorkerCount; i++ {
+	for range workers {
 		wg.Go(func() {
-			for observedVpa := range vpaUpdates {
+			scratch := model.AcquireAggregateStateScratch()
+			defer model.ReleaseAggregateStateScratch(scratch)
+			var patchBuf []byte
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(observedVPAs) {
+					return
+				}
+				observedVpa := observedVPAs[idx]
 				key := model.VpaID{
 					Namespace: observedVpa.Namespace,
 					VpaName:   observedVpa.Name,
 				}
 
-				vpa, found := r.clusterState.VPAs()[key]
+				vpa, found := vpas[key]
 				if !found {
-					return
+					continue
 				}
-				processVPAUpdate(r, vpa, observedVpa)
+				patchBuf = processVPAUpdateWithBuffers(r, vpa, observedVpa, scratch, patchBuf, interner)
 				cnt.Add(vpa)
 			}
 		})
 	}
-
-	// Send VPA updates to the workers
-	for _, observedVpa := range r.clusterState.ObservedVPAs() {
-		vpaUpdates <- observedVpa
-	}
-
-	// Close the channel to signal workers to stop
-	close(vpaUpdates)
 
 	// Wait for all workers to finish
 	wg.Wait()
@@ -190,7 +356,15 @@ func (r *recommender) RunOnce() {
 	r.clusterStateFeeder.DeleteRemovedPods()
 	timer.ObserveStep("DeleteRemovedPods")
 
-	klog.V(3).InfoS("ClusterState is tracking", "pods", len(r.clusterState.Pods()), "vpas", len(r.clusterState.VPAs()))
+	if klog.V(3).Enabled() {
+		var podCount int
+		if pc, ok := r.clusterState.(interface{ PodCount() int }); ok {
+			podCount = pc.PodCount()
+		} else {
+			podCount = len(r.clusterState.Pods())
+		}
+		klog.V(3).InfoS("ClusterState is tracking", "pods", podCount, "vpas", len(r.clusterState.VPAs()))
+	}
 
 	r.UpdateVPAs()
 	timer.ObserveStep("UpdateVPAs")

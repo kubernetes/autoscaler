@@ -19,9 +19,12 @@ package checkpoint
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	goruntime "runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -129,17 +132,6 @@ func TestMergeContainerStateForCheckpointDropsRecentMemoryPeak(t *testing.T) {
 				addMemorySample(id, recentSampleTime, oldPeak)
 			}
 			vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
-			groups := groupContainersByAggregate(cluster)
-			if tc.unusedKey {
-				assert.Len(t, groups, 2)
-			} else {
-				assert.Len(t, groups, 1)
-			}
-			for key, group := range groups {
-				if vpa.UsesAggregation(key) {
-					assert.Len(t, group, tc.replicas)
-				}
-			}
 
 			for _, completed := range []bool{false, true} {
 				name := "current peaks excluded"
@@ -157,13 +149,18 @@ func TestMergeContainerStateForCheckpointDropsRecentMemoryPeak(t *testing.T) {
 							expected.AggregateMemoryPeaks.AddSample(model.BytesFromMemoryAmount(recentPeak), 1, recentSampleTime.Add(interval))
 						}
 					}
-					states := buildAggregateContainerStateMap(vpa, groups, now)
-					state, exists := states[testContainerID1.ContainerName]
-					if !assert.True(t, exists, "missing container history") || !assert.NotNil(t, state) {
-						return
+					podIndex := cluster.BuildCheckpointPodIndex(now)
+					for _, states := range []map[string]*model.AggregateContainerState{
+						buildAggregateContainerStateMap(vpa, cluster, now),
+						buildAggregateContainerStateMapWithIndex(vpa, podIndex, now),
+					} {
+						state, exists := states[testContainerID1.ContainerName]
+						if !assert.True(t, exists, "missing container history") || !assert.NotNil(t, state) {
+							return
+						}
+						assert.True(t, expected.AggregateMemoryPeaks.Equals(state.AggregateMemoryPeaks),
+							"unexpected checkpoint peaks: got %s, want %s", state.AggregateMemoryPeaks, expected.AggregateMemoryPeaks)
 					}
-					assert.True(t, expected.AggregateMemoryPeaks.Equals(state.AggregateMemoryPeaks),
-						"unexpected checkpoint peaks: got %s, want %s", state.AggregateMemoryPeaks, expected.AggregateMemoryPeaks)
 				})
 			}
 		})
@@ -309,4 +306,229 @@ func TestStoreCheckpointsMakesProgressEvenForCancelledContext(t *testing.T) {
 	assert.Equal(t, 4, len(patchedCheckpoints), "Expected 4 checkpoints to be written, but got %d", len(patchedCheckpoints))
 
 	assert.Contains(t, tmpLogBuffer.String(), "context canceled")
+}
+
+func TestBuildAggregateContainerStateMapWithScratchPreservesLiveState(t *testing.T) {
+	cluster := model.NewClusterState(testGcPeriod)
+	cluster.AddOrUpdatePod(testPodID1, testLabels, corev1.PodRunning)
+	assert.NoError(t, cluster.AddOrUpdateContainer(testContainerID1, testRequest))
+	container := cluster.GetContainer(testContainerID1)
+
+	timeNow := time.Unix(1, 0)
+	container.AddSample(&model.ContainerUsageSample{
+		MeasureStart: timeNow,
+		Usage:        model.MemoryAmountFromBytes(1024 * 1024 * 1024),
+		Resource:     model.ResourceMemory,
+	})
+	vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
+
+	scratch := model.NewAggregateStateScratch()
+
+	// 1. Direct scratch path excludes active peak without mutating live cluster state.
+	got := buildAggregateContainerStateMapWithScratch(vpa, cluster, timeNow, scratch)
+	if assert.Contains(t, got, "container-1") {
+		assert.True(t, got["container-1"].AggregateMemoryPeaks.IsEmpty(),
+			"Current peak was not excluded from scratch aggregation.")
+	}
+	// Live aggregation must still retain the peak when queried after window expiry.
+	later := timeNow.Add(model.GetAggregationsConfig().MemoryAggregationIntervalDuration)
+	gotLater := buildAggregateContainerStateMapWithScratch(vpa, cluster, later, scratch)
+	if assert.Contains(t, gotLater, "container-1") {
+		assert.False(t, gotLater["container-1"].AggregateMemoryPeaks.IsEmpty(),
+			"Live memory peak was corrupted by earlier scratch subtraction.")
+	}
+
+	// 2. Indexed scratch path parity with active peak exclusion and live state isolation.
+	podIndexActive := cluster.BuildCheckpointPodIndex(timeNow)
+	gotIdx := buildAggregateContainerStateMapWithIndexAndScratch(vpa, podIndexActive, timeNow, scratch)
+	if assert.Contains(t, gotIdx, "container-1") {
+		assert.True(t, gotIdx["container-1"].AggregateMemoryPeaks.IsEmpty(),
+			"Current peak was not excluded from indexed scratch aggregation.")
+	}
+	podIndexLater := cluster.BuildCheckpointPodIndex(later)
+	gotIdxLater := buildAggregateContainerStateMapWithIndexAndScratch(vpa, podIndexLater, later, scratch)
+	if assert.Contains(t, gotIdxLater, "container-1") {
+		assert.False(t, gotIdxLater["container-1"].AggregateMemoryPeaks.IsEmpty(),
+			"Live memory peak was corrupted by indexed scratch subtraction.")
+	}
+}
+
+func TestStoreCheckpointsDirectJSONPatchParity(t *testing.T) {
+	setupCluster := func() (model.ClusterState, *model.Vpa, *vpa_types.VerticalPodAutoscalerCheckpointStatus) {
+		cluster := model.NewClusterState(testGcPeriod)
+		cluster.AddOrUpdatePod(testPodID1, testLabels, corev1.PodRunning)
+		assert.NoError(t, cluster.AddOrUpdateContainer(testContainerID1, testRequest))
+		container := cluster.GetContainer(testContainerID1)
+
+		t1 := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+		t2 := t1.Add(time.Minute)
+		container.AddSample(&model.ContainerUsageSample{
+			MeasureStart: t1,
+			Usage:        model.CPUAmountFromCores(0.5),
+			Resource:     model.ResourceCPU,
+		})
+		container.AddSample(&model.ContainerUsageSample{
+			MeasureStart: t2,
+			Usage:        model.CPUAmountFromCores(1.25),
+			Resource:     model.ResourceCPU,
+		})
+		container.AddSample(&model.ContainerUsageSample{
+			MeasureStart: t1,
+			Usage:        model.MemoryAmountFromBytes(256 * 1024 * 1024),
+			Resource:     model.ResourceMemory,
+		})
+		vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
+
+		aggMap := buildAggregateContainerStateMap(vpa, cluster, time.Now())
+		refStatus, err := aggMap["container-1"].SaveToCheckpoint()
+		assert.NoError(t, err)
+		return cluster, vpa, refStatus
+	}
+
+	t.Run("PatchPayloadMatchesSaveToCheckpoint", func(t *testing.T) {
+		cluster, _, refStatus := setupCluster()
+		fakeClient := &fakeautoscalingv1.FakeAutoscalingV1{Fake: &core.Fake{}}
+		var capturedPatch []byte
+		fakeClient.PrependReactor("patch", "verticalpodautoscalercheckpoints", func(action core.Action) (bool, runtime.Object, error) {
+			pa := action.(core.PatchAction)
+			assert.Equal(t, "vpa-1-container-1", pa.GetName())
+			capturedPatch = append([]byte(nil), pa.GetPatch()...)
+			return true, &vpa_types.VerticalPodAutoscalerCheckpoint{}, nil
+		})
+
+		writer := NewCheckpointWriter(cluster, fakeClient)
+		writer.StoreCheckpoints(context.Background(), 1)
+		if !assert.NotEmpty(t, capturedPatch) {
+			return
+		}
+
+		type patchOp struct {
+			Op    string                                          `json:"op"`
+			Path  string                                          `json:"path"`
+			Value vpa_types.VerticalPodAutoscalerCheckpointStatus `json:"value"`
+		}
+		var ops []patchOp
+		assert.NoError(t, json.Unmarshal(capturedPatch, &ops))
+		if assert.Len(t, ops, 1) {
+			assert.Equal(t, "replace", ops[0].Op)
+			assert.Equal(t, "/status", ops[0].Path)
+			got := ops[0].Value
+			assert.Equal(t, refStatus.Version, got.Version)
+			assert.Equal(t, refStatus.TotalSamplesCount, got.TotalSamplesCount)
+			assert.True(t, refStatus.FirstSampleStart.Time.Equal(got.FirstSampleStart.Time))
+			assert.True(t, refStatus.LastSampleStart.Time.Equal(got.LastSampleStart.Time))
+			assert.Equal(t, refStatus.CPUHistogram.BucketWeights, got.CPUHistogram.BucketWeights)
+			assert.InDelta(t, refStatus.CPUHistogram.TotalWeight, got.CPUHistogram.TotalWeight, 1e-12)
+			assert.True(t, refStatus.CPUHistogram.ReferenceTimestamp.Time.Equal(got.CPUHistogram.ReferenceTimestamp.Time))
+			assert.Equal(t, refStatus.MemoryHistogram.BucketWeights, got.MemoryHistogram.BucketWeights)
+			assert.InDelta(t, refStatus.MemoryHistogram.TotalWeight, got.MemoryHistogram.TotalWeight, 1e-12)
+			assert.True(t, refStatus.MemoryHistogram.ReferenceTimestamp.Time.Equal(got.MemoryHistogram.ReferenceTimestamp.Time))
+		}
+	})
+
+	t.Run("NotFoundTriggersLazyCreateFallback", func(t *testing.T) {
+		cluster, _, refStatus := setupCluster()
+		fakeClient := &fakeautoscalingv1.FakeAutoscalingV1{Fake: &core.Fake{}}
+		var createdCP *vpa_types.VerticalPodAutoscalerCheckpoint
+		fakeClient.PrependReactor("patch", "verticalpodautoscalercheckpoints", func(action core.Action) (bool, runtime.Object, error) {
+			pa := action.(core.PatchAction)
+			return true, nil, fmt.Errorf("verticalpodautoscalercheckpoints.autoscaling.k8s.io %q not found", pa.GetName())
+		})
+		fakeClient.PrependReactor("create", "verticalpodautoscalercheckpoints", func(action core.Action) (bool, runtime.Object, error) {
+			ca := action.(core.CreateAction)
+			createdCP = ca.GetObject().(*vpa_types.VerticalPodAutoscalerCheckpoint).DeepCopy()
+			return true, createdCP, nil
+		})
+
+		writer := NewCheckpointWriter(cluster, fakeClient)
+		writer.StoreCheckpoints(context.Background(), 1)
+		if assert.NotNil(t, createdCP) {
+			assert.Equal(t, "vpa-1-container-1", createdCP.Name)
+			assert.Equal(t, "vpa-1", createdCP.Spec.VPAObjectName)
+			assert.Equal(t, "container-1", createdCP.Spec.ContainerName)
+			assert.Equal(t, refStatus.Version, createdCP.Status.Version)
+			assert.Equal(t, refStatus.TotalSamplesCount, createdCP.Status.TotalSamplesCount)
+			assert.Equal(t, refStatus.CPUHistogram.BucketWeights, createdCP.Status.CPUHistogram.BucketWeights)
+			assert.Equal(t, refStatus.MemoryHistogram.BucketWeights, createdCP.Status.MemoryHistogram.BucketWeights)
+		}
+	})
+}
+
+func TestStoreCheckpointsReusesPodIndexAndCheckpointNames(t *testing.T) {
+	cluster := model.NewClusterState(testGcPeriod)
+	cluster.AddOrUpdatePod(testPodID1, testLabels, corev1.PodRunning)
+	assert.NoError(t, cluster.AddOrUpdateContainer(testContainerID1, testRequest))
+	container := cluster.GetContainer(testContainerID1)
+	container.AddSample(&model.ContainerUsageSample{
+		MeasureStart: time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC),
+		Usage:        model.CPUAmountFromCores(0.5),
+		Resource:     model.ResourceCPU,
+	})
+	vpa1 := addVpa(t, cluster, testVpaID1, testSelectorStr)
+	addVpa(t, cluster, model.VpaID{Namespace: "default", VpaName: "vpa-2"}, testSelectorStr)
+
+	fakeClient := &fakeautoscalingv1.FakeAutoscalingV1{Fake: &core.Fake{}}
+	fakeClient.PrependReactor("patch", "verticalpodautoscalercheckpoints", func(action core.Action) (bool, runtime.Object, error) {
+		return true, &vpa_types.VerticalPodAutoscalerCheckpoint{}, nil
+	})
+	writer := NewCheckpointWriter(cluster, fakeClient).(*checkpointWriter)
+
+	writer.StoreCheckpoints(context.Background(), 2)
+	firstIndex := writer.podIndex
+	if !assert.NotNil(t, firstIndex) {
+		return
+	}
+
+	writer.StoreCheckpoints(context.Background(), 2)
+	assert.Same(t, firstIndex, writer.podIndex, "expected podIndex struct pointer to be reused across StoreCheckpoints calls")
+
+	// CheckpointName is already warmed after StoreCheckpoints; repeated calls must allocate 0 times.
+	allocs := testing.AllocsPerRun(50, func() {
+		if got := vpa1.CheckpointName("container-1"); got != "vpa-1-container-1" {
+			t.Fatalf("unexpected checkpoint name %q", got)
+		}
+	})
+	assert.Zero(t, allocs)
+}
+
+func TestStoreCheckpointsResetsPodIndexReferences(t *testing.T) {
+	cluster := model.NewClusterState(testGcPeriod)
+	addVpa(t, cluster, testVpaID1, "app = web-1")
+	addVpa(t, cluster, model.VpaID{Namespace: "namespace-1", VpaName: "vpa-2"}, "app = web-2")
+
+	ephemeralPod := model.PodID{Namespace: "namespace-1", PodName: "ephemeral-pod"}
+	ephemeralContainer := model.ContainerID{PodID: ephemeralPod, ContainerName: "c1"}
+	now := time.Now()
+
+	var weakContainer weak.Pointer[model.ContainerState]
+	func() {
+		// Use a 3-container pod so ContainerState is heap-allocated even when
+		// 1-2 container pods use inline slab storage.
+		cluster.AddOrUpdatePod(ephemeralPod, labels.Set{"app": "unmatched"}, corev1.PodRunning)
+		for _, cname := range []string{"c1", "c2", "c3"} {
+			cid := model.ContainerID{PodID: ephemeralPod, ContainerName: cname}
+			assert.NoError(t, cluster.AddOrUpdateContainer(cid, testRequest))
+			assert.True(t, cluster.GetContainer(cid).AddSample(&model.ContainerUsageSample{
+				MeasureStart: now,
+				Usage:        model.MemoryAmountFromBytes(128 * 1024 * 1024),
+				Resource:     model.ResourceMemory,
+			}))
+		}
+		weakContainer = weak.Make(cluster.GetContainer(ephemeralContainer))
+	}()
+
+	writer := NewCheckpointWriter(cluster, &fakeautoscalingv1.FakeAutoscalingV1{Fake: &core.Fake{}}).(*checkpointWriter)
+	writer.StoreCheckpoints(context.Background(), 2)
+	assert.NotNil(t, writer.podIndex, "StoreCheckpoints should allocate reusable podIndex when len(vpas) > 1")
+
+	// Delete the pod and expire/GC its aggregate state without running another
+	// StoreCheckpoints pass; writer.podIndex.Reset() must have cleared all
+	// *ContainerState and *AggregateContainerState pointers on return.
+	cluster.DeletePod(ephemeralPod)
+	cluster.RateLimitedGarbageCollectAggregateCollectionStates(context.Background(), now.Add(10*24*time.Hour), nil)
+
+	for range 4 {
+		goruntime.GC()
+	}
+	assert.Nil(t, weakContainer.Value(), "StoreCheckpoints retained deleted ContainerState in writer.podIndex")
 }
