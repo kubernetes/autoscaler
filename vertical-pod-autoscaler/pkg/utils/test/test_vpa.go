@@ -110,7 +110,7 @@ func (b *verticalPodAutoscalerBuilder) WithName(vpaName string) VerticalPodAutos
 
 func (b *verticalPodAutoscalerBuilder) WithContainer(containerName string) VerticalPodAutoscalerBuilder {
 	c := *b
-	c.containerNames = append(c.containerNames, containerName)
+	c.containerNames = append(slices.Clone(b.containerNames), containerName)
 	return &c
 }
 
