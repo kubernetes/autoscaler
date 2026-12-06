@@ -271,7 +271,10 @@ Cluster API infrastructure provider, you will need to add the infrastructure
 machine template types to your role permissions for the service account
 associated with the cluster autoscaler deployment. The service account will
 need permission to `get`, `list`, and `watch` the infrastructure machine
-templates for your infrastructure provider.
+templates for your infrastructure provider, as well as permission to `create`
+`selfsubjectaccessreviews` in the `authorization.k8s.io` API group on the
+management cluster (used to verify access before syncing the infrastructure
+template informer).
 
 For example, when using the [Kubemark provider](https://github.com/kubernetes-sigs/cluster-api-provider-kubemark)
 you will need to set the following permissions:
@@ -286,6 +289,12 @@ rules:
     - get
     - list
     - watch
+  - apiGroups:
+    - authorization.k8s.io
+    resources:
+    - selfsubjectaccessreviews
+    verbs:
+    - create
 ```
 
 #### Pre-defined labels and taints on nodes scaled from zero
