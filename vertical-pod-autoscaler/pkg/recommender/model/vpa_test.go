@@ -17,6 +17,7 @@ limitations under the License.
 package model
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -628,4 +629,30 @@ func (k mockAggregateStateKey) Labels() labels.Labels {
 	// Should return empty on error
 	labels, _ := labels.ConvertSelectorToLabelsMap(k.labels)
 	return labels
+}
+
+func TestVpaUnboxedInternalAggEntriesAndCheckpointName(t *testing.T) {
+	cluster := NewClusterState(testGcPeriod)
+	vpa := addTestVpa(cluster)
+	assert.Equal(t, "vpa-1-app", vpa.CheckpointName("app"))
+	assert.Equal(t, "vpa-1-app", vpa.CheckpointName("app"))
+
+	// Populate > internalAggIndexThreshold (16) distinct label sets so the
+	// internalAggIndex map promotion and swap-delete path are exercised.
+	var keys []AggregateStateKey
+	for i := range 20 {
+		podID := PodID{Namespace: testVpaID.Namespace, PodName: fmt.Sprintf("pod-%d", i)}
+		lbls := labels.Set{"label-1": "value-1", "shard": fmt.Sprintf("s-%d", i)}
+		cluster.AddOrUpdatePod(podID, lbls, corev1.PodRunning)
+		cid := ContainerID{PodID: podID, ContainerName: "app"}
+		assert.NoError(t, cluster.AddOrUpdateContainer(cid, testRequest))
+		keys = append(keys, cluster.aggregateStateKeyForContainerID(cid))
+	}
+	assert.Equal(t, 20, vpa.aggregationCount())
+	for _, k := range keys {
+		assert.True(t, vpa.UsesAggregation(k))
+	}
+	vpa.DeleteAggregation(keys[3])
+	assert.False(t, vpa.UsesAggregation(keys[3]))
+	assert.Equal(t, 19, vpa.aggregationCount())
 }
