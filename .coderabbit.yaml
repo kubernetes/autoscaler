@@ -2,6 +2,7 @@
 language: en-US
 
 reviews:
+  review_status: false
   request_changes_workflow: false
 
   path_filters:
