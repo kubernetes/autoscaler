@@ -123,3 +123,56 @@ func TestVerticalPodAutoscalerBuilderCopies(t *testing.T) {
 		})
 	}
 }
+
+func TestVerticalPodAutoscalerBuilderSiblingAppends(t *testing.T) {
+	testCases := []struct {
+		name  string
+		start VerticalPodAutoscalerBuilder
+		add   func(b VerticalPodAutoscalerBuilder, value string) VerticalPodAutoscalerBuilder
+		last  func(vpa *vpa_types.VerticalPodAutoscaler) string
+	}{
+		{
+			name:  "WithContainer",
+			start: VerticalPodAutoscaler(),
+			add: func(b VerticalPodAutoscalerBuilder, value string) VerticalPodAutoscalerBuilder {
+				return b.WithContainer(value)
+			},
+			last: func(vpa *vpa_types.VerticalPodAutoscaler) string {
+				policies := vpa.Spec.ResourcePolicy.ContainerPolicies
+				return policies[len(policies)-1].ContainerName
+			},
+		},
+		{
+			name:  "AppendCondition",
+			start: VerticalPodAutoscaler().WithContainer("container"),
+			add: func(b VerticalPodAutoscalerBuilder, value string) VerticalPodAutoscalerBuilder {
+				return b.AppendCondition(vpa_types.RecommendationProvided, corev1.ConditionTrue, value, "", time.Now())
+			},
+			last: func(vpa *vpa_types.VerticalPodAutoscaler) string {
+				conditions := vpa.Status.Conditions
+				return conditions[len(conditions)-1].Reason
+			},
+		},
+		{
+			name:  "AppendRecommendation",
+			start: VerticalPodAutoscaler().WithContainer("container"),
+			add: func(b VerticalPodAutoscalerBuilder, value string) VerticalPodAutoscalerBuilder {
+				return b.AppendRecommendation(vpa_types.RecommendedContainerResources{ContainerName: value})
+			},
+			last: func(vpa *vpa_types.VerticalPodAutoscaler) string {
+				recommendations := vpa.Status.Recommendation.ContainerRecommendations
+				return recommendations[len(recommendations)-1].ContainerName
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Three appends leave spare capacity in the backing array.
+			base := tc.add(tc.add(tc.add(tc.start, "a"), "b"), "c")
+			first := tc.add(base, "first")
+			_ = tc.add(base, "second")
+			assert.Equal(t, "first", tc.last(first.Get()))
+		})
+	}
+}
