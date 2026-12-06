@@ -22,14 +22,13 @@ import (
 	"fmt"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
-	batchv1 "k8s.io/api/batch/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
@@ -58,6 +57,8 @@ const (
 
 const (
 	discoveryResetPeriod time.Duration = 5 * time.Minute
+	// Bound repeated reads for absent owners without hiding informer arrivals.
+	wellKnownControllerNotFoundTTL = 30 * time.Second
 )
 
 // ErrNodeInvalidOwner is thrown when a Pod is owned by a Node.
@@ -74,6 +75,8 @@ type ControllerKey struct {
 type ControllerKeyWithAPIVersion struct {
 	ControllerKey
 	ApiVersion string
+	// UID is set for owner references, but may be empty for VPA target references.
+	UID types.UID
 }
 
 // ControllerFetcher is responsible for finding the topmost well-known or scalable controller
@@ -83,10 +86,12 @@ type ControllerFetcher interface {
 }
 
 type controllerFetcher struct {
-	scaleNamespacer              scale.ScalesGetter
-	mapper                       apimeta.RESTMapper
-	informersMap                 map[wellKnownController]cache.SharedIndexInformer
-	scaleSubresourceCacheStorage controllerCacheStorage
+	kubeClient                       kube_client.Interface
+	scaleNamespacer                  scale.ScalesGetter
+	mapper                           apimeta.RESTMapper
+	informersMap                     map[wellKnownController]cache.SharedIndexInformer
+	scaleSubresourceCacheStorage     controllerCacheStorage
+	wellKnownControllerNotFoundCache *utilcache.LRUExpireCache
 }
 
 func (f *controllerFetcher) periodicallyRefreshCache(ctx context.Context, period time.Duration) {
@@ -138,13 +143,17 @@ func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface,
 
 	scaleNamespacer := scale.New(restClient, mapper, dynamic.LegacyAPIPathResolverFunc, resolver)
 	return &controllerFetcher{
-		scaleNamespacer:              scaleNamespacer,
-		mapper:                       mapper,
-		informersMap:                 informersMap,
-		scaleSubresourceCacheStorage: newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
+		kubeClient:                       kubeClient,
+		scaleNamespacer:                  scaleNamespacer,
+		mapper:                           mapper,
+		informersMap:                     informersMap,
+		scaleSubresourceCacheStorage:     newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
+		wellKnownControllerNotFoundCache: utilcache.NewLRUExpireCache(1000),
 	}
 }
 
+// getOwnerController returns the controlling owner's key, including its expected UID.
+// It returns nil when none of the references designates a controller.
 func getOwnerController(owners []metav1.OwnerReference, namespace string) *ControllerKeyWithAPIVersion {
 	for _, owner := range owners {
 		if owner.Controller != nil && *owner.Controller {
@@ -155,49 +164,87 @@ func getOwnerController(owners []metav1.OwnerReference, namespace string) *Contr
 					Name:      owner.Name,
 				},
 				ApiVersion: owner.APIVersion,
+				UID:        owner.UID,
 			}
 		}
 	}
 	return nil
 }
 
-func getParentOfWellKnownController(informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+// getParentOfWellKnownController reads a controller from its informer, falling back
+// to an API GET on a cache miss or UID mismatch. NotFound responses are briefly
+// cached per owner identity. Matching UIDs establish identity, not metadata
+// freshness. Lookup errors propagate without updating the informer store.
+func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
 	namespace := controllerKey.Namespace
 	name := controllerKey.Name
-	kind := controllerKey.Kind
 
 	obj, exists, err := informer.GetStore().GetByKey(namespace + "/" + name)
 	if err != nil {
 		return nil, err
 	}
-	if !exists {
-		return nil, fmt.Errorf("%s %s/%s does not exist", kind, namespace, name)
+	var apiObj metav1.Object
+	if exists {
+		apiObj, err = apimeta.Accessor(obj)
+		if err != nil {
+			return nil, err
+		}
 	}
-	switch apiObj := obj.(type) {
-	case (*appsv1.DaemonSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*appsv1.Deployment):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*appsv1.StatefulSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*appsv1.ReplicaSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*batchv1.Job):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*batchv1.CronJob):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
-	case (*corev1.ReplicationController):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+	if !exists || (controllerKey.UID != "" && apiObj.GetUID() != controllerKey.UID) {
+		if cachedErr, ok := f.wellKnownControllerNotFoundCache.Get(controllerKey); ok {
+			return nil, cachedErr.(error)
+		}
+		// The informer may be missing the object or still hold its previous
+		// incarnation. Read once and validate the API object's UID below.
+		apiObj, err = f.getWellKnownController(ctx, controllerKey)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				f.wellKnownControllerNotFoundCache.Add(controllerKey, err, wellKnownControllerNotFoundTTL)
+			}
+			return nil, err
+		}
 	}
-
-	return nil, errors.New("don't know how to read owner controller")
+	return getOwnerControllerForObject(apiObj, controllerKey)
 }
 
+// getOwnerControllerForObject rejects a different UID when the key identifies a
+// specific object, then returns its controlling owner. Target references may omit UID.
+func getOwnerControllerForObject(obj metav1.Object, key ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+	if key.UID != "" && obj.GetUID() != key.UID {
+		return nil, fmt.Errorf("%s %s/%s has UID %q, expected %q", key.Kind, key.Namespace, key.Name, obj.GetUID(), key.UID)
+	}
+	return getOwnerController(obj.GetOwnerReferences(), key.Namespace), nil
+}
+
+// getWellKnownController reads a supported controller through its typed client
+// using the caller's context, without API discovery or retries at this layer.
+func (f *controllerFetcher) getWellKnownController(ctx context.Context, key ControllerKeyWithAPIVersion) (metav1.Object, error) {
+	switch wellKnownController(key.Kind) {
+	case daemonSet:
+		return f.kubeClient.AppsV1().DaemonSets(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case deployment:
+		return f.kubeClient.AppsV1().Deployments(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case statefulSet:
+		return f.kubeClient.AppsV1().StatefulSets(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case replicaSet:
+		return f.kubeClient.AppsV1().ReplicaSets(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case job:
+		return f.kubeClient.BatchV1().Jobs(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case cronJob:
+		return f.kubeClient.BatchV1().CronJobs(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	case replicationController:
+		return f.kubeClient.CoreV1().ReplicationControllers(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	default:
+		return nil, fmt.Errorf("unknown controller kind %q", key.Kind)
+	}
+}
+
+// getParentOfController resolves a well-known controller's owner or reads the scale
+// subresource for other kinds. An absent scale subresource ends that ownership chain.
 func (f *controllerFetcher) getParentOfController(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
-	kind := wellKnownController(controllerKey.Kind)
-	informer, exists := f.informersMap[kind]
-	if exists {
-		return getParentOfWellKnownController(informer, controllerKey)
+	if f.isWellKnown(&controllerKey) {
+		informer := f.informersMap[wellKnownController(controllerKey.Kind)]
+		return f.getParentOfWellKnownController(ctx, informer, controllerKey)
 	}
 
 	groupKind, err := controllerKey.groupKind()
@@ -205,10 +252,7 @@ func (f *controllerFetcher) getParentOfController(ctx context.Context, controlle
 		return nil, err
 	}
 
-	owner, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey.Namespace, controllerKey.Name)
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
+	owner, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey)
 	if err != nil {
 		return nil, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
 			controllerKey.ApiVersion, controllerKey.Kind, controllerKey.Name, err)
@@ -235,7 +279,32 @@ func (c *ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
 func (f *controllerFetcher) isWellKnown(key *ControllerKeyWithAPIVersion) bool {
 	kind := wellKnownController(key.Kind)
 	_, exists := f.informersMap[kind]
-	return exists
+	if !exists {
+		return false
+	}
+	// VPA target references may omit apiVersion; preserve their kind-only lookup.
+	// Owner references carry both apiVersion and UID and must identify the group.
+	if key.ApiVersion == "" {
+		return key.UID == ""
+	}
+	groupKind, err := key.groupKind()
+	if err != nil {
+		return false
+	}
+	// A custom resource can reuse a built-in kind name. Only use the typed
+	// informer and API client when the API group identifies that built-in kind.
+	switch kind {
+	case job, cronJob:
+		return groupKind.Group == "batch"
+	case replicationController:
+		return groupKind.Group == ""
+	case daemonSet, deployment, replicaSet:
+		return groupKind.Group == "apps" || groupKind.Group == "extensions"
+	case statefulSet:
+		return groupKind.Group == "apps"
+	default:
+		return false
+	}
 }
 
 func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace string, groupResource schema.GroupResource, name string) (controller *autoscalingv1.Scale, err error) {
@@ -279,7 +348,9 @@ func (f *controllerFetcher) isWellKnownOrScalable(ctx context.Context, key *Cont
 	return false
 }
 
-func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupKind schema.GroupKind, namespace, name string) (*ControllerKeyWithAPIVersion, error) {
+// getOwnerForScaleResource finds a scale subresource through the REST mappings and
+// validates its UID before returning its owner. Nodes cannot be controller owners.
+func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupKind schema.GroupKind, key ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
 	if wellKnownController(groupKind.Kind) == node {
 		// Some pods specify nodes as their owners. This causes performance problems
 		// in big clusters when VPA tries to get all nodes. We know nodes aren't
@@ -293,14 +364,26 @@ func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupK
 	var lastError error
 	for _, mapping := range mappings {
 		groupResource := mapping.Resource.GroupResource()
-		scale, err := f.getScaleForResource(ctx, namespace, groupResource, name)
+		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
 		if err == nil {
-			return getOwnerController(scale.OwnerReferences, namespace), nil
+			if key.UID != "" && scale.UID != key.UID {
+				// A same-name resource may have been recreated since the last
+				// periodic refresh. Refresh once now, then validate the live UID.
+				scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
+				f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return getOwnerControllerForObject(scale, key)
 		}
 		lastError = err
 	}
 
 	// nothing found, apparently the resource doesn't support scale (or we lack RBAC)
+	if apierrors.IsNotFound(lastError) {
+		return nil, nil
+	}
 	return nil, lastError
 }
 

@@ -24,18 +24,24 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/restmapper"
 	scalefake "k8s.io/client-go/scale/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 const (
@@ -54,10 +60,14 @@ var (
 	trueVar              = true
 )
 
+// simpleControllerFetcher builds isolated informer stores and fake clients for
+// testing well-known controllers and resources with or without scale support.
 func simpleControllerFetcher() *controllerFetcher {
 	f := controllerFetcher{}
+	f.kubeClient = fake.NewClientset()
 	f.informersMap = make(map[wellKnownController]cache.SharedIndexInformer)
 	f.scaleSubresourceCacheStorage = newControllerCacheStorage(time.Second, time.Minute, 0.1)
+	f.wellKnownControllerNotFoundCache = utilcache.NewLRUExpireCache(1000)
 	versioned := map[string][]metav1.APIResource{
 		"Foo": {
 			{Kind: "NotScalingResource", Name: "iCanNotScale", Group: "foo"},
@@ -122,6 +132,7 @@ func addController(t *testing.T, controller *controllerFetcher, obj runtime.Obje
 	}
 }
 
+// TestControllerFetcher checks ownership traversal, unsupported owners and cycles.
 func TestControllerFetcher(t *testing.T) {
 	type testCase struct {
 		name          string
@@ -142,7 +153,7 @@ func TestControllerFetcher(t *testing.T) {
 			key: &ControllerKeyWithAPIVersion{ControllerKey: ControllerKey{
 				Name: testDeployment, Kind: "Deployment", Namespace: testNamespace}},
 			expectedKey:   nil,
-			expectedError: fmt.Errorf("Deployment %s/%s does not exist", testNamespace, testDeployment),
+			expectedError: apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, testDeployment),
 		},
 		{
 			name: "deployment no parent",
@@ -421,6 +432,483 @@ func TestControllerFetcher(t *testing.T) {
 			} else {
 				assert.Equal(t, tc.expectedError, err)
 			}
+		})
+	}
+}
+
+// TestWellKnownControllerCacheLookup verifies that each supported kind uses a
+// cache hit locally and recovers a miss with one correctly addressed API read.
+func TestWellKnownControllerCacheLookup(t *testing.T) {
+	meta := metav1.ObjectMeta{Name: "controller", Namespace: testNamespace, UID: "owner-uid"}
+	for _, tc := range []struct {
+		kind       wellKnownController
+		apiVersion string
+		resource   string
+		object     runtime.Object
+	}{
+		{daemonSet, "apps/v1", "daemonsets", &appsv1.DaemonSet{ObjectMeta: meta}},
+		{deployment, "apps/v1", "deployments", &appsv1.Deployment{ObjectMeta: meta}},
+		{statefulSet, "apps/v1", "statefulsets", &appsv1.StatefulSet{ObjectMeta: meta}},
+		{replicaSet, "apps/v1", "replicasets", &appsv1.ReplicaSet{ObjectMeta: meta}},
+		{job, "batch/v1", "jobs", &batchv1.Job{ObjectMeta: meta}},
+		{cronJob, "batch/v1", "cronjobs", &batchv1.CronJob{ObjectMeta: meta}},
+		{replicationController, "v1", "replicationcontrollers", &corev1.ReplicationController{ObjectMeta: meta}},
+		{deployment, "extensions/v1beta1", "deployments", &appsv1.Deployment{ObjectMeta: meta}},
+		{daemonSet, "extensions/v1beta1", "daemonsets", &appsv1.DaemonSet{ObjectMeta: meta}},
+		{replicaSet, "extensions/v1beta1", "replicasets", &appsv1.ReplicaSet{ObjectMeta: meta}},
+	} {
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/cached=%t", tc.kind, tc.apiVersion, cached), func(t *testing.T) {
+				client := fake.NewClientset(tc.object)
+				f := simpleControllerFetcher()
+				f.kubeClient = client
+				store := f.informersMap[tc.kind].GetStore()
+				if cached {
+					require.NoError(t, store.Add(tc.object))
+				}
+				key := &ControllerKeyWithAPIVersion{
+					ControllerKey: ControllerKey{Namespace: meta.Namespace, Name: meta.Name, Kind: string(tc.kind)},
+					ApiVersion:    tc.apiVersion,
+					UID:           meta.UID,
+				}
+				parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+				require.NoError(t, err)
+				require.Equal(t, key, parent)
+				if cached {
+					require.Empty(t, client.Actions())
+				} else {
+					actions := client.Actions()
+					require.Len(t, actions, 1)
+					require.True(t, actions[0].Matches("get", tc.resource))
+					require.Equal(t, meta.Namespace, actions[0].GetNamespace())
+					require.Equal(t, meta.Name, actions[0].(core.GetAction).GetName())
+					require.Empty(t, store.List(), "fallback must not populate the informer")
+				}
+			})
+		}
+	}
+}
+
+// TestJobControllerOwnershipChain verifies Job-to-CronJob resolution with lag at
+// either informer and rejects deleted or replaced owners at both ownership hops.
+func TestJobControllerOwnershipChain(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cachedJob  bool
+		cachedCron bool
+		mismatch   wellKnownController
+		deleted    wellKnownController
+	}{
+		{name: "both owners cached", cachedJob: true, cachedCron: true},
+		{name: "Job cache lags", cachedCron: true},
+		{name: "CronJob cache lags", cachedJob: true},
+		{name: "both caches lag"},
+		{name: "replaced Job in API", cachedCron: true, mismatch: job},
+		{name: "replaced CronJob in API", cachedJob: true, mismatch: cronJob},
+		{name: "replaced Job in cache", cachedJob: true, cachedCron: true, mismatch: job},
+		{name: "replaced CronJob in cache", cachedJob: true, cachedCron: true, mismatch: cronJob},
+		{name: "deleted Job", cachedCron: true, deleted: job},
+		{name: "deleted CronJob", cachedJob: true, deleted: cronJob},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cron := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{
+				Namespace: testNamespace, Name: testCronJob, UID: "cron-uid",
+			}}
+			jobObj := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+				Namespace: testNamespace, Name: testJob, UID: "job-uid",
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob",
+					Name: cron.Name, UID: cron.UID, Controller: &trueVar}},
+			}}
+			key := &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Job", Name: testJob},
+				ApiVersion:    "batch/v1", UID: jobObj.UID,
+			}
+			client := fake.NewClientset(jobObj, cron)
+			f := simpleControllerFetcher()
+			f.kubeClient = client
+			if tc.mismatch == job {
+				jobObj.UID = "replacement-uid"
+			}
+			if tc.mismatch == cronJob {
+				cron.UID = "replacement-uid"
+			}
+			for kind, obj := range map[wellKnownController]runtime.Object{job: jobObj, cronJob: cron} {
+				cached := kind == job && tc.cachedJob || kind == cronJob && tc.cachedCron
+				// Both stores contain the replacement; an old owner reference
+				// must be rejected even after checking the API.
+				meta, err := apimeta.Accessor(obj)
+				require.NoError(t, err)
+				resource := "jobs"
+				if kind == cronJob {
+					resource = "cronjobs"
+				}
+				require.NoError(t, client.Tracker().Update(batchv1.SchemeGroupVersion.WithResource(resource), obj, meta.GetNamespace()))
+				if cached {
+					require.NoError(t, f.informersMap[kind].GetStore().Add(obj))
+				}
+			}
+			if tc.deleted != "" {
+				resource, name := "jobs", testJob
+				if tc.deleted == cronJob {
+					resource, name = "cronjobs", testCronJob
+				}
+				require.NoError(t, client.Tracker().Delete(batchv1.SchemeGroupVersion.WithResource(resource), testNamespace, name))
+			}
+			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+			if tc.deleted != "" {
+				require.True(t, apierrors.IsNotFound(err), "expected deletion error, got %v", err)
+				require.Nil(t, parent)
+				require.Len(t, client.Actions(), 1)
+				return
+			}
+			if tc.mismatch != "" {
+				require.ErrorContains(t, err, "has UID \"replacement-uid\", expected")
+				require.Nil(t, parent)
+				require.Len(t, client.Actions(), 1, "a mismatched UID must be checked once against the API")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "CronJob", Name: testCronJob},
+				ApiVersion:    "batch/v1", UID: cron.UID,
+			}, parent)
+			wantGets := 0
+			if !tc.cachedJob {
+				wantGets++
+			}
+			if !tc.cachedCron {
+				wantGets++
+			}
+			require.Len(t, client.Actions(), wantGets)
+		})
+	}
+}
+
+// TestWellKnownControllerCacheIdentity distinguishes stale object identity from
+// stale metadata. Only a missing entry or a different expected UID warrants a GET.
+func TestWellKnownControllerCacheIdentity(t *testing.T) {
+	for _, kind := range []wellKnownController{job, cronJob} {
+		for _, tc := range []struct {
+			name      string
+			cachedUID types.UID
+			ownerUID  types.UID
+			apiUID    types.UID
+			wantGet   bool
+			wantError string
+		}{
+			{name: "old cache entry with current owner in API", cachedUID: "old-uid", ownerUID: "current-uid", apiUID: "current-uid", wantGet: true},
+			{name: "replacement in cache and API", cachedUID: "current-uid", ownerUID: "old-uid", apiUID: "current-uid", wantGet: true, wantError: "has UID"},
+			{name: "different cached owner deleted from API", cachedUID: "old-uid", ownerUID: "current-uid", wantGet: true, wantError: "not found"},
+			{name: "matching UID with newer metadata in API", cachedUID: "current-uid", ownerUID: "current-uid", apiUID: "current-uid"},
+			{name: "matching UID with replacement in API", cachedUID: "old-uid", ownerUID: "old-uid", apiUID: "current-uid"},
+			{name: "matching UID with deleted owner in API", cachedUID: "old-uid", ownerUID: "old-uid"},
+			{name: "target reference without UID", cachedUID: "old-uid", apiUID: "current-uid"},
+		} {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				meta := metav1.ObjectMeta{
+					Namespace: testNamespace,
+					Name:      "controller",
+					UID:       tc.cachedUID,
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "batch/v1",
+							Kind:       "CronJob",
+							Name:       "cached-parent",
+							UID:        "cached-parent-uid",
+							Controller: new(true),
+						},
+					},
+				}
+				var cached runtime.Object = &batchv1.Job{ObjectMeta: meta}
+				resource := "jobs"
+				if kind == cronJob {
+					cached = &batchv1.CronJob{ObjectMeta: meta}
+					resource = "cronjobs"
+				}
+				client := fake.NewClientset()
+				if tc.apiUID != "" {
+					live := cached.DeepCopyObject()
+					liveMeta, err := apimeta.Accessor(live)
+					require.NoError(t, err)
+					liveMeta.SetUID(tc.apiUID)
+					liveMeta.GetOwnerReferences()[0].Name = "api-parent"
+					require.NoError(t, client.Tracker().Create(batchv1.SchemeGroupVersion.WithResource(resource), live, testNamespace))
+				}
+				f := simpleControllerFetcher()
+				f.kubeClient = client
+				store := f.informersMap[kind].GetStore()
+				require.NoError(t, store.Add(cached))
+				cachedBeforeLookup := cached.DeepCopyObject()
+				parent, err := f.getParentOfController(context.Background(), ControllerKeyWithAPIVersion{
+					ControllerKey: ControllerKey{Namespace: meta.Namespace, Name: meta.Name, Kind: string(kind)},
+					ApiVersion:    "batch/v1",
+					UID:           tc.ownerUID,
+				})
+				if tc.wantError != "" {
+					require.ErrorContains(t, err, tc.wantError)
+					require.Nil(t, parent)
+				} else {
+					require.NoError(t, err)
+					require.NotNil(t, parent)
+					wantParent := "cached-parent"
+					if tc.wantGet {
+						wantParent = "api-parent"
+					}
+					require.Equal(t, wantParent, parent.Name)
+				}
+				if tc.wantGet {
+					require.Len(t, client.Actions(), 1)
+					action := client.Actions()[0]
+					require.True(t, action.Matches("get", resource))
+					require.Equal(t, meta.Namespace, action.GetNamespace())
+					require.Equal(t, meta.Name, action.(core.GetAction).GetName())
+				} else {
+					require.Empty(t, client.Actions())
+				}
+				require.Equal(t, []any{cached}, store.List(), "fallback must not replace the cached object")
+				require.Equal(t, cachedBeforeLookup, cached)
+			})
+		}
+	}
+}
+
+// TestScaleControllerOwnerUID permits omitted or matching UIDs and rejects
+// same-name replacements returned by a scale subresource.
+func TestScaleControllerOwnerUID(t *testing.T) {
+	for _, uid := range []types.UID{"", "scale-uid", "deleted-uid"} {
+		t.Run(string(uid), func(t *testing.T) {
+			f := simpleControllerFetcher()
+			f.scaleNamespacer.(*scalefake.FakeScaleClient).PrependReactor("get", "iCanScale", func(core.Action) (bool, runtime.Object, error) {
+				return true, &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: "scale-uid"}}, nil
+			})
+			key := &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "iCanScale"},
+				ApiVersion:    "Foo/Foo", UID: uid,
+			}
+			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+			if uid == "deleted-uid" {
+				require.ErrorContains(t, err, "has UID \"scale-uid\", expected \"deleted-uid\"")
+				require.Nil(t, parent)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, key, parent)
+		})
+	}
+}
+
+// TestWellKnownControllerAPIErrors verifies that fallback preserves API failures
+// and cancellation without retrying or returning a successful parent lookup.
+func TestWellKnownControllerAPIErrors(t *testing.T) {
+	for _, kind := range []wellKnownController{job, cronJob} {
+		resource := "jobs"
+		if kind == cronJob {
+			resource = "cronjobs"
+		}
+		gr := schema.GroupResource{Group: "batch", Resource: resource}
+		for _, apiErr := range []error{
+			apierrors.NewNotFound(gr, "deleted-owner"),
+			apierrors.NewForbidden(gr, "owner", errors.New("denied")),
+			apierrors.NewInternalError(errors.New("API unavailable")),
+			apierrors.NewTimeoutError("request timed out", 1),
+			context.Canceled,
+		} {
+			for _, cached := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/cached=%t/%s", kind, cached, apiErr), func(t *testing.T) {
+					client := fake.NewClientset()
+					client.PrependReactor("get", resource, func(core.Action) (bool, runtime.Object, error) {
+						return true, nil, apiErr
+					})
+					f := simpleControllerFetcher()
+					f.kubeClient = client
+					if cached {
+						meta := metav1.ObjectMeta{Namespace: testNamespace, Name: "owner", UID: "old-uid"}
+						var obj runtime.Object = &batchv1.Job{ObjectMeta: meta}
+						if kind == cronJob {
+							obj = &batchv1.CronJob{ObjectMeta: meta}
+						}
+						require.NoError(t, f.informersMap[kind].GetStore().Add(obj))
+					}
+					for range 2 {
+						parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), &ControllerKeyWithAPIVersion{
+							ControllerKey: ControllerKey{Namespace: testNamespace, Kind: string(kind), Name: "owner"},
+							ApiVersion:    "batch/v1",
+							UID:           "current-uid",
+						})
+						require.ErrorIs(t, err, apiErr)
+						require.Nil(t, parent)
+					}
+					wantGets := 2
+					if apierrors.IsNotFound(apiErr) {
+						wantGets = 1
+					}
+					require.Len(t, client.Actions(), wantGets, "only NotFound responses should be cached")
+				})
+			}
+		}
+	}
+}
+
+func TestControllerKindInAnotherAPIGroup(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		group    string
+		resource string
+		object   runtime.Object
+	}{
+		{"Job", "batch.volcano.sh", "jobs", &batchv1.Job{}},
+		{"StatefulSet", "apps.kruise.io", "statefulsets", &appsv1.StatefulSet{}},
+	} {
+		for _, cached := range []bool{false, true} {
+			for _, scalable := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/cached=%t/scalable=%t", tc.group, cached, scalable), func(t *testing.T) {
+					f := simpleControllerFetcher()
+					key := &ControllerKeyWithAPIVersion{
+						ControllerKey: ControllerKey{Namespace: testNamespace, Kind: tc.kind, Name: "owner"},
+						ApiVersion:    tc.group + "/v1",
+						UID:           "owner-uid",
+					}
+					if cached {
+						obj := tc.object.DeepCopyObject()
+						meta, err := apimeta.Accessor(obj)
+						require.NoError(t, err)
+						meta.SetNamespace(key.Namespace)
+						meta.SetName(key.Name)
+						meta.SetUID(key.UID)
+						require.NoError(t, f.informersMap[wellKnownController(tc.kind)].GetStore().Add(obj))
+					}
+					gv := schema.GroupVersion{Group: tc.group, Version: "v1"}
+					mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+					mapper.Add(gv.WithKind(tc.kind), apimeta.RESTScopeNamespace)
+					f.mapper = mapper
+					scaleClient := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+					scaleClient.PrependReactor("get", tc.resource, func(core.Action) (bool, runtime.Object, error) {
+						if !scalable {
+							return true, nil, apierrors.NewNotFound(gv.WithResource(tc.resource).GroupResource(), key.Name)
+						}
+						return true, &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: key.UID}}, nil
+					})
+					for range 3 {
+						parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+						require.NoError(t, err)
+						if scalable {
+							require.Equal(t, key, parent)
+						} else {
+							require.Nil(t, parent)
+						}
+					}
+					require.Empty(t, f.kubeClient.(*fake.Clientset).Actions(), "custom kinds must never read the built-in API")
+					require.Len(t, scaleClient.Actions(), 1, "scale results, including NotFound, must remain cached")
+					require.Equal(t, gv.WithResource(tc.resource).GroupResource(), scaleClient.Actions()[0].GetResource().GroupResource())
+				})
+			}
+		}
+	}
+}
+
+func TestScaleControllerRefreshesStaleUID(t *testing.T) {
+	gr := schema.GroupResource{Group: "Foo", Resource: "iCanScale"}
+	for _, tc := range []struct {
+		name      string
+		uid       types.UID
+		liveUID   types.UID
+		apiErr    error
+		wantError string
+		wantGets  int
+	}{
+		{name: "recreated resource", uid: "new-uid", liveUID: "new-uid", wantGets: 1},
+		{name: "matching cache", uid: "old-uid"},
+		{name: "target reference without UID"},
+		{name: "live UID mismatch", uid: "new-uid", liveUID: "other-uid", wantError: "has UID", wantGets: 1},
+		{name: "deleted resource", uid: "new-uid", apiErr: apierrors.NewNotFound(gr, "owner"), wantError: "not found", wantGets: 1},
+		{name: "forbidden", uid: "new-uid", apiErr: apierrors.NewForbidden(gr, "owner", errors.New("denied")), wantError: "forbidden", wantGets: 1},
+		{name: "canceled", uid: "new-uid", apiErr: context.Canceled, wantError: "canceled", wantGets: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := simpleControllerFetcher()
+			key := &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "owner"},
+				ApiVersion:    "Foo/Foo",
+				UID:           tc.uid,
+			}
+			old := &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: "old-uid"}}
+			f.scaleSubresourceCacheStorage.Insert(key.Namespace, gr, key.Name, old, nil)
+			scaleClient := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+			scaleClient.PrependReactor("get", gr.Resource, func(core.Action) (bool, runtime.Object, error) {
+				if tc.apiErr != nil {
+					return true, nil, tc.apiErr
+				}
+				return true, &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: tc.liveUID}}, nil
+			})
+			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, parent)
+				if tc.apiErr != nil {
+					require.ErrorIs(t, err, tc.apiErr)
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, key, parent)
+				parent, err = f.FindTopMostWellKnownOrScalable(context.Background(), key)
+				require.NoError(t, err)
+				require.Equal(t, key, parent)
+			}
+			require.Len(t, scaleClient.Actions(), tc.wantGets)
+			if tc.wantGets > 0 {
+				action := scaleClient.Actions()[0]
+				require.Equal(t, key.Namespace, action.GetNamespace())
+				require.Equal(t, gr, action.GetResource().GroupResource())
+				require.Equal(t, key.Name, action.(core.GetAction).GetName())
+				ok, cached, cachedErr := f.scaleSubresourceCacheStorage.Get(key.Namespace, gr, key.Name)
+				require.True(t, ok)
+				require.Equal(t, tc.apiErr, cachedErr)
+				if tc.apiErr == nil {
+					require.Equal(t, tc.liveUID, cached.UID)
+				}
+			}
+			require.Equal(t, types.UID("old-uid"), old.UID, "refresh must not mutate the old cached object")
+		})
+	}
+}
+
+func TestWellKnownControllerNotFoundCache(t *testing.T) {
+	for _, recovery := range []string{"informer arrival", "new UID", "expiry"} {
+		t.Run(recovery, func(t *testing.T) {
+			f := simpleControllerFetcher()
+			clock := clocktesting.NewFakeClock(time.Now())
+			f.wellKnownControllerNotFoundCache = utilcache.NewLRUExpireCacheWithClock(1000, clock)
+			key := ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Job", Name: "owner"},
+				ApiVersion:    "batch/v1",
+				UID:           "owner-uid",
+			}
+			client := f.kubeClient.(*fake.Clientset)
+			for range 3 {
+				parent, err := f.getParentOfController(context.Background(), key)
+				require.True(t, apierrors.IsNotFound(err), "expected NotFound, got %v", err)
+				require.Nil(t, parent)
+			}
+			require.Len(t, client.Actions(), 1, "repeated misses should share a short-lived NotFound result")
+			obj := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: key.UID}}
+			wantGets := 2
+			switch recovery {
+			case "informer arrival":
+				require.NoError(t, f.informersMap[job].GetStore().Add(obj))
+				wantGets = 1
+			case "new UID":
+				key.UID = "new-uid"
+				obj.UID = key.UID
+			case "expiry":
+				clock.Step(wellKnownControllerNotFoundTTL + time.Second)
+			default:
+				t.Fatalf("unknown recovery scenario %q", recovery)
+			}
+			require.NoError(t, client.Tracker().Create(batchv1.SchemeGroupVersion.WithResource("jobs"), obj, key.Namespace))
+			parent, err := f.getParentOfController(context.Background(), key)
+			require.NoError(t, err)
+			require.Nil(t, parent)
+			require.Len(t, client.Actions(), wantGets)
 		})
 	}
 }
