@@ -48,6 +48,13 @@ type MetricsClient interface {
 	GetContainersMetrics(ctx context.Context) ([]*ContainerMetricsSnapshot, error)
 }
 
+// MetricsStreamer is an optional extension of MetricsClient that streams
+// per-container CPU and memory usage directly to visit without allocating
+// ContainerMetricsSnapshot slices or model.Resources maps.
+type MetricsStreamer interface {
+	StreamContainersMetrics(ctx context.Context, visit func(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount)) (int, error)
+}
+
 type metricsClient struct {
 	source     PodMetricsLister
 	namespace  string
@@ -64,36 +71,82 @@ func NewMetricsClient(source PodMetricsLister, namespace, clientName string) Met
 	}
 }
 
-func (c *metricsClient) GetContainersMetrics(ctx context.Context) ([]*ContainerMetricsSnapshot, error) {
-	var metricsSnapshots []*ContainerMetricsSnapshot
+func (c *metricsClient) StreamContainersMetrics(
+	ctx context.Context,
+	visit func(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount),
+) (int, error) {
+	podMetricsList, err := c.source.List(ctx, c.namespace, metav1.ListOptions{})
+	recommender_metrics.RecordMetricsServerResponse(err, c.clientName)
+	if err != nil {
+		return 0, err
+	}
+	if klog.V(3).Enabled() {
+		if c.namespace == corev1.NamespaceAll {
+			klog.V(3).InfoS("podMetrics retrieved for all namespaces", "podMetrics", len(podMetricsList.Items))
+		} else {
+			klog.V(3).InfoS("podMetrics retrieved", "namespace", c.namespace, "podMetrics", len(podMetricsList.Items))
+		}
+	}
 
+	containerCount := 0
+	for i := range podMetricsList.Items {
+		podMetrics := &podMetricsList.Items[i]
+		podID := model.PodID{
+			Namespace: podMetrics.Namespace,
+			PodName:   podMetrics.Name,
+		}
+		ts := podMetrics.Timestamp.Time
+		for j := range podMetrics.Containers {
+			containerMetrics := &podMetrics.Containers[j]
+			cpuQuantity := containerMetrics.Usage[corev1.ResourceCPU]
+			memoryQuantity := containerMetrics.Usage[corev1.ResourceMemory]
+			visit(
+				model.ContainerID{
+					PodID:         podID,
+					ContainerName: containerMetrics.Name,
+				},
+				ts,
+				model.ResourceAmount(cpuQuantity.MilliValue()),
+				model.ResourceAmount(memoryQuantity.Value()),
+			)
+			containerCount++
+		}
+	}
+	return containerCount, nil
+}
+
+func (c *metricsClient) GetContainersMetrics(ctx context.Context) ([]*ContainerMetricsSnapshot, error) {
 	podMetricsList, err := c.source.List(ctx, c.namespace, metav1.ListOptions{})
 	recommender_metrics.RecordMetricsServerResponse(err, c.clientName)
 	if err != nil {
 		return nil, err
 	}
-	if c.namespace == corev1.NamespaceAll {
-		klog.V(3).InfoS("podMetrics retrieved for all namespaces", "podMetrics", len(podMetricsList.Items))
-	} else {
-		klog.V(3).InfoS("podMetrics retrieved", "namespace", c.namespace, "podMetrics", len(podMetricsList.Items))
+	if klog.V(3).Enabled() {
+		if c.namespace == corev1.NamespaceAll {
+			klog.V(3).InfoS("podMetrics retrieved for all namespaces", "podMetrics", len(podMetricsList.Items))
+		} else {
+			klog.V(3).InfoS("podMetrics retrieved", "namespace", c.namespace, "podMetrics", len(podMetricsList.Items))
+		}
 	}
 
-	for _, podMetrics := range podMetricsList.Items {
-		metricsSnapshotsForPod := createContainerMetricsSnapshots(podMetrics)
-		metricsSnapshots = append(metricsSnapshots, metricsSnapshotsForPod...)
+	totalContainers := 0
+	for i := range podMetricsList.Items {
+		totalContainers += len(podMetricsList.Items[i].Containers)
+	}
+	if totalContainers == 0 {
+		return nil, nil
+	}
+	metricsSnapshots := make([]*ContainerMetricsSnapshot, 0, totalContainers)
+	for i := range podMetricsList.Items {
+		podMetrics := &podMetricsList.Items[i]
+		for j := range podMetrics.Containers {
+			metricsSnapshots = append(metricsSnapshots, newContainerMetricsSnapshot(&podMetrics.Containers[j], podMetrics))
+		}
 	}
 	return metricsSnapshots, nil
 }
 
-func createContainerMetricsSnapshots(podMetrics v1beta1.PodMetrics) []*ContainerMetricsSnapshot {
-	snapshots := make([]*ContainerMetricsSnapshot, len(podMetrics.Containers))
-	for i, containerMetrics := range podMetrics.Containers {
-		snapshots[i] = newContainerMetricsSnapshot(containerMetrics, podMetrics)
-	}
-	return snapshots
-}
-
-func newContainerMetricsSnapshot(containerMetrics v1beta1.ContainerMetrics, podMetrics v1beta1.PodMetrics) *ContainerMetricsSnapshot {
+func newContainerMetricsSnapshot(containerMetrics *v1beta1.ContainerMetrics, podMetrics *v1beta1.PodMetrics) *ContainerMetricsSnapshot {
 	usage := calculateUsage(containerMetrics.Usage)
 
 	return &ContainerMetricsSnapshot{

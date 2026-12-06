@@ -82,6 +82,13 @@ type ControllerFetcher interface {
 	FindTopMostWellKnownOrScalable(ctx context.Context, controller *ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error)
 }
 
+// ValueControllerFetcher is an optional stateless extension of ControllerFetcher
+// that passes and returns ControllerKeyWithAPIVersion by value to eliminate
+// per-lookup pointer heap allocations.
+type ValueControllerFetcher interface {
+	FindTopMostWellKnownOrScalableValue(ctx context.Context, controller ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error)
+}
+
 type controllerFetcher struct {
 	scaleNamespacer              scale.ScalesGetter
 	mapper                       apimeta.RESTMapper
@@ -145,79 +152,87 @@ func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface,
 	}
 }
 
-func getOwnerController(owners []metav1.OwnerReference, namespace string) *ControllerKeyWithAPIVersion {
-	for _, owner := range owners {
+func getOwnerControllerValue(owners []metav1.OwnerReference, namespace string) (ControllerKeyWithAPIVersion, bool) {
+	for i := range owners {
+		owner := &owners[i]
 		if owner.Controller != nil && *owner.Controller {
-			return &ControllerKeyWithAPIVersion{
+			return ControllerKeyWithAPIVersion{
 				ControllerKey: ControllerKey{
 					Namespace: namespace,
 					Kind:      owner.Kind,
 					Name:      owner.Name,
 				},
 				ApiVersion: owner.APIVersion,
-			}
+			}, true
 		}
 	}
-	return nil
+	return ControllerKeyWithAPIVersion{}, false
 }
 
-func getParentOfWellKnownController(informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+func getParentOfWellKnownControllerValue(informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error) {
 	namespace := controllerKey.Namespace
 	name := controllerKey.Name
 	kind := controllerKey.Kind
 
 	obj, exists, err := informer.GetStore().GetByKey(namespace + "/" + name)
 	if err != nil {
-		return nil, err
+		return ControllerKeyWithAPIVersion{}, false, err
 	}
 	if !exists {
-		return nil, fmt.Errorf("%s %s/%s does not exist", kind, namespace, name)
+		return ControllerKeyWithAPIVersion{}, false, fmt.Errorf("%s %s/%s does not exist", kind, namespace, name)
 	}
 	switch apiObj := obj.(type) {
 	case (*appsv1.DaemonSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*appsv1.Deployment):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*appsv1.StatefulSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*appsv1.ReplicaSet):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*batchv1.Job):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*batchv1.CronJob):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	case (*corev1.ReplicationController):
-		return getOwnerController(apiObj.OwnerReferences, namespace), nil
+		owner, found := getOwnerControllerValue(apiObj.OwnerReferences, namespace)
+		return owner, found, nil
 	}
 
-	return nil, errors.New("don't know how to read owner controller")
+	return ControllerKeyWithAPIVersion{}, false, errors.New("don't know how to read owner controller")
 }
 
-func (f *controllerFetcher) getParentOfController(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+func (f *controllerFetcher) getParentOfControllerValue(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error) {
 	kind := wellKnownController(controllerKey.Kind)
 	informer, exists := f.informersMap[kind]
 	if exists {
-		return getParentOfWellKnownController(informer, controllerKey)
+		return getParentOfWellKnownControllerValue(informer, controllerKey)
 	}
 
 	groupKind, err := controllerKey.groupKind()
 	if err != nil {
-		return nil, err
+		return ControllerKeyWithAPIVersion{}, false, err
 	}
 
-	owner, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey.Namespace, controllerKey.Name)
+	owner, found, err := f.getOwnerForScaleResourceValue(ctx, groupKind, controllerKey.Namespace, controllerKey.Name)
 	if apierrors.IsNotFound(err) {
-		return nil, nil
+		return ControllerKeyWithAPIVersion{}, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
+		return ControllerKeyWithAPIVersion{}, false, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
 			controllerKey.ApiVersion, controllerKey.Kind, controllerKey.Name, err)
 	}
 
-	return owner, nil
+	return owner, found, nil
 }
 
-func (c *ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
+func (c ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
 	// TODO: cache response
 	groupVersion, err := schema.ParseGroupVersion(c.ApiVersion)
 	if err != nil {
@@ -232,7 +247,7 @@ func (c *ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
 	return groupKind, nil
 }
 
-func (f *controllerFetcher) isWellKnown(key *ControllerKeyWithAPIVersion) bool {
+func (f *controllerFetcher) isWellKnownValue(key ControllerKeyWithAPIVersion) bool {
 	kind := wellKnownController(key.Kind)
 	_, exists := f.informersMap[kind]
 	return exists
@@ -247,8 +262,8 @@ func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace s
 	return scale, err
 }
 
-func (f *controllerFetcher) isWellKnownOrScalable(ctx context.Context, key *ControllerKeyWithAPIVersion) bool {
-	if f.isWellKnown(key) {
+func (f *controllerFetcher) isWellKnownOrScalableValue(ctx context.Context, key ControllerKeyWithAPIVersion) bool {
+	if f.isWellKnownValue(key) {
 		return true
 	}
 
@@ -279,66 +294,102 @@ func (f *controllerFetcher) isWellKnownOrScalable(ctx context.Context, key *Cont
 	return false
 }
 
-func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupKind schema.GroupKind, namespace, name string) (*ControllerKeyWithAPIVersion, error) {
+func (f *controllerFetcher) getOwnerForScaleResourceValue(ctx context.Context, groupKind schema.GroupKind, namespace, name string) (ControllerKeyWithAPIVersion, bool, error) {
 	if wellKnownController(groupKind.Kind) == node {
 		// Some pods specify nodes as their owners. This causes performance problems
 		// in big clusters when VPA tries to get all nodes. We know nodes aren't
 		// valid controllers so we can skip trying to fetch them.
-		return nil, ErrNodeInvalidOwner
+		return ControllerKeyWithAPIVersion{}, false, ErrNodeInvalidOwner
 	}
 	mappings, err := f.mapper.RESTMappings(groupKind)
 	if err != nil {
-		return nil, err
+		return ControllerKeyWithAPIVersion{}, false, err
 	}
 	var lastError error
 	for _, mapping := range mappings {
 		groupResource := mapping.Resource.GroupResource()
 		scale, err := f.getScaleForResource(ctx, namespace, groupResource, name)
 		if err == nil {
-			return getOwnerController(scale.OwnerReferences, namespace), nil
+			owner, found := getOwnerControllerValue(scale.OwnerReferences, namespace)
+			return owner, found, nil
 		}
 		lastError = err
 	}
 
 	// nothing found, apparently the resource doesn't support scale (or we lack RBAC)
-	return nil, lastError
+	return ControllerKeyWithAPIVersion{}, false, lastError
+}
+
+func (f *controllerFetcher) FindTopMostWellKnownOrScalableValue(ctx context.Context, key ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error) {
+	var topMostWellKnownOrScalable ControllerKeyWithAPIVersion
+	hasTopMost := false
+
+	if f.isWellKnownOrScalableValue(ctx, key) {
+		topMostWellKnownOrScalable = key
+		hasTopMost = true
+	}
+
+	firstKey := key
+	var secondKey ControllerKeyWithAPIVersion
+	depth := 0
+	var visited map[ControllerKeyWithAPIVersion]struct{}
+	for {
+		owner, hasOwner, err := f.getParentOfControllerValue(ctx, key)
+		if err != nil {
+			return ControllerKeyWithAPIVersion{}, false, err
+		}
+
+		if !hasOwner {
+			return topMostWellKnownOrScalable, hasTopMost, nil
+		}
+
+		if f.isWellKnownOrScalableValue(ctx, owner) {
+			topMostWellKnownOrScalable = owner
+			hasTopMost = true
+		}
+
+		if visited != nil {
+			if _, alreadyVisited := visited[owner]; alreadyVisited {
+				return ControllerKeyWithAPIVersion{}, false, errors.New("cycle detected in ownership chain")
+			}
+			visited[key] = struct{}{}
+		} else {
+			switch depth {
+			case 0:
+				if owner == firstKey {
+					return ControllerKeyWithAPIVersion{}, false, errors.New("cycle detected in ownership chain")
+				}
+			case 1:
+				if owner == firstKey {
+					return ControllerKeyWithAPIVersion{}, false, errors.New("cycle detected in ownership chain")
+				}
+				secondKey = key
+			default:
+				if owner == firstKey || owner == secondKey {
+					return ControllerKeyWithAPIVersion{}, false, errors.New("cycle detected in ownership chain")
+				}
+				visited = make(map[ControllerKeyWithAPIVersion]struct{}, 4)
+				visited[firstKey] = struct{}{}
+				visited[secondKey] = struct{}{}
+				visited[key] = struct{}{}
+			}
+		}
+		depth++
+
+		key = owner
+	}
 }
 
 func (f *controllerFetcher) FindTopMostWellKnownOrScalable(ctx context.Context, key *ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
 	if key == nil {
 		return nil, nil
 	}
-
-	var topMostWellKnownOrScalable *ControllerKeyWithAPIVersion
-
-	wellKnownOrScalable := f.isWellKnownOrScalable(ctx, key)
-	if wellKnownOrScalable {
-		topMostWellKnownOrScalable = key
+	top, found, err := f.FindTopMostWellKnownOrScalableValue(ctx, *key)
+	if err != nil || !found {
+		return nil, err
 	}
-
-	visited := make(map[ControllerKeyWithAPIVersion]bool)
-	visited[*key] = true
-	for {
-		owner, err := f.getParentOfController(ctx, *key)
-		if err != nil {
-			return nil, err
-		}
-
-		if owner == nil {
-			return topMostWellKnownOrScalable, nil
-		}
-
-		wellKnownOrScalable = f.isWellKnownOrScalable(ctx, owner)
-		if wellKnownOrScalable {
-			topMostWellKnownOrScalable = owner
-		}
-
-		_, alreadyVisited := visited[*owner]
-		if alreadyVisited {
-			return nil, errors.New("cycle detected in ownership chain")
-		}
-		visited[*key] = true
-
-		key = owner
+	if top == *key {
+		return key, nil
 	}
+	return &top, nil
 }

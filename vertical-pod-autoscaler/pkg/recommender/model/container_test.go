@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
@@ -65,10 +67,7 @@ func newContainerTest() ContainerTest {
 		OOMMinBumpUp:                      1.048576e+08,                                              // Default value (100Mi), can be adjusted as needed
 		MemoryAggregationIntervalDuration: GetAggregationsConfig().MemoryAggregationIntervalDuration, // Default value, can be adjusted as needed
 	}
-	container := &ContainerState{
-		Request:    TestRequest,
-		aggregator: aggregateContainerState,
-	}
+	container := NewContainerState(TestRequest, aggregateContainerState)
 	return ContainerTest{
 		mockCPUHistogram:        mockCPUHistogram,
 		mockMemoryHistogram:     mockMemoryHistogram,
@@ -373,4 +372,89 @@ func TestMemorySamplesWithCustomAggregationIntervalCount(t *testing.T) {
 
 	test.mockCPUHistogram.AssertExpectations(t)
 	test.mockMemoryHistogram.AssertExpectations(t)
+}
+
+func TestAddContainerMetricsFusedParity(t *testing.T) {
+	cFused := NewClusterState(time.Hour)
+	cLegacy := NewClusterState(time.Hour)
+
+	podID := PodID{Namespace: "ns-1", PodName: "pod-1"}
+	podLabels := labels.Set{"app": "web"}
+	for _, cs := range []*clusterState{cFused, cLegacy} {
+		cs.AddOrUpdatePod(podID, podLabels, corev1.PodRunning)
+		assert.NoError(t, cs.AddOrUpdateContainer(ContainerID{PodID: podID, ContainerName: "c1"}, TestRequest))
+		assert.NoError(t, cs.AddOrUpdateContainer(ContainerID{PodID: podID, ContainerName: "c2"}, TestRequest))
+		assert.NoError(t, cs.SetInitContainers(podID, []string{"init-c"}))
+	}
+
+	interval := GetAggregationsConfig().MemoryAggregationIntervalDuration
+	timestamps := []time.Time{
+		testTimestamp,
+		testTimestamp.Add(interval / 2),
+		testTimestamp.Add(interval),
+	}
+
+	for i, ts := range timestamps {
+		usage1 := Resources{
+			ResourceCPU:    ResourceAmount(1000 + i*500),
+			ResourceMemory: ResourceAmount((100 + i*50) * mb),
+		}
+		usage2 := Resources{
+			ResourceCPU:    ResourceAmount(2000 + i*250),
+			ResourceMemory: ResourceAmount((200 - i*10) * mb),
+		}
+
+		// Fused path with cachedPod reuse across containers of the same pod.
+		var cachedPod *PodState
+		var added, dropped int
+		cachedPod, added, dropped = cFused.AddContainerMetrics(ContainerID{PodID: podID, ContainerName: "c1"}, ts, usage1, false, cachedPod)
+		assert.NotNil(t, cachedPod)
+		assert.Equal(t, 2, added)
+		assert.Equal(t, 0, dropped)
+
+		cachedPod, added, dropped = cFused.AddContainerMetrics(ContainerID{PodID: podID, ContainerName: "c2"}, ts, usage2, false, cachedPod)
+		assert.Equal(t, 2, added)
+		assert.Equal(t, 0, dropped)
+
+		// Init container skipped and counted as dropped.
+		cachedPod, added, dropped = cFused.AddContainerMetrics(ContainerID{PodID: podID, ContainerName: "init-c"}, ts, usage1, false, cachedPod)
+		assert.Equal(t, 0, added)
+		assert.Equal(t, 2, dropped)
+
+		// Missing pod in memorySaveMode silently skipped.
+		_, added, dropped = cFused.AddContainerMetrics(ContainerID{PodID: PodID{Namespace: "ns-1", PodName: "missing"}, ContainerName: "c1"}, ts, usage1, true, cachedPod)
+		assert.Equal(t, 0, added)
+		assert.Equal(t, 0, dropped)
+
+		// Legacy path.
+		for _, pair := range []struct {
+			name  string
+			usage Resources
+		}{{"c1", usage1}, {"c2", usage2}} {
+			for res, amt := range pair.usage {
+				assert.NoError(t, cLegacy.AddSample(&ContainerUsageSampleWithKey{
+					Container:            ContainerID{PodID: podID, ContainerName: pair.name},
+					ContainerUsageSample: ContainerUsageSample{MeasureStart: ts, Resource: res, Usage: amt},
+				}))
+			}
+		}
+	}
+
+	// Verify bit-identical histograms and container state between fused and legacy paths.
+	for _, name := range []string{"c1", "c2"} {
+		id := ContainerID{PodID: podID, ContainerName: name}
+		got := cFused.GetContainer(id)
+		want := cLegacy.GetContainer(id)
+		assert.Equal(t, want.LastCPUSampleStart(), got.LastCPUSampleStart())
+		assert.Equal(t, want.WindowEnd(), got.WindowEnd())
+		assert.Equal(t, want.GetMaxMemoryPeak(), got.GetMaxMemoryPeak())
+
+		gotAgg := got.resolveConcreteAggregator()
+		wantAgg := want.resolveConcreteAggregator()
+		assert.Equal(t, wantAgg.TotalSamplesCount, gotAgg.TotalSamplesCount)
+		assert.Equal(t, wantAgg.FirstSampleStart, gotAgg.FirstSampleStart)
+		assert.Equal(t, wantAgg.LastSampleStart, gotAgg.LastSampleStart)
+		assert.True(t, wantAgg.AggregateCPUUsage.Equals(gotAgg.AggregateCPUUsage))
+		assert.True(t, wantAgg.AggregateMemoryPeaks.Equals(gotAgg.AggregateMemoryPeaks))
+	}
 }
