@@ -236,6 +236,14 @@
       "matchManagers": ["gomod"],
       "matchPackageNames": ["!golang.org/x/**"],
       "separateMinorPatch": true
+    },
+    {
+      "description": "Release branches: separateMinorPatch (above) puts patch updates in a separate '-patch-' branch/PR, apart from the golang.org/x/* minor updates. Compute the branch name from the group name alone so everything lands in one PR per group. Kubernetes modules keep their own PR.",
+      "matchBaseBranches": ["/^vpa-release-/"],
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["!k8s.io/**"],
+      "matchUpdateTypes": ["patch"],
+      "group": { "branchTopic": "{{{replace ' ' '-' groupName}}}" }
     }
   ]
 }
