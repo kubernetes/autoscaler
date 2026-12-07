@@ -23,9 +23,9 @@ import (
 	"sync"
 	"time"
 
-	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
@@ -304,17 +304,25 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 	}
 
 	vpa, vpaExists := cluster.vpas[vpaID]
+	targetChanged := false
+	if vpaExists && vpa.TargetRef != nil {
+		oldRef, newRef := vpa.TargetRef, apiObject.Spec.TargetRef
+		// The API version can change without the target changing.
+		targetChanged = newRef == nil || oldRef.Name != newRef.Name ||
+			schema.FromAPIVersionAndKind(oldRef.APIVersion, oldRef.Kind).GroupKind() !=
+				schema.FromAPIVersionAndKind(newRef.APIVersion, newRef.Kind).GroupKind()
+	}
 	var preservedInitialState ContainerNameToAggregateStateMap
-	if vpaExists && targetRefChanged(vpa.TargetRef, apiObject.Spec.TargetRef) {
+	if targetChanged {
 		// A new target has different pods, so drop the old selector and history.
 		if err := cluster.DeleteVpa(vpaID); err != nil {
 			return err
 		}
 		vpaExists = false
 		vpa = nil
-	} else if vpaExists && selectorsDiffer(vpa.PodSelector, selector) {
+	} else if vpaExists && vpa.PodSelector.String() != selector.String() {
 		// A target resolution failure gives labels.Nothing(), so keep the previous selector.
-		if isEmptySelector(selector) && !isEmptySelector(vpa.PodSelector) {
+		if selector.String() == "" {
 			selector = vpa.PodSelector
 		} else {
 			// Keep the history loaded from checkpoints when recreating the VPA.
@@ -346,29 +354,6 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 	vpa.SetAPIVersion(apiObject.GetObjectKind().GroupVersionKind().Version)
 	vpa.Generation = apiObject.Generation
 	return nil
-}
-
-// isEmptySelector reports whether s is labels.Nothing(), which getSelector
-// returns when the target can't be resolved. Everything() also stringifies
-// to "", so Empty() tells them apart.
-func isEmptySelector(s labels.Selector) bool {
-	return s == nil || (s.String() == "" && !s.Empty())
-}
-
-// selectorsDiffer compares selectors by String(), but also tells Nothing()
-// and Everything() apart.
-func selectorsDiffer(a, b labels.Selector) bool {
-	aEmpty, bEmpty := isEmptySelector(a), isEmptySelector(b)
-	if aEmpty || bEmpty {
-		return aEmpty != bEmpty
-	}
-	return a.String() != b.String()
-}
-
-// targetRefChanged reports whether a VPA that already had a target now
-// points at a different one.
-func targetRefChanged(old, updated *autoscalingv1.CrossVersionObjectReference) bool {
-	return old != nil && (updated == nil || *old != *updated)
 }
 
 // DeleteVpa removes a VPA with the given ID from the clusterState.
