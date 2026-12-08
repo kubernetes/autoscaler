@@ -47,7 +47,7 @@ const (
 	CPUStartupBoost featuregate.Feature = "CPUStartupBoost"
 
 	// alpha: v1.9.0
-	// components: admission-controller, recommender, updater
+	// components: recommender
 
 	// ExtraNodeAllocatableResources makes VPA take the extra node allocatable
 	// resources of a pod into account (pod.status.extraNodeAllocatableResources,
