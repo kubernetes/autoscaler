@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -68,6 +69,7 @@ const (
 
 	disabledTaint           = "DisabledForAutoscalingTest"
 	criticalAddonsOnlyTaint = "CriticalAddonsOnly"
+	toBeDeletedTaint        = "ToBeDeletedByClusterAutoscaler"
 
 	caNoScaleUpStatus      = "NoActivity"
 	caOngoingScaleUpStatus = "InProgress"
@@ -124,11 +126,11 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			gomega.Expect(nodes.Items).ToNot(gomega.BeEmpty(), "Initial cluster must have at least one schedulable node")
 			nodeCountSet = true
 			ginkgo.By(fmt.Sprintf("Captured initial cluster size: %v", nodeCount))
-		} else {
-			ginkgo.By(fmt.Sprintf("Waiting for initial cluster size to be stable at %v ready schedulable nodes", nodeCount))
-			nodes, err = waitForStableReadySchedulableNodeCount(ctx, c, nodeCount, scaleDownTimeout)
-			framework.ExpectNoError(err)
 		}
+
+		ginkgo.By(fmt.Sprintf("Waiting for initial cluster size to be stable at %v ready schedulable nodes", nodeCount))
+		nodes, err = waitForStableReadySchedulableNodeCount(ctx, c, nodeCount, scaleDownTimeout)
+		framework.ExpectNoError(err)
 
 		gomega.Expect(nodes.Items).To(gomega.HaveLen(nodeCount), "Cluster size should match the initial baseline size (test isolation failure)")
 		ginkgo.By(fmt.Sprintf("Initial number of schedulable nodes: %v", nodeCount))
@@ -158,12 +160,17 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			break
 		}
 		klog.Infof("Made nodes schedulable again in %v", time.Since(s).String())
+
+		ginkgo.By("Waiting for node deletions to finish and the initial cluster size to stabilize")
+		_, err = waitForStableReadySchedulableNodeCount(ctx, c, nodeCount, scaleDownTimeout)
+		framework.ExpectNoError(err)
 	}
 
 	f.Context("Standard Autoscaling", func() {
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("shouldn't increase cluster size if pending pod is too large", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -457,6 +464,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			}
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("should scale up when pods request DRA resources", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -670,20 +678,39 @@ func WaitForClusterSizeFuncWithUnready(ctx context.Context, c clientset.Interfac
 }
 
 func waitForStableReadySchedulableNodeCount(ctx context.Context, c clientset.Interface, expected int, timeout time.Duration) (*v1.NodeList, error) {
+	logger := klog.FromContext(ctx)
 	var nodes *v1.NodeList
 	var stableSince time.Time
 
 	err := wait.PollUntilContextTimeout(ctx, nodeCountPollInterval, timeout, true, func(ctx context.Context) (bool, error) {
-		currentNodes, err := e2enode.GetReadySchedulableNodes(ctx, c)
+		currentNodes, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		if err != nil {
 			stableSince = time.Time{}
-			klog.Warningf("Failed to list ready schedulable nodes: %v", err)
+			klog.Warningf("Failed to list nodes while waiting for a stable cluster size: %v", err)
 			return false, nil
 		}
 
+		// Cordoned nodes leave the schedulable count before deletion finishes.
+		// Restarting CA would uncordon them and change the next test's baseline.
+		for _, node := range currentNodes.Items {
+			deleting := node.DeletionTimestamp != nil
+			for _, taint := range node.Spec.Taints {
+				deleting = deleting || taint.Key == toBeDeletedTaint
+			}
+			if deleting {
+				stableSince = time.Time{}
+				klog.Infof("Waiting for node %s to finish deletion", node.Name)
+				return false, nil
+			}
+		}
+
+		e2enode.Filter(currentNodes, func(node v1.Node) bool {
+			return e2enode.IsNodeSchedulable(logger, &node) && !isNodeTainted(&node)
+		})
+
 		nodes = currentNodes
 		current := len(currentNodes.Items)
-		if current != expected {
+		if current == 0 || current != expected {
 			stableSince = time.Time{}
 			klog.Infof("Waiting for %d ready schedulable nodes, current size %d", expected, current)
 			return false, nil
@@ -702,7 +729,7 @@ func waitForStableReadySchedulableNodeCount(ctx context.Context, c clientset.Int
 		return false, nil
 	})
 	if err != nil {
-		return nodes, fmt.Errorf("timeout waiting %v for %d stable ready schedulable nodes", timeout, expected)
+		return nodes, fmt.Errorf("waiting up to %v for %d stable ready schedulable nodes with no pending deletions: %w", timeout, expected, err)
 	}
 	return nodes, nil
 }
@@ -1010,6 +1037,29 @@ func increaseClusterSize(ctx context.Context, f *framework.Framework, c clientse
 	return increaseClusterSizeWithTimeout(ctx, f, c, targetNodeCount, scaleUpTimeout)
 }
 
+// dumpClusterAutoscalerStateOnFailure logs CA state to help debug test failures.
+func dumpClusterAutoscalerStateOnFailure(ctx context.Context, c clientset.Interface) {
+	if !ginkgo.CurrentSpecReport().Failed() {
+		return
+	}
+	configMap, err := c.CoreV1().ConfigMaps("kube-system").Get(ctx, "cluster-autoscaler-status", metav1.GetOptions{})
+	if err != nil {
+		klog.Infof("Failed to get cluster-autoscaler-status ConfigMap: %v", err)
+	} else {
+		klog.Infof("cluster-autoscaler-status:\n%s", configMap.Data["status"])
+	}
+	events, err := c.CoreV1().Events("kube-system").List(ctx, metav1.ListOptions{
+		FieldSelector: "involvedObject.name=cluster-autoscaler-status",
+	})
+	if err != nil {
+		klog.Infof("Failed to list Cluster Autoscaler events: %v", err)
+		return
+	}
+	for _, e := range events.Items {
+		klog.Infof("Cluster Autoscaler event at %v: %s %s (x%d): %s", e.LastTimestamp, e.Type, e.Reason, e.Count, e.Message)
+	}
+}
+
 type scaleUpStatus struct {
 	status    string
 	ready     int
@@ -1137,9 +1187,22 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 		{label: "event-exporter", minAvailable: 0},
 		{label: "cloud-controller-manager", minAvailable: 0},
 	}
+	existingPdbs, err := f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
 	for _, pdbData := range pdbsToAdd {
-		ginkgo.By(fmt.Sprintf("Create PodDisruptionBudget for %v", pdbData.label))
 		labelMap := map[string]string{"k8s-app": pdbData.label}
+		// Eviction fails for pods covered by more than one PDB, so keep a PDB the cluster already provides (e.g. AKS coredns-pdb).
+		existingPdbName, err := existingPdbCoveringPods(ctx, f.ClientSet, "kube-system", existingPdbs.Items, labelMap)
+		if err != nil {
+			return err
+		}
+		if existingPdbName != "" {
+			ginkgo.By(fmt.Sprintf("Skip PodDisruptionBudget for %v, pods are already covered by %v", pdbData.label, existingPdbName))
+			continue
+		}
+		ginkgo.By(fmt.Sprintf("Create PodDisruptionBudget for %v", pdbData.label))
 		pdbName := fmt.Sprintf("test-pdb-for-%v", pdbData.label)
 		minAvailable := intstr.FromInt32(int32(pdbData.minAvailable))
 		pdb := &policyv1.PodDisruptionBudget{
@@ -1152,7 +1215,7 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 				MinAvailable: &minAvailable,
 			},
 		}
-		_, err := f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").Create(ctx, pdb, metav1.CreateOptions{})
+		_, err = f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").Create(ctx, pdb, metav1.CreateOptions{})
 		newPdbs = append(newPdbs, pdbName)
 
 		if err != nil {
@@ -1160,6 +1223,31 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 		}
 	}
 	return nil
+}
+
+// existingPdbCoveringPods returns the name of a PodDisruptionBudget in pdbs that selects
+// any pod in namespace with podLabels, or "" if there is none. A PDB only selects pods in
+// its own namespace, so pdbs should come from namespace.
+func existingPdbCoveringPods(ctx context.Context, c clientset.Interface, namespace string, pdbs []policyv1.PodDisruptionBudget, podLabels map[string]string) (string, error) {
+	if len(pdbs) == 0 {
+		return "", nil
+	}
+	pods, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(podLabels).String()})
+	if err != nil {
+		return "", err
+	}
+	for _, pdb := range pdbs {
+		selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+		if err != nil {
+			continue
+		}
+		for _, pod := range pods.Items {
+			if selector.Matches(labels.Set(pod.Labels)) {
+				return pdb.Name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func createPriorityClasses(ctx context.Context, f *framework.Framework) {
