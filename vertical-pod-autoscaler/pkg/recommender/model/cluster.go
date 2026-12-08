@@ -51,6 +51,7 @@ type ClusterState interface {
 	GetContainer(containerID ContainerID) *ContainerState
 	DeletePod(podID PodID)
 	AddOrUpdateContainer(containerID ContainerID, request Resources) error
+	ComputeExtraNodeAllocatable()
 	AddSample(sample *ContainerUsageSampleWithKey) error
 	RecordOOM(containerID ContainerID, timestamp time.Time, requestedMemory ResourceAmount) error
 	AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAutoscaler, selector labels.Selector) error
@@ -257,6 +258,27 @@ func (cluster *clusterState) AddOrUpdateContainer(containerID ContainerID, reque
 		container.Request = request
 	}
 	return nil
+}
+
+// ComputeExtraNodeAllocatable sets MinExtraNodeAllocatable of every
+// aggregation from its running containers. Pods that are not running may not
+// have their extra resources yet or no longer use them. It starts from scratch,
+// because the smallest amount goes up when the container that had it is gone.
+func (cluster *clusterState) ComputeExtraNodeAllocatable() {
+	for _, aggregation := range cluster.aggregateStateMap {
+		aggregation.MinExtraNodeAllocatable = nil
+	}
+	for _, pod := range cluster.pods {
+		if pod.Phase != corev1.PodRunning {
+			continue
+		}
+		for containerName, container := range pod.Containers {
+			aggregation, found := cluster.aggregateStateMap[cluster.MakeAggregateStateKey(pod, containerName)]
+			if found {
+				aggregation.updateMinExtraNodeAllocatable(container.ExtraNodeAllocatable)
+			}
+		}
+	}
 }
 
 // AddSample adds a new usage sample to the proper container in the clusterState
