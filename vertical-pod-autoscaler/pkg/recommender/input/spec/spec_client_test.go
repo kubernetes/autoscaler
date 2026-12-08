@@ -20,6 +20,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
 
 func TestGetPodSpecsReturnsNoResults(t *testing.T) {
@@ -48,5 +54,40 @@ func TestGetPodSpecsReturnsSpecs(t *testing.T) {
 	assert.Equal(t, len(tc.podSpecs), len(podSpecs), "SpecClient returned different number of results then expected")
 	for _, podSpec := range podSpecs {
 		assert.Contains(t, tc.podSpecs, podSpec, "One of returned BasicPodSpec is different than expected")
+	}
+}
+
+func TestBasicPodSpecExtraNodeAllocatableResources(t *testing.T) {
+	extraResources := test.Resources("4", "8Gi")
+	pod := test.Pod().WithName("pod").
+		AddContainer(test.Container().WithName("app").Get()).
+		AddContainer(test.Container().WithName("plain").Get()).
+		WithExtraNodeAllocatableResources([]corev1.ExtraNodeAllocatableResource{
+			{Requests: extraResources, Limits: extraResources},
+			{ContainerName: "app", Limits: extraResources},
+		}).Get()
+	testCases := []struct {
+		name        string
+		gateEnabled bool
+		wantApp     model.Resources
+	}{
+		{
+			name:        "feature gate enabled",
+			gateEnabled: true,
+			wantApp:     model.Resources{model.ResourceCPU: 4000, model.ResourceMemory: 8 * 1024 * 1024 * 1024},
+		},
+		{
+			name: "feature gate disabled",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.ExtraNodeAllocatableResources, tc.gateEnabled)
+
+			podSpec := newBasicPodSpec(pod)
+
+			assert.Equal(t, tc.wantApp, podSpec.Containers[0].ExtraNodeAllocatable)
+			assert.Nil(t, podSpec.Containers[1].ExtraNodeAllocatable)
+		})
 	}
 }
