@@ -272,7 +272,7 @@ func TestGetMemorySamples(t *testing.T) {
 func TestGetNamespacedMemorySamples(t *testing.T) {
 	mockClient := mockPrometheusAPI{}
 	promConfig := getDefaultPrometheusHistoryProviderConfigForTest()
-	promConfig.Namespace = "kube-system"
+	promConfig.Namespaces = []string{"kube-system"}
 	historyProvider := prometheusHistoryProvider{
 		config:           promConfig,
 		prometheusClient: &mockClient,
@@ -421,4 +421,21 @@ func TestPrometheusAuth(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, capturedRequest.Header.Get("Authorization"), "Basic cHJvbV91c2VyOnByb21fcGFzc3dvcmQ=") // "prom_user:prom_password"
 	})
+}
+
+func TestNamespaceMatcher(t *testing.T) {
+	tests := []struct {
+		name       string
+		namespaces []string
+		expected   string
+	}{
+		{name: "all namespaces", namespaces: []string{""}, expected: ""},
+		{name: "one namespace", namespaces: []string{"kube-system"}, expected: `, namespace="kube-system"`},
+		{name: "several namespaces", namespaces: []string{"a", "b"}, expected: `, namespace=~"a|b"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, namespaceMatcher("namespace", tc.namespaces))
+		})
+	}
 }

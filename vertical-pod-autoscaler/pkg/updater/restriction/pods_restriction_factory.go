@@ -25,7 +25,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/informers"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -33,6 +32,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/resource/pod/patch"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/updater/utils"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
 
@@ -63,7 +63,7 @@ type PodsRestrictionFactory interface {
 // PodsRestrictionFactoryImpl is the implementation of the PodsRestrictionFactory interface.
 type PodsRestrictionFactoryImpl struct {
 	client                      kube_client.Interface
-	informerFactory             informers.SharedInformerFactory
+	informerFactory             *multinamespace.Factories
 	minReplicas                 int
 	evictionToleranceFraction   float64
 	clock                       clock.Clock
@@ -73,7 +73,7 @@ type PodsRestrictionFactoryImpl struct {
 }
 
 // NewPodsRestrictionFactory creates a new PodsRestrictionFactory.
-func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory informers.SharedInformerFactory, minReplicas int, evictionToleranceFraction float64, patchCalculators []patch.Calculator, inPlaceSkipDisruptionBudget bool) PodsRestrictionFactory {
+func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory *multinamespace.Factories, minReplicas int, evictionToleranceFraction float64, patchCalculators []patch.Calculator, inPlaceSkipDisruptionBudget bool) PodsRestrictionFactory {
 	return &PodsRestrictionFactoryImpl{
 		client:                      client,
 		informerFactory:             informerFactory,
@@ -89,7 +89,7 @@ func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory inf
 func (f *PodsRestrictionFactoryImpl) getReplicaCount(creator podReplicaCreator) (int, error) {
 	switch creator.Kind {
 	case replicationController:
-		rcObj, exists, err := f.informerFactory.Core().V1().ReplicationControllers().Informer().GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
+		rcObj, exists, err := f.informerFactory.Informer(multinamespace.ReplicationControllers).GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
 		if err != nil {
 			return 0, fmt.Errorf("replication controller %s/%s is not available, err: %v", creator.Namespace, creator.Name, err)
 		}
@@ -105,7 +105,7 @@ func (f *PodsRestrictionFactoryImpl) getReplicaCount(creator podReplicaCreator) 
 		}
 		return int(*rc.Spec.Replicas), nil
 	case replicaSet:
-		rsObj, exists, err := f.informerFactory.Apps().V1().ReplicaSets().Informer().GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
+		rsObj, exists, err := f.informerFactory.Informer(multinamespace.ReplicaSets).GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
 		if err != nil {
 			return 0, fmt.Errorf("replica set %s/%s is not available, err: %v", creator.Namespace, creator.Name, err)
 		}
@@ -121,7 +121,7 @@ func (f *PodsRestrictionFactoryImpl) getReplicaCount(creator podReplicaCreator) 
 		}
 		return int(*rs.Spec.Replicas), nil
 	case statefulSet:
-		ssObj, exists, err := f.informerFactory.Apps().V1().StatefulSets().Informer().GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
+		ssObj, exists, err := f.informerFactory.Informer(multinamespace.StatefulSets).GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
 		if err != nil {
 			return 0, fmt.Errorf("stateful set %s/%s is not available, err: %v", creator.Namespace, creator.Name, err)
 		}
@@ -137,7 +137,7 @@ func (f *PodsRestrictionFactoryImpl) getReplicaCount(creator podReplicaCreator) 
 		}
 		return int(*ss.Spec.Replicas), nil
 	case daemonSet:
-		dsObj, exists, err := f.informerFactory.Apps().V1().DaemonSets().Informer().GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
+		dsObj, exists, err := f.informerFactory.Informer(multinamespace.DaemonSets).GetStore().GetByKey(creator.Namespace + "/" + creator.Name)
 		if err != nil {
 			return 0, fmt.Errorf("daemon set %s/%s is not available, err: %v", creator.Namespace, creator.Name, err)
 		}
