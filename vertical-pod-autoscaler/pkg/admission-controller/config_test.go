@@ -128,6 +128,21 @@ func TestSelfRegistrationWithSelectedNamespaces(t *testing.T) {
 	assert.Equal(t, matchExpression.Values, []string{selectedNamespace}, "expected namespace selector match expression to be equal")
 }
 
+func TestSelfRegistrationWithMultipleSelectedNamespaces(t *testing.T) {
+	cfg := config.DefaultAdmissionControllerConfig()
+	cfg.CommonFlags.VpaObjectNamespace = "ns-a,ns-b"
+
+	webhookConfig := registerWebhook(t, cfg)
+	webhook := webhookConfig.Webhooks[0]
+
+	assert.Len(t, webhook.NamespaceSelector.MatchExpressions, 1, "expected one match expression")
+
+	matchExpression := webhook.NamespaceSelector.MatchExpressions[0]
+	assert.Equal(t, "kubernetes.io/metadata.name", matchExpression.Key, "expected namespace name label key")
+	assert.Equal(t, metav1.LabelSelectorOpIn, matchExpression.Operator, "expected namespace operator to be OpIn")
+	assert.Equal(t, []string{"ns-a", "ns-b"}, matchExpression.Values, "expected every namespace in the selector")
+}
+
 func TestSelfRegistrationWithFailurePolicy(t *testing.T) {
 	cfg := config.DefaultAdmissionControllerConfig()
 	cfg.WebhookFailurePolicy = true
