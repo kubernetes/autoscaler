@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -40,6 +41,7 @@ import (
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/annotations"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/client"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 )
 
 // VpaWithSelector is a pair of VPA and its selector.
@@ -109,73 +111,62 @@ func UpdateVpaStatusIfNeeded(vpaClient vpa_api.VerticalPodAutoscalerInterface, v
 	return nil, nil
 }
 
-// NewVpasLister returns VerticalPodAutoscalerLister configured to fetch all VPA objects from namespace,
-// set namespace to k8sapiv1.NamespaceAll to select all namespaces.
+// NewVpasLister returns VerticalPodAutoscalerLister configured to fetch all VPA objects from namespaces,
+// set namespaces to []string{k8sapiv1.NamespaceAll} to select all namespaces.
 // The method blocks until vpaLister is initially populated.
-func NewVpasLister(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespace string) vpa_lister.VerticalPodAutoscalerLister {
-	lister, _ := NewVpasListerWithIndexer(vpaClient, stopChannel, namespace)
+func NewVpasLister(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespaces []string) vpa_lister.VerticalPodAutoscalerLister {
+	lister, _ := NewVpasListerWithIndexer(vpaClient, stopChannel, namespaces)
 	return lister
 }
 
 // NewVpasListerWithIndexer is like NewVpasLister but also returns the underlying indexer,
 // which additionally indexes VPA objects by targetRef (see TargetRefIndex).
-func NewVpasListerWithIndexer(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespace string) (vpa_lister.VerticalPodAutoscalerLister, cache.Indexer) {
-	vpaListWatch := cache.NewListWatchFromClient(vpaClient.AutoscalingV1().RESTClient(), "verticalpodautoscalers", namespace, fields.Everything())
-	informerOptions := cache.InformerOptions{
-		ObjectType:    &vpa_types.VerticalPodAutoscaler{},
-		ListerWatcher: vpaListWatch,
-		Handler:       &cache.ResourceEventHandlerFuncs{},
-		ResyncPeriod:  1 * time.Hour,
-		Indexers:      VPAIndexers(),
-		Transform:     client.StripManagedFields,
-	}
-
-	store, controller := cache.NewInformerWithOptions(informerOptions)
-	indexer, ok := store.(cache.Indexer)
-	if !ok {
-		klog.ErrorS(nil, "Expected Indexer, but got a Store that does not implement Indexer")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	}
-	vpaLister := vpa_lister.NewVerticalPodAutoscalerLister(indexer)
-	go controller.Run(stopChannel)
-	if !cache.WaitForCacheSync(stopChannel, controller.HasSynced) {
-		klog.ErrorS(nil, "Failed to sync VPA cache during initialization")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	} else {
-		klog.InfoS("Initial VPA synced successfully")
-	}
-	return vpaLister, indexer
+func NewVpasListerWithIndexer(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespaces []string) (vpa_lister.VerticalPodAutoscalerLister, cache.Indexer) {
+	indexer := newSyncedIndexer(vpaClient, stopChannel, namespaces, "verticalpodautoscalers", &vpa_types.VerticalPodAutoscaler{}, VPAIndexers(), "VPA")
+	return vpa_lister.NewVerticalPodAutoscalerLister(indexer), indexer
 }
 
-// NewVpaCheckpointLister returns VerticalPodAutoscalerCheckpointLister configured to fetch all VPACheckpoint objects from namespace,
-// set namespace to k8sapiv1.NamespaceAll to select all namespaces.
+// NewVpaCheckpointLister returns VerticalPodAutoscalerCheckpointLister configured to fetch all VPACheckpoint objects from namespaces,
+// set namespaces to []string{k8sapiv1.NamespaceAll} to select all namespaces.
 // The method blocks until vpaCheckpointLister is initially populated.
-func NewVpaCheckpointLister(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespace string) vpa_lister.VerticalPodAutoscalerCheckpointLister {
-	vpaListWatch := cache.NewListWatchFromClient(vpaClient.AutoscalingV1().RESTClient(), "verticalpodautoscalercheckpoints", namespace, fields.Everything())
-	informerOptions := cache.InformerOptions{
-		ObjectType:    &vpa_types.VerticalPodAutoscalerCheckpoint{},
-		ListerWatcher: vpaListWatch,
-		Handler:       &cache.ResourceEventHandlerFuncs{},
-		ResyncPeriod:  1 * time.Hour,
-		Indexers:      cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
-		Transform:     client.StripManagedFields,
-	}
+func NewVpaCheckpointLister(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespaces []string) vpa_lister.VerticalPodAutoscalerCheckpointLister {
+	indexer := newSyncedIndexer(vpaClient, stopChannel, namespaces, "verticalpodautoscalercheckpoints", &vpa_types.VerticalPodAutoscalerCheckpoint{},
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, "VPA checkpoint")
+	return vpa_lister.NewVerticalPodAutoscalerCheckpointLister(indexer)
+}
 
-	store, controller := cache.NewInformerWithOptions(informerOptions)
-	indexer, ok := store.(cache.Indexer)
-	if !ok {
-		klog.ErrorS(nil, "Expected Indexer, but got a Store that does not implement Indexer")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+// newSyncedIndexer starts one informer per namespace for the given VPA API resource, waits for
+// each to sync, and returns their indexers combined. It exits the process if a cache fails to sync.
+// All informers start before the first wait, so namespaces sync in parallel.
+func newSyncedIndexer(vpaClient *vpa_clientset.Clientset, stopChannel <-chan struct{}, namespaces []string, resource string, objType runtime.Object, indexers cache.Indexers, name string) cache.Indexer {
+	byNamespace := make(map[string]cache.Indexer, len(namespaces))
+	controllers := make([]cache.Controller, 0, len(namespaces))
+	for _, namespace := range namespaces {
+		store, controller := cache.NewInformerWithOptions(cache.InformerOptions{
+			ObjectType:    objType,
+			ListerWatcher: cache.NewListWatchFromClient(vpaClient.AutoscalingV1().RESTClient(), resource, namespace, fields.Everything()),
+			Handler:       &cache.ResourceEventHandlerFuncs{},
+			ResyncPeriod:  1 * time.Hour,
+			Indexers:      indexers,
+			Transform:     client.StripManagedFields,
+		})
+		indexer, ok := store.(cache.Indexer)
+		if !ok {
+			klog.ErrorS(nil, "Expected Indexer, but got a Store that does not implement Indexer")
+			klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+		}
+		go controller.Run(stopChannel)
+		byNamespace[namespace] = indexer
+		controllers = append(controllers, controller)
 	}
-	vpaCheckpointLister := vpa_lister.NewVerticalPodAutoscalerCheckpointLister(indexer)
-	go controller.Run(stopChannel)
-	if !cache.WaitForCacheSync(stopChannel, controller.HasSynced) {
-		klog.ErrorS(nil, "Failed to sync VPA checkpoint cache during initialization")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	} else {
-		klog.InfoS("Initial VPA checkpoint synced successfully")
+	for _, controller := range controllers {
+		if !cache.WaitForCacheSync(stopChannel, controller.HasSynced) {
+			klog.ErrorS(nil, "Failed to sync "+name+" cache during initialization")
+			klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+		}
+		klog.InfoS("Initial " + name + " synced successfully")
 	}
-	return vpaCheckpointLister
+	return multinamespace.NewIndexer(byNamespace)
 }
 
 // PodLabelsMatchVPA returns true iff the vpaWithSelector matches the pod labels.

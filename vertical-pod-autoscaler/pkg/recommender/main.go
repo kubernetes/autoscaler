@@ -42,6 +42,7 @@ import (
 	metrics_quality "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/quality"
 	metrics_recommender "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/recommender"
 	metrics_resources "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/resources"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/server"
 )
 
@@ -141,8 +142,7 @@ func run(ctx context.Context, healthCheck *metrics.HealthCheck, config *recommen
 	kubeConfig := common.CreateKubeConfigOrDie(config.CommonFlags.KubeConfig, float32(config.CommonFlags.KubeApiQps), int(config.CommonFlags.KubeApiBurst))
 	kubeClient := kube_client.NewForConfigOrDie(kubeConfig)
 	vpaClient := vpa_clientset.NewForConfigOrDie(kubeConfig)
-	factory := informers.NewSharedInformerFactoryWithOptions(kubeClient, defaultResyncPeriod,
-		informers.WithNamespace(config.CommonFlags.VpaObjectNamespace),
+	factory := multinamespace.NewFactories(kubeClient, config.CommonFlags.VpaObjectNamespaces(), defaultResyncPeriod,
 		informers.WithTransform(client.StripManagedFields),
 	)
 

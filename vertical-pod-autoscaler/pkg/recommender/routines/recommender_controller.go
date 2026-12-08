@@ -21,7 +21,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/informers"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -38,6 +37,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target"
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
 
@@ -65,16 +65,17 @@ func NewRecommenderController(
 	kubeConfig *rest.Config,
 	kubeClient kube_client.Interface,
 	vpaClient *vpa_clientset.Clientset,
-	factory informers.SharedInformerFactory,
+	factory *multinamespace.Factories,
 	config *recommender_config.RecommenderConfig,
 	healthCheck *metrics.HealthCheck,
 	stopCh <-chan struct{},
 ) (*RecommenderController, error) {
 	commonFlags := config.CommonFlags
+	namespaces := commonFlags.VpaObjectNamespaces()
 
 	clusterState := model.NewClusterState(aggregateContainerStateGCInterval)
 	controllerFetcher := controllerfetcher.NewControllerFetcher(kubeConfig, kubeClient, factory, scaleCacheEntryFreshnessTime, scaleCacheEntryLifetime, scaleCacheEntryJitterFactor, stopCh)
-	podLister, oomObserver := input.NewPodListerAndOOMObserver(ctx, kubeClient, commonFlags.VpaObjectNamespace, stopCh)
+	podLister, oomObserver := input.NewPodListerAndOOMObserver(ctx, kubeClient, namespaces, stopCh)
 
 	model.InitializeAggregationsConfig(model.NewAggregationsConfig(
 		config.MemoryAggregationInterval,
@@ -120,17 +121,17 @@ func NewRecommenderController(
 	clusterStateFeeder := input.ClusterStateFeederFactory{
 		PodLister:           podLister,
 		OOMObserver:         oomObserver,
-		MetricsClient:       input_metrics.NewMetricsClient(source, commonFlags.VpaObjectNamespace, "default-metrics-client"),
+		MetricsClient:       input_metrics.NewMetricsClient(source, namespaces, "default-metrics-client"),
 		VpaCheckpointClient: vpaClient.AutoscalingV1(),
-		VpaLister:           vpa_api_util.NewVpasLister(vpaClient, stopCh, commonFlags.VpaObjectNamespace),
-		VpaCheckpointLister: vpa_api_util.NewVpaCheckpointLister(vpaClient, stopCh, commonFlags.VpaObjectNamespace),
+		VpaLister:           vpa_api_util.NewVpasLister(vpaClient, stopCh, namespaces),
+		VpaCheckpointLister: vpa_api_util.NewVpaCheckpointLister(vpaClient, stopCh, namespaces),
 		ClusterState:        clusterState,
 		SelectorFetcher:     target.NewVpaTargetSelectorFetcher(kubeConfig, kubeClient, factory, stopCh),
 		MemorySaveMode:      config.MemorySaver,
 		ControllerFetcher:   controllerFetcher,
 		RecommenderName:     config.RecommenderName,
 		IgnoredNamespaces:   ignoredNamespaces,
-		VpaObjectNamespace:  commonFlags.VpaObjectNamespace,
+		VpaObjectNamespaces: namespaces,
 	}.Make()
 	controllerFetcher.Start(ctx, scaleCacheLoopPeriod)
 
@@ -244,7 +245,7 @@ func newPrometheusHistoryProviderConfig(config *recommender_config.RecommenderCo
 		CtrPodNameLabel:        config.CtrPodNameLabel,
 		CtrNameLabel:           config.CtrNameLabel,
 		CadvisorMetricsJobName: config.PrometheusJobName,
-		Namespace:              config.CommonFlags.VpaObjectNamespace,
+		Namespaces:             config.CommonFlags.VpaObjectNamespaces(),
 		CPUMetricName:          config.HistoryCPUMetric,
 		MemoryMetricName:       config.HistoryMemoryMetric,
 		Authentication: history.PrometheusCredentials{

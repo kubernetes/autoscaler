@@ -23,8 +23,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/client-go/informers"
 	listersv1 "k8s.io/client-go/listers/core/v1"
+
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 )
 
 // LimitRangeCalculator calculates limit range items that has the same effect as all limit range items present in the cluster.
@@ -50,11 +51,12 @@ type limitsChecker struct {
 }
 
 // NewLimitsRangeCalculator returns a limitsChecker or an error it encountered when attempting to create it.
-func NewLimitsRangeCalculator(f informers.SharedInformerFactory) (*limitsChecker, error) {
+func NewLimitsRangeCalculator(f *multinamespace.Factories) (*limitsChecker, error) {
 	if f == nil {
-		return nil, errors.New("NewLimitsRangeCalculator requires a SharedInformerFactory but got nil")
+		return nil, errors.New("NewLimitsRangeCalculator requires Factories but got nil")
 	}
-	limitRangeLister := f.Core().V1().LimitRanges().Lister()
+	limitRangeInformer := f.Informer(multinamespace.LimitRanges)
+	limitRangeLister := listersv1.NewLimitRangeLister(limitRangeInformer.GetIndexer())
 	return &limitsChecker{limitRangeLister}, nil
 }
 
