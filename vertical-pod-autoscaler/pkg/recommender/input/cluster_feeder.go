@@ -46,6 +46,8 @@ import (
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/client"
 	metrics_recommender "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/recommender"
+	metrics_resources "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/resources"
+	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 )
 
 const (
@@ -54,6 +56,8 @@ const (
 	// DefaultRecommenderName recommender name explicitly (and so implicitly specify that the default recommender should handle them)
 	DefaultRecommenderName = "default"
 )
+
+var nothingSelectorStr = labels.Nothing().String()
 
 // ClusterStateFeeder can update state of clusterState object.
 type ClusterStateFeeder interface {
@@ -99,9 +103,8 @@ type ClusterStateFeederFactory struct {
 
 // Make creates new ClusterStateFeeder with internal data providers, based on kube client.
 func (m ClusterStateFeederFactory) Make() *clusterStateFeeder {
-	return &clusterStateFeeder{
+	f := &clusterStateFeeder{
 		metricsClient:       m.MetricsClient,
-		oomChan:             m.OOMObserver.GetObservedOomsChannel(),
 		vpaCheckpointClient: m.VpaCheckpointClient,
 		vpaCheckpointLister: m.VpaCheckpointLister,
 		vpaLister:           m.VpaLister,
@@ -115,6 +118,12 @@ func (m ClusterStateFeederFactory) Make() *clusterStateFeeder {
 		vpaObjectNamespace:  m.VpaObjectNamespace,
 		podsToDelete:        m.podsToDelete,
 	}
+	if d, ok := m.OOMObserver.(oom.OOMDrainer); ok {
+		f.oomDrainer = d
+	} else if m.OOMObserver != nil {
+		f.oomChan = m.OOMObserver.GetObservedOomsChannel()
+	}
+	return f
 }
 
 // WatchEvictionEventsWithRetries watches new Events with reason=Evicted and passes them to the observer.
@@ -215,6 +224,7 @@ type clusterStateFeeder struct {
 	specClient          spec.SpecClient
 	metricsClient       metrics.MetricsClient
 	oomChan             <-chan oom.OomInfo
+	oomDrainer          oom.OOMDrainer
 	vpaCheckpointClient vpa_api.VerticalPodAutoscalerCheckpointsGetter
 	vpaCheckpointLister vpa_lister.VerticalPodAutoscalerCheckpointLister
 	vpaLister           vpa_lister.VerticalPodAutoscalerLister
@@ -226,6 +236,7 @@ type clusterStateFeeder struct {
 	ignoredNamespaces   []string
 	vpaObjectNamespace  string
 	podsToDelete        []model.PodID
+	vpaKeysScratch      map[model.VpaID]struct{}
 }
 
 func (feeder *clusterStateFeeder) InitFromHistoryProvider(historyProvider history.HistoryProvider) {
@@ -270,14 +281,20 @@ func (feeder *clusterStateFeeder) InitFromCheckpoints(ctx context.Context) {
 	klog.V(3).InfoS("Fetching VPA checkpoints", "count", len(checkpointList))
 
 	vpas := feeder.clusterState.VPAs()
+	v3Enabled := klog.V(3).Enabled()
+	v4Enabled := klog.V(4).Enabled()
 	for _, checkpoint := range checkpointList {
 		vpaID := model.VpaID{Namespace: checkpoint.Namespace, VpaName: checkpoint.Spec.VPAObjectName}
 		vpa, found := vpas[vpaID]
 		if !found {
-			klog.V(4).InfoS("Skipping loading checkpoint: VPA not tracked by this recommender", "checkpoint", klog.KObj(checkpoint), "vpa", klog.KRef(vpaID.Namespace, vpaID.VpaName), "recommenderName", feeder.recommenderName)
+			if v4Enabled {
+				klog.V(4).InfoS("Skipping loading checkpoint: VPA not tracked by this recommender", "checkpoint", klog.KObj(checkpoint), "vpa", klog.KRef(vpaID.Namespace, vpaID.VpaName), "recommenderName", feeder.recommenderName)
+			}
 			continue
 		}
-		klog.V(3).InfoS("Loading checkpoint for VPA", "checkpoint", klog.KObj(checkpoint), "vpa", klog.KRef(vpaID.Namespace, vpaID.VpaName), "container", checkpoint.Spec.ContainerName)
+		if v3Enabled {
+			klog.V(3).InfoS("Loading checkpoint for VPA", "checkpoint", klog.KObj(checkpoint), "vpa", klog.KRef(vpaID.Namespace, vpaID.VpaName), "container", checkpoint.Spec.ContainerName)
+		}
 		cs := model.NewAggregateContainerState()
 		if err := cs.LoadFromCheckpoint(&checkpoint.Status); err != nil {
 			klog.ErrorS(err, "Failed loading checkpoint", "checkpoint", klog.KObj(checkpoint), "vpa", klog.KRef(vpaID.Namespace, vpaID.VpaName))
@@ -290,12 +307,11 @@ func (feeder *clusterStateFeeder) InitFromCheckpoints(ctx context.Context) {
 func (feeder *clusterStateFeeder) GarbageCollectCheckpoints(ctx context.Context) error {
 	klog.V(3).InfoS("Starting garbage collection of checkpoints")
 
-	allVPAKeys := map[model.VpaID]bool{}
-
 	allVpaResources, err := feeder.vpaLister.List(labels.Everything())
 	if err != nil {
 		return fmt.Errorf("failed to list VPAs: %w", err)
 	}
+	allVPAKeys := make(map[model.VpaID]bool, len(allVpaResources))
 	for _, vpa := range allVpaResources {
 		vpaID := model.VpaID{
 			Namespace: vpa.Namespace,
@@ -310,12 +326,15 @@ func (feeder *clusterStateFeeder) GarbageCollectCheckpoints(ctx context.Context)
 	}
 
 	var errs error
+	v3Enabled := klog.V(3).Enabled()
 	for _, checkpoint := range checkpointList {
 		// Skip the checkpoint if any of the following conditions are true:
 		// 1. `vpaObjectNamespace` is set and doesn't match the checkpoint's namespace.
 		// 2. `ignoredNamespaces` is set and contains the checkpoint's namespace.
 		if feeder.shouldIgnoreNamespace(checkpoint.Namespace) {
-			klog.V(3).InfoS("Skipping checkpoint; its namespace does not meet cleanup criteria", "checkpoint", klog.KObj(checkpoint), "vpaObjectNamespace", feeder.vpaObjectNamespace, "ignoredNamespaces", feeder.ignoredNamespaces)
+			if v3Enabled {
+				klog.V(3).InfoS("Skipping checkpoint; its namespace does not meet cleanup criteria", "checkpoint", klog.KObj(checkpoint), "vpaObjectNamespace", feeder.vpaObjectNamespace, "ignoredNamespaces", feeder.ignoredNamespaces)
+			}
 			continue
 		}
 		vpaID := model.VpaID{Namespace: checkpoint.Namespace, VpaName: checkpoint.Spec.VPAObjectName}
@@ -324,7 +343,9 @@ func (feeder *clusterStateFeeder) GarbageCollectCheckpoints(ctx context.Context)
 				errs = errors.Join(errs, fmt.Errorf("orphaned VPA checkpoint cleanup - failed to delete checkpoint %s: %w", klog.KObj(checkpoint), err))
 				continue
 			}
-			klog.V(3).InfoS("Orphaned VPA checkpoint cleanup - deleting", "checkpoint", klog.KObj(checkpoint))
+			if v3Enabled {
+				klog.V(3).InfoS("Orphaned VPA checkpoint cleanup - deleting", "checkpoint", klog.KObj(checkpoint))
+			}
 		}
 	}
 	return errs
@@ -355,33 +376,60 @@ func selectsRecommender(selectors []*vpa_types.VerticalPodAutoscalerRecommenderS
 	return false
 }
 
-// Filter VPA objects whose specified recommender names are not default
+// Filter VPA objects whose specified recommender names are not default.
+// Uses lazy copy-on-filter: when every VPA in allVpaCRDs is retained, returns
+// allVpaCRDs directly with zero allocations; when any VPA is excluded, copies
+// retained entries into a fresh slice without mutating allVpaCRDs.
 func filterVPAs(feeder *clusterStateFeeder, allVpaCRDs []*vpa_types.VerticalPodAutoscaler) []*vpa_types.VerticalPodAutoscaler {
 	klog.V(3).InfoS("Start selecting the vpaCRDs.")
+	if len(allVpaCRDs) == 0 {
+		return nil
+	}
+	v6Enabled := klog.V(6).Enabled()
 	var vpaCRDs []*vpa_types.VerticalPodAutoscaler
-	for _, vpaCRD := range allVpaCRDs {
+	for i, vpaCRD := range allVpaCRDs {
+		keep := true
 		if feeder.recommenderName == DefaultRecommenderName {
 			if !implicitDefaultRecommender(vpaCRD.Spec.Recommenders) && !selectsRecommender(vpaCRD.Spec.Recommenders, &feeder.recommenderName) {
-				klog.V(6).InfoS("Ignoring vpaCRD as current recommender's name doesn't appear among its recommenders", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName)
-				continue
+				if v6Enabled {
+					klog.V(6).InfoS("Ignoring vpaCRD as current recommender's name doesn't appear among its recommenders", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName)
+				}
+				keep = false
 			}
 		} else {
 			if implicitDefaultRecommender(vpaCRD.Spec.Recommenders) {
-				klog.V(6).InfoS("Ignoring vpaCRD as recommender doesn't process CRDs implicitly destined to default recommender", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName, "defaultRecommenderName", DefaultRecommenderName)
-				continue
-			}
-			if !selectsRecommender(vpaCRD.Spec.Recommenders, &feeder.recommenderName) {
-				klog.V(6).InfoS("Ignoring vpaCRD as current recommender's name doesn't appear among its recommenders", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName)
-				continue
+				if v6Enabled {
+					klog.V(6).InfoS("Ignoring vpaCRD as recommender doesn't process CRDs implicitly destined to default recommender", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName, "defaultRecommenderName", DefaultRecommenderName)
+				}
+				keep = false
+			} else if !selectsRecommender(vpaCRD.Spec.Recommenders, &feeder.recommenderName) {
+				if v6Enabled {
+					klog.V(6).InfoS("Ignoring vpaCRD as current recommender's name doesn't appear among its recommenders", "vpaCRD", klog.KObj(vpaCRD), "recommenderName", feeder.recommenderName)
+				}
+				keep = false
 			}
 		}
 
-		if feeder.shouldIgnoreNamespace(vpaCRD.Namespace) {
-			klog.V(6).InfoS("Ignoring vpaCRD as this namespace is ignored", "vpaCRD", klog.KObj(vpaCRD))
+		if keep && feeder.shouldIgnoreNamespace(vpaCRD.Namespace) {
+			if v6Enabled {
+				klog.V(6).InfoS("Ignoring vpaCRD as this namespace is ignored", "vpaCRD", klog.KObj(vpaCRD))
+			}
+			keep = false
+		}
+
+		if !keep {
+			if vpaCRDs == nil {
+				vpaCRDs = make([]*vpa_types.VerticalPodAutoscaler, i, len(allVpaCRDs)-1)
+				copy(vpaCRDs, allVpaCRDs[:i])
+			}
 			continue
 		}
-
-		vpaCRDs = append(vpaCRDs, vpaCRD)
+		if vpaCRDs != nil {
+			vpaCRDs = append(vpaCRDs, vpaCRD)
+		}
+	}
+	if vpaCRDs == nil {
+		return allVpaCRDs
 	}
 	return vpaCRDs
 }
@@ -400,25 +448,56 @@ func (feeder *clusterStateFeeder) LoadVPAs(ctx context.Context) {
 
 	klog.V(3).InfoS("Fetching VPAs", "count", len(vpaCRDs))
 	// Add or update existing VPAs in the model.
-	vpaKeys := make(map[model.VpaID]bool)
+	vpaKeys := feeder.vpaKeysScratch
+	if vpaKeys == nil {
+		vpaKeys = make(map[model.VpaID]struct{}, len(vpaCRDs))
+		feeder.vpaKeysScratch = vpaKeys
+	} else {
+		clear(vpaKeys)
+	}
+	defer clear(vpaKeys)
+
+	vpaUpdaterWithStr, hasUpdaterWithStr := feeder.clusterState.(interface {
+		AddOrUpdateVpaWithSelectorString(*vpa_types.VerticalPodAutoscaler, labels.Selector, string) error
+	})
+	vpasMap := feeder.clusterState.VPAs()
+	v4Enabled := klog.V(4).Enabled()
 	for _, vpaCRD := range vpaCRDs {
 		vpaID := model.VpaID{
 			Namespace: vpaCRD.Namespace,
 			VpaName:   vpaCRD.Name,
 		}
 
-		selector, conditions := feeder.getSelector(ctx, vpaCRD)
-		klog.V(4).InfoS("Using selector", "selector", selector.String(), "vpa", klog.KObj(vpaCRD))
+		selector, selectorStr, hasSelectorStr, conditions := feeder.getSelector(ctx, vpaCRD)
+		if v4Enabled {
+			s := selectorStr
+			if !hasSelectorStr && selector != nil {
+				s = selector.String()
+			}
+			klog.V(4).InfoS("Using selector", "selector", s, "vpa", klog.KObj(vpaCRD))
+		}
 
-		if feeder.clusterState.AddOrUpdateVpa(vpaCRD, selector) == nil {
+		var addErr error
+		if hasUpdaterWithStr && hasSelectorStr {
+			addErr = vpaUpdaterWithStr.AddOrUpdateVpaWithSelectorString(vpaCRD, selector, selectorStr)
+		} else {
+			addErr = feeder.clusterState.AddOrUpdateVpa(vpaCRD, selector)
+		}
+		if addErr == nil {
 			// Successfully added VPA to the model.
-			vpaKeys[vpaID] = true
+			vpaKeys[vpaID] = struct{}{}
 
-			for _, condition := range conditions {
-				if condition.delete {
-					feeder.clusterState.VPAs()[vpaID].DeleteCondition(condition.conditionType)
-				} else {
-					feeder.clusterState.VPAs()[vpaID].SetCondition(condition.conditionType, true, "", condition.message)
+			vpa := vpasMap[vpaID]
+			if vpa == nil {
+				vpa = feeder.clusterState.VPAs()[vpaID]
+			}
+			if vpa != nil {
+				for _, condition := range conditions {
+					if condition.delete {
+						vpa.DeleteCondition(condition.conditionType)
+					} else {
+						vpa.SetCondition(condition.conditionType, true, "", condition.message)
+					}
 				}
 			}
 		}
@@ -437,16 +516,23 @@ func (feeder *clusterStateFeeder) LoadVPAs(ctx context.Context) {
 
 // LoadPods loads pod into the cluster state.
 func (feeder *clusterStateFeeder) LoadPods() {
+	if streamer, ok := feeder.specClient.(spec.PodSpecStreamer); ok {
+		if syncer, ok := feeder.clusterState.(model.PodSyncer); ok {
+			feeder.loadPodsStreaming(streamer, syncer)
+			return
+		}
+	}
 	podSpecs, err := feeder.specClient.GetPodSpecs()
 	if err != nil {
 		klog.ErrorS(err, "Cannot get SimplePodSpecs, skipping LoadPods cycle")
 		return
 	}
-	pods := make(map[model.PodID]*spec.BasicPodSpec)
-	for _, spec := range podSpecs {
-		pods[spec.ID] = spec
+	pods := make(map[model.PodID]*spec.BasicPodSpec, len(podSpecs))
+	for _, podSpec := range podSpecs {
+		pods[podSpec.ID] = podSpec
 	}
-	feeder.podsToDelete = nil
+	clear(feeder.podsToDelete)
+	feeder.podsToDelete = feeder.podsToDelete[:0]
 	for key := range feeder.clusterState.Pods() {
 		// The pods aren't deleted from the clusterState while loading pods since OomInfo from these removed containers
 		// may still need to be processed. We delete these pods after the OomInfo is processed.
@@ -459,14 +545,18 @@ func (feeder *clusterStateFeeder) LoadPods() {
 			continue
 		}
 		feeder.clusterState.AddOrUpdatePod(pod.ID, pod.PodLabels, pod.Phase)
-		for _, container := range pod.Containers {
+		for i := range pod.Containers {
+			container := &pod.Containers[i]
 			if err = feeder.clusterState.AddOrUpdateContainer(container.ID, container.Request); err != nil {
 				klog.V(0).InfoS("Failed to add container", "container", container.ID, "error", err)
 			}
 		}
-		initContainerNames := make([]string, 0, len(pod.InitContainers))
-		for _, initContainer := range pod.InitContainers {
-			initContainerNames = append(initContainerNames, initContainer.ID.ContainerName)
+		var initContainerNames []string
+		if len(pod.InitContainers) > 0 {
+			initContainerNames = make([]string, len(pod.InitContainers))
+			for i := range pod.InitContainers {
+				initContainerNames[i] = pod.InitContainers[i].ID.ContainerName
+			}
 		}
 		if err = feeder.clusterState.SetInitContainers(pod.ID, initContainerNames); err != nil {
 			klog.V(0).InfoS("Failed to set init containers", "pod", klog.KRef(pod.ID.Namespace, pod.ID.PodName), "error", err)
@@ -474,65 +564,180 @@ func (feeder *clusterStateFeeder) LoadPods() {
 	}
 }
 
+func (feeder *clusterStateFeeder) loadPodsStreaming(streamer spec.PodSpecStreamer, syncer model.PodSyncer) {
+	pods, err := streamer.ListPods()
+	if err != nil {
+		klog.ErrorS(err, "Cannot get SimplePodSpecs, skipping LoadPods cycle")
+		return
+	}
+	if !feeder.memorySaveMode && len(pods) > 0 {
+		if capHint, ok := syncer.(interface{ EnsurePodCapacity(int) }); ok {
+			capHint.EnsurePodCapacity(len(pods))
+		}
+	}
+	syncGen := syncer.BeginPodSync()
+	var roundCounts metrics_resources.SourceCounts
+	var podCounts metrics_resources.SourceCounts
+	for _, pod := range pods {
+		podState, exists, unchanged, lastCounts := syncer.SyncPodStart(syncGen, pod)
+		if feeder.memorySaveMode && !feeder.matchesVPALabels(pod.Namespace, labels.Set(pod.Labels)) {
+			continue
+		}
+		if unchanged {
+			for i := range lastCounts {
+				roundCounts[i] += uint32(lastCounts[i])
+			}
+			continue
+		}
+		if !exists {
+			podState = nil
+		}
+		podState = syncer.SyncPodUpsert(syncGen, podState, pod)
+		podCounts = metrics_resources.SourceCounts{}
+		for i := range pod.Spec.Containers {
+			c := &pod.Spec.Containers[i]
+			req := streamer.ExtractContainerResources(pod, c, i, false, &podCounts)
+			syncer.SyncPodContainer(podState, c.Name, req)
+		}
+		for i := range pod.Spec.InitContainers {
+			resourcehelpers.RecordInitContainerResourceSource(pod, &pod.Spec.InitContainers[i], i, &podCounts)
+		}
+		syncer.SyncPodFinish(podState, pod, [4]uint32(podCounts))
+		roundCounts.Add(podCounts)
+	}
+	roundCounts.Flush()
+	feeder.podsToDelete = syncer.CollectUnseenPods(syncGen, feeder.podsToDelete)
+}
+
 // DeleteRemovedPods deletes pods that were identified as removed in the last LoadPods call.
 func (feeder *clusterStateFeeder) DeleteRemovedPods() {
+	v3Enabled := klog.V(3).Enabled()
 	for _, key := range feeder.podsToDelete {
-		klog.V(3).InfoS("Deleting Pod", "pod", klog.KRef(key.Namespace, key.PodName))
+		if v3Enabled {
+			klog.V(3).InfoS("Deleting Pod", "pod", klog.KRef(key.Namespace, key.PodName))
+		}
 		feeder.clusterState.DeletePod(key)
 	}
-	feeder.podsToDelete = nil
+	clear(feeder.podsToDelete)
+	feeder.podsToDelete = feeder.podsToDelete[:0]
+}
+
+func (feeder *clusterStateFeeder) recordObservedOOM(oomInfo oom.OomInfo) {
+	if klog.V(3).Enabled() {
+		klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
+	}
+	if err := feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
+		klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
+	}
 }
 
 func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
-	containersMetrics, err := feeder.metricsClient.GetContainersMetrics(ctx)
-	if err != nil {
-		klog.ErrorS(err, "Cannot get ContainerMetricsSnapshot from MetricsClient")
-	}
-
 	sampleCount := 0
 	droppedSampleCount := 0
-	for _, containerMetrics := range containersMetrics {
-		// Container metrics are fetched for all pods, however, not all pod states are tracked in memory saver mode.
-		if pod, exists := feeder.clusterState.Pods()[containerMetrics.ID.PodID]; exists && pod != nil {
-			if slices.Contains(pod.InitContainers, containerMetrics.ID.ContainerName) {
-				klog.V(3).InfoS("Skipping metric samples for init container", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName)
-				droppedSampleCount += len(containerMetrics.Usage)
-				continue
+	containerCount := 0
+
+	if streamer, ok := feeder.metricsClient.(metrics.MetricsStreamer); ok {
+		if streamFeeder, ok := feeder.clusterState.(model.StreamingMetricsFeeder); ok {
+			var cachedPod *model.PodState
+			var err error
+			containerCount, err = streamer.StreamContainersMetrics(ctx, func(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount) {
+				var added, dropped int
+				cachedPod, added, dropped = streamFeeder.AddContainerMetricsCPUMem(
+					id,
+					snapshotTime,
+					cpuUsage,
+					memUsage,
+					feeder.memorySaveMode,
+					cachedPod,
+				)
+				sampleCount += added
+				droppedSampleCount += dropped
+			})
+			if err != nil {
+				klog.ErrorS(err, "Cannot get ContainerMetricsSnapshot from MetricsClient")
 			}
+			goto doneMetrics
 		}
-		for _, sample := range newContainerUsageSamplesWithKey(containerMetrics) {
-			if err := feeder.clusterState.AddSample(sample); err != nil {
-				// Not all pod states are tracked in memory saver mode.
-				if _, isKeyError := err.(model.KeyError); isKeyError && feeder.memorySaveMode {
+	}
+
+	{
+		containersMetrics, err := feeder.metricsClient.GetContainersMetrics(ctx)
+		if err != nil {
+			klog.ErrorS(err, "Cannot get ContainerMetricsSnapshot from MetricsClient")
+		}
+		containerCount = len(containersMetrics)
+		if metricsFeeder, ok := feeder.clusterState.(model.RealTimeMetricsFeeder); ok {
+			var cachedPod *model.PodState
+			for _, containerMetrics := range containersMetrics {
+				var added, dropped int
+				cachedPod, added, dropped = metricsFeeder.AddContainerMetrics(
+					containerMetrics.ID,
+					containerMetrics.SnapshotTime,
+					containerMetrics.Usage,
+					feeder.memorySaveMode,
+					cachedPod,
+				)
+				sampleCount += added
+				droppedSampleCount += dropped
+			}
+		} else {
+			for _, containerMetrics := range containersMetrics {
+				// Container metrics are fetched for all pods, however, not all pod states are tracked in memory saver mode.
+				if slices.Contains(feeder.clusterState.GetInitContainers(containerMetrics.ID.PodID), containerMetrics.ID.ContainerName) {
+					if klog.V(3).Enabled() {
+						klog.V(3).InfoS("Skipping metric samples for init container", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName)
+					}
+					droppedSampleCount += len(containerMetrics.Usage)
 					continue
 				}
-				klog.V(0).InfoS("Error adding metric sample", "sample", sample, "error", err)
-				droppedSampleCount++
-			} else {
-				sampleCount++
+				for _, sample := range newContainerUsageSamplesWithKey(containerMetrics) {
+					if err := feeder.clusterState.AddSample(sample); err != nil {
+						// Not all pod states are tracked in memory saver mode.
+						if _, isKeyError := err.(model.KeyError); isKeyError && feeder.memorySaveMode {
+							continue
+						}
+						klog.V(0).InfoS("Error adding metric sample", "sample", sample, "error", err)
+						droppedSampleCount++
+					} else {
+						sampleCount++
+					}
+				}
 			}
 		}
 	}
-	klog.V(3).InfoS("ClusterSpec fed with ContainerUsageSamples", "sampleCount", sampleCount, "containerCount", len(containersMetrics), "droppedSampleCount", droppedSampleCount)
-Loop:
-	for {
-		select {
-		case oomInfo := <-feeder.oomChan:
-			klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
-			if err = feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
-				klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
+
+doneMetrics:
+	if klog.V(3).Enabled() {
+		klog.V(3).InfoS("ClusterSpec fed with ContainerUsageSamples", "sampleCount", sampleCount, "containerCount", containerCount, "droppedSampleCount", droppedSampleCount)
+	}
+	if feeder.oomDrainer != nil {
+		feeder.oomDrainer.DrainObservedOoms(feeder.recordObservedOOM)
+	} else {
+	Loop:
+		for {
+			select {
+			case oomInfo := <-feeder.oomChan:
+				feeder.recordObservedOOM(oomInfo)
+			default:
+				break Loop
 			}
-		default:
-			break Loop
 		}
 	}
 	metrics_recommender.RecordAggregateContainerStatesCount(feeder.clusterState.StateMapSize())
 }
 
 func (feeder *clusterStateFeeder) matchesVPA(pod *spec.BasicPodSpec) bool {
+	return feeder.matchesVPALabels(pod.ID.Namespace, labels.Set(pod.PodLabels))
+}
+
+func (feeder *clusterStateFeeder) matchesVPALabels(namespace string, podLabels labels.Set) bool {
+	if matcher, ok := feeder.clusterState.(interface {
+		MatchesVPALabels(string, labels.Set) bool
+	}); ok {
+		return matcher.MatchesVPALabels(namespace, podLabels)
+	}
 	for vpaKey, vpa := range feeder.clusterState.VPAs() {
-		podLabels := labels.Set(pod.PodLabels)
-		if vpaKey.Namespace == pod.ID.Namespace && vpa.PodSelector.Matches(podLabels) {
+		if vpaKey.Namespace == namespace && vpa.PodSelector.Matches(podLabels) {
 			return true
 		}
 	}
@@ -540,7 +745,7 @@ func (feeder *clusterStateFeeder) matchesVPA(pod *spec.BasicPodSpec) bool {
 }
 
 func newContainerUsageSamplesWithKey(metrics *metrics.ContainerMetricsSnapshot) []*model.ContainerUsageSampleWithKey {
-	var samples []*model.ContainerUsageSampleWithKey
+	samples := make([]*model.ContainerUsageSampleWithKey, 0, len(metrics.Usage))
 
 	for metricName, resourceAmount := range metrics.Usage {
 		sample := &model.ContainerUsageSampleWithKey{
@@ -562,13 +767,19 @@ type condition struct {
 	message       string
 }
 
+//go:noinline
+func findTopMostControllerPtr(ctx context.Context, fetcher controllerfetcher.ControllerFetcher, k controllerfetcher.ControllerKeyWithAPIVersion) (controllerfetcher.ControllerKeyWithAPIVersion, bool, error) {
+	topPtr, err := fetcher.FindTopMostWellKnownOrScalable(ctx, &k)
+	if err != nil || topPtr == nil {
+		return controllerfetcher.ControllerKeyWithAPIVersion{}, false, err
+	}
+	return *topPtr, true, nil
+}
+
 func (feeder *clusterStateFeeder) validateTargetRef(ctx context.Context, vpa *vpa_types.VerticalPodAutoscaler) (bool, condition) {
-	//
 	if vpa.Spec.TargetRef == nil {
 		return false, condition{}
 	}
-
-	target := fmt.Sprintf("%s.%s/%s", vpa.Spec.TargetRef.APIVersion, vpa.Spec.TargetRef.Kind, vpa.Spec.TargetRef.Name)
 
 	k := controllerfetcher.ControllerKeyWithAPIVersion{
 		ControllerKey: controllerfetcher.ControllerKey{
@@ -578,30 +789,55 @@ func (feeder *clusterStateFeeder) validateTargetRef(ctx context.Context, vpa *vp
 		},
 		ApiVersion: vpa.Spec.TargetRef.APIVersion,
 	}
-	top, err := feeder.controllerFetcher.FindTopMostWellKnownOrScalable(ctx, &k)
+	var (
+		top   controllerfetcher.ControllerKeyWithAPIVersion
+		found bool
+		err   error
+	)
+	if vf, ok := feeder.controllerFetcher.(interface {
+		FindTopMostWellKnownOrScalableValue(context.Context, controllerfetcher.ControllerKeyWithAPIVersion) (controllerfetcher.ControllerKeyWithAPIVersion, bool, error)
+	}); ok {
+		top, found, err = vf.FindTopMostWellKnownOrScalableValue(ctx, k)
+	} else {
+		top, found, err = findTopMostControllerPtr(ctx, feeder.controllerFetcher, k)
+	}
 	if err != nil {
+		target := fmt.Sprintf("%s.%s/%s", vpa.Spec.TargetRef.APIVersion, vpa.Spec.TargetRef.Kind, vpa.Spec.TargetRef.Name)
 		return false, condition{conditionType: vpa_types.ConfigUnsupported, delete: false, message: fmt.Sprintf("Error checking if target %s is a topmost well-known or scalable controller: %s", target, err)}
 	}
-	if top == nil {
+	if !found {
+		target := fmt.Sprintf("%s.%s/%s", vpa.Spec.TargetRef.APIVersion, vpa.Spec.TargetRef.Kind, vpa.Spec.TargetRef.Name)
 		return false, condition{conditionType: vpa_types.ConfigUnsupported, delete: false, message: fmt.Sprintf("Unknown error during checking if target %s is a topmost well-known or scalable controller", target)}
 	}
-	if *top != k {
+	if top != k {
+		target := fmt.Sprintf("%s.%s/%s", vpa.Spec.TargetRef.APIVersion, vpa.Spec.TargetRef.Kind, vpa.Spec.TargetRef.Name)
 		return false, condition{conditionType: vpa_types.ConfigUnsupported, delete: false, message: fmt.Sprintf("The target %s has a parent controller but it should point to a topmost well-known or scalable controller", target)}
 	}
 	return true, condition{}
 }
 
-func (feeder *clusterStateFeeder) getSelector(ctx context.Context, vpa *vpa_types.VerticalPodAutoscaler) (labels.Selector, []condition) {
-	selector, fetchErr := feeder.selectorFetcher.Fetch(ctx, vpa)
+func (feeder *clusterStateFeeder) getSelector(ctx context.Context, vpa *vpa_types.VerticalPodAutoscaler) (labels.Selector, string, bool, [2]condition) {
+	var (
+		selector       labels.Selector
+		selectorStr    string
+		hasSelectorStr bool
+		fetchErr       error
+	)
+	if strFetcher, ok := feeder.selectorFetcher.(target.VpaTargetSelectorWithStringFetcher); ok {
+		selector, selectorStr, fetchErr = strFetcher.FetchWithString(ctx, vpa)
+		hasSelectorStr = fetchErr == nil && selector != nil
+	} else {
+		selector, fetchErr = feeder.selectorFetcher.Fetch(ctx, vpa)
+	}
 	if selector != nil {
 		validTargetRef, unsupportedCondition := feeder.validateTargetRef(ctx, vpa)
 		if !validTargetRef {
-			return labels.Nothing(), []condition{
+			return labels.Nothing(), nothingSelectorStr, true, [2]condition{
 				unsupportedCondition,
 				{conditionType: vpa_types.ConfigDeprecated, delete: true},
 			}
 		}
-		return selector, []condition{
+		return selector, selectorStr, hasSelectorStr, [2]condition{
 			{conditionType: vpa_types.ConfigUnsupported, delete: true},
 			{conditionType: vpa_types.ConfigDeprecated, delete: true},
 		}
@@ -611,7 +847,7 @@ func (feeder *clusterStateFeeder) getSelector(ctx context.Context, vpa *vpa_type
 		klog.ErrorS(fetchErr, "Cannot get target selector from VPA's targetRef")
 		msg = fmt.Sprintf("Cannot read targetRef. Reason: %s", fetchErr.Error())
 	}
-	return labels.Nothing(), []condition{
+	return labels.Nothing(), nothingSelectorStr, true, [2]condition{
 		{conditionType: vpa_types.ConfigUnsupported, delete: false, message: msg},
 		{conditionType: vpa_types.ConfigDeprecated, delete: true},
 	}

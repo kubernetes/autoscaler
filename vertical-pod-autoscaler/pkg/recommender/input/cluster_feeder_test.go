@@ -28,6 +28,7 @@ import (
 	"go.uber.org/mock/gomock"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	target_mock "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/mock"
+	metrics_resources "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/resources"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
 
@@ -92,10 +94,11 @@ func NewFakeClusterState(vpas map[model.VpaID]*model.Vpa, pods map[model.PodID]*
 
 type fakeClusterState struct {
 	model.ClusterState
-	addedPods    []model.PodID
-	addedSamples map[model.ContainerID][]*model.ContainerUsageSampleWithKey
-	stubbedVPAs  map[model.VpaID]*model.Vpa
-	stubbedPods  map[model.PodID]*model.PodState
+	addedPods             []model.PodID
+	addedSamples          map[model.ContainerID][]*model.ContainerUsageSampleWithKey
+	stubbedVPAs           map[model.VpaID]*model.Vpa
+	stubbedPods           map[model.PodID]*model.PodState
+	stubbedInitContainers map[model.PodID][]string
 }
 
 func (cs *fakeClusterState) AddSample(sample *model.ContainerUsageSampleWithKey) error {
@@ -126,8 +129,15 @@ func (cs *fakeClusterState) SetInitContainers(podID model.PodID, initContainers 
 	if !podExists || pod == nil {
 		return model.NewKeyError(podID)
 	}
-	pod.InitContainers = append([]string(nil), initContainers...)
+	if cs.stubbedInitContainers == nil {
+		cs.stubbedInitContainers = make(map[model.PodID][]string)
+	}
+	cs.stubbedInitContainers[podID] = append([]string(nil), initContainers...)
 	return nil
+}
+
+func (cs *fakeClusterState) GetInitContainers(podID model.PodID) []string {
+	return cs.stubbedInitContainers[podID]
 }
 
 func (cs *fakeClusterState) Pods() map[model.PodID]*model.PodState {
@@ -500,9 +510,9 @@ func TestClusterStateFeeder_LoadPods_ContainerTracking(t *testing.T) {
 
 	assert.Equal(t, len(feeder.clusterState.Pods()), 2)
 	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].Containers), 1)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].InitContainers), 2)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithInitContainersID)), 2)
 	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].Containers), 2)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].InitContainers), 0)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithoutInitContainersID)), 0)
 
 	// Re-loading the same pods must not cause the init container list to grow.
 	// This guards against a regression where LoadPods appended to the existing
@@ -511,12 +521,12 @@ func TestClusterStateFeeder_LoadPods_ContainerTracking(t *testing.T) {
 	feeder.LoadPods()
 
 	assert.Equal(t, len(feeder.clusterState.Pods()), 2)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithInitContainersID].InitContainers), 2)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithInitContainersID)), 2)
 	assert.ElementsMatch(t,
 		[]string{"init1", "init2"},
-		feeder.clusterState.Pods()[podWithInitContainersID].InitContainers,
+		feeder.clusterState.GetInitContainers(podWithInitContainersID),
 	)
-	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].InitContainers), 0)
+	assert.Equal(t, len(feeder.clusterState.GetInitContainers(podWithoutInitContainersID)), 0)
 }
 
 func TestClusterStateFeeder_LoadPods_PodDeletion(t *testing.T) {
@@ -684,9 +694,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 				"Container1": {},
 				"Container2": {},
 			},
-			InitContainers: []string{
-				"InitContainer",
-			}},
+		},
 	}
 
 	var containerMetricsSnapshots []*metrics.ContainerMetricsSnapshot
@@ -699,6 +707,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	containerMetricsSnapshots = append(containerMetricsSnapshots, initContainer1MetricsSnapshots)
 
 	clusterState := NewFakeClusterState(nil, pods)
+	assert.NoError(t, clusterState.SetInitContainers(podID, []string{"InitContainer"}))
 
 	feeder := clusterStateFeeder{
 		memorySaveMode: false,
@@ -725,6 +734,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	containerMetricsSnapshots = append(containerMetricsSnapshots, extraContainerMetricsSnapshot)
 
 	clusterState = NewFakeClusterState(nil, pods)
+	assert.NoError(t, clusterState.SetInitContainers(podID, []string{"InitContainer"}))
 
 	feeder = clusterStateFeeder{
 		memorySaveMode: true,
@@ -889,7 +899,7 @@ func TestClusterStateFeeder_InitFromHistoryProvider(t *testing.T) {
 	if !assert.NotNil(t, containerState) {
 		return
 	}
-	assert.Equal(t, t0, containerState.LastCPUSampleStart)
+	assert.Equal(t, t0, containerState.LastCPUSampleStart())
 	if !assert.Contains(t, pod1State.Containers, containerMem) {
 		return
 	}
@@ -1242,4 +1252,275 @@ func TestInitFromCheckpoints(t *testing.T) {
 			assert.Len(t, errorLogs, tc.expectedErrors, "unexpected error log entries:\n%s", strings.Join(errorLogs, "\n"))
 		})
 	}
+}
+
+func TestFilterVPAsLazyCopyOnFilter(t *testing.T) {
+	vpa1 := &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "v1", Namespace: "ns1"}}
+	vpa2 := &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "v2", Namespace: "ns2"}}
+	vpa3 := &vpa_types.VerticalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "v3", Namespace: "ignore"}}
+
+	// When all VPAs match, returns the input slice directly without reallocating.
+	allKeep := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa2}
+	feederKeep := &clusterStateFeeder{recommenderName: DefaultRecommenderName}
+	gotKeep := filterVPAs(feederKeep, allKeep)
+	assert.Equal(t, allKeep, gotKeep)
+	assert.Same(t, &allKeep[0], &gotKeep[0], "lazy filterVPAs should return original backing array when all pass")
+
+	// When filtering drops elements, input slice must not be mutated.
+	mixed := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa3, vpa2}
+	snapshot := []*vpa_types.VerticalPodAutoscaler{vpa1, vpa3, vpa2}
+	feederFilter := &clusterStateFeeder{recommenderName: DefaultRecommenderName, ignoredNamespaces: []string{"ignore"}}
+	gotFiltered := filterVPAs(feederFilter, mixed)
+	assert.Equal(t, []*vpa_types.VerticalPodAutoscaler{vpa1, vpa2}, gotFiltered)
+	assert.Equal(t, snapshot, mixed, "filterVPAs must never mutate its input slice")
+}
+
+type fakeStreamingMetricsClient struct {
+	metrics.MetricsClient
+	items []struct {
+		id  model.ContainerID
+		ts  time.Time
+		cpu model.ResourceAmount
+		mem model.ResourceAmount
+	}
+}
+
+func (f *fakeStreamingMetricsClient) StreamContainersMetrics(
+	_ context.Context,
+	visit func(id model.ContainerID, snapshotTime time.Time, cpuUsage, memUsage model.ResourceAmount),
+) (int, error) {
+	for _, it := range f.items {
+		visit(it.id, it.ts, it.cpu, it.mem)
+	}
+	return len(f.items), nil
+}
+
+func TestFeederOOMDrainerAndStreamingMetrics(t *testing.T) {
+	_, tctx := ktesting.NewTestContext(t)
+	cs := model.NewClusterState(testGcPeriod)
+	podID := model.PodID{Namespace: "ns1", PodName: "pod1"}
+	cid := model.ContainerID{PodID: podID, ContainerName: "app"}
+	cs.AddOrUpdatePod(podID, labels.Set{"app": "web"}, corev1.PodRunning)
+	assert.NoError(t, cs.AddOrUpdateContainer(cid, model.Resources{
+		model.ResourceCPU:    100,
+		model.ResourceMemory: 128 * 1024 * 1024,
+	}))
+
+	obs := oom.NewObserver()
+	t0 := time.Date(2026, 4, 15, 10, 0, 0, 0, time.UTC)
+	mc := &fakeStreamingMetricsClient{
+		items: []struct {
+			id  model.ContainerID
+			ts  time.Time
+			cpu model.ResourceAmount
+			mem model.ResourceAmount
+		}{
+			{id: cid, ts: t0, cpu: 250, mem: 256 * 1024 * 1024},
+		},
+	}
+
+	feeder := ClusterStateFeederFactory{
+		ClusterState:  cs,
+		MetricsClient: mc,
+		OOMObserver:   obs,
+	}.Make()
+	assert.NotNil(t, feeder.oomDrainer, "factory should bind OOMDrainer without allocating legacy channel")
+	assert.Nil(t, feeder.oomChan)
+
+	// Push an OOM pod update into obs and drain via LoadRealTimeMetrics.
+	obs.OnUpdate(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "pod1"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("300Mi"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  "app",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				},
+			},
+		},
+	}, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "pod1"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceMemory: resource.MustParse("300Mi"),
+						},
+					},
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name: "app",
+					State: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							Reason:     "OOMKilled",
+							FinishedAt: metav1.NewTime(t0.Add(time.Minute)),
+						},
+					},
+				},
+			},
+		},
+	})
+
+	feeder.LoadRealTimeMetrics(tctx)
+
+	cState := cs.GetContainer(cid)
+	assert.NotNil(t, cState)
+	assert.Equal(t, t0, cState.LastCPUSampleStart())
+	assert.Greater(t, int64(cState.GetMaxMemoryPeak()), int64(256*1024*1024))
+}
+
+type stubPodSyncEntry struct {
+	state      *model.PodState
+	lastPod    *corev1.Pod
+	seenGen    uint64
+	lastCounts [4]uint16
+}
+
+type stubPodSyncer struct {
+	model.ClusterState
+	gen           uint64
+	ensureCapArgs []int
+	entries       map[model.PodID]*stubPodSyncEntry
+	upserts       int
+}
+
+func (s *stubPodSyncer) EnsurePodCapacity(n int) {
+	s.ensureCapArgs = append(s.ensureCapArgs, n)
+}
+
+func (s *stubPodSyncer) BeginPodSync() uint64 {
+	s.gen++
+	return s.gen
+}
+
+func (s *stubPodSyncer) SyncPodStart(syncGen uint64, pod *corev1.Pod) (podState *model.PodState, exists, unchanged bool, counts [4]uint16) {
+	id := model.PodID{Namespace: pod.Namespace, PodName: pod.Name}
+	e, ok := s.entries[id]
+	if !ok {
+		return nil, false, false, [4]uint16{}
+	}
+	e.seenGen = syncGen
+	if e.lastPod == pod {
+		return e.state, true, true, e.lastCounts
+	}
+	return e.state, true, false, [4]uint16{}
+}
+
+func (s *stubPodSyncer) SyncPodUpsert(syncGen uint64, _ *model.PodState, pod *corev1.Pod) *model.PodState {
+	s.upserts++
+	id := model.PodID{Namespace: pod.Namespace, PodName: pod.Name}
+	s.AddOrUpdatePod(id, labels.Set(pod.Labels), pod.Status.Phase)
+	ps := s.Pods()[id]
+	if s.entries == nil {
+		s.entries = make(map[model.PodID]*stubPodSyncEntry)
+	}
+	s.entries[id] = &stubPodSyncEntry{state: ps, seenGen: syncGen}
+	return ps
+}
+
+func (s *stubPodSyncer) SyncPodContainer(podState *model.PodState, containerName string, request model.Resources) {
+	_ = s.AddOrUpdateContainer(model.ContainerID{PodID: podState.ID, ContainerName: containerName}, request)
+}
+
+func (s *stubPodSyncer) SyncPodFinish(podState *model.PodState, pod *corev1.Pod, counts [4]uint32) {
+	e := s.entries[podState.ID]
+	e.lastPod = pod
+	for i := range counts {
+		e.lastCounts[i] = uint16(counts[i])
+	}
+}
+
+func (s *stubPodSyncer) CollectUnseenPods(syncGen uint64, dst []model.PodID) []model.PodID {
+	clear(dst)
+	dst = dst[:0]
+	for id, e := range s.entries {
+		if e.seenGen != syncGen {
+			dst = append(dst, id)
+			delete(s.entries, id)
+		}
+	}
+	return dst
+}
+
+func TestLoadPodsStreamingAndMemorySaveMode(t *testing.T) {
+	matchedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "matched", Labels: map[string]string{"app": "web"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c1"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	unmatchedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "unmatched", Labels: map[string]string{"app": "other"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c1"}}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// 1. memorySaveMode=true must skip EnsurePodCapacity and ignore unmatched pods.
+	csMemSave := model.NewClusterState(testGcPeriod)
+	assert.NoError(t, csMemSave.AddOrUpdateVpa(&vpa_types.VerticalPodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "vpa-web"},
+	}, labels.SelectorFromSet(labels.Set{"app": "web"})))
+	syncerMemSave := &stubPodSyncer{ClusterState: csMemSave}
+	feederMemSave := &clusterStateFeeder{
+		clusterState:   syncerMemSave,
+		specClient:     &stubPodSpecStreamer{pods: []*corev1.Pod{matchedPod, unmatchedPod}, inner: spec.NewSpecClient(nil).(spec.PodSpecStreamer)},
+		memorySaveMode: true,
+	}
+	feederMemSave.LoadPods()
+	assert.Empty(t, syncerMemSave.ensureCapArgs, "EnsurePodCapacity must not be called in memorySaveMode")
+	assert.Equal(t, 1, syncerMemSave.upserts, "only VPA-matching pod should be synced in memorySaveMode")
+
+	// 2. memorySaveMode=false calls EnsurePodCapacity, hits unchanged fast path, and collects unseen pods.
+	syncerFull := &stubPodSyncer{ClusterState: model.NewClusterState(testGcPeriod)}
+	streamer := &stubPodSpecStreamer{pods: []*corev1.Pod{matchedPod, unmatchedPod}, inner: spec.NewSpecClient(nil).(spec.PodSpecStreamer)}
+	feederFull := &clusterStateFeeder{
+		clusterState:   syncerFull,
+		specClient:     streamer,
+		memorySaveMode: false,
+	}
+	feederFull.LoadPods()
+	assert.Equal(t, []int{2}, syncerFull.ensureCapArgs)
+	assert.Equal(t, 2, syncerFull.upserts)
+
+	// Second tick with identical pod pointers hits unchanged fast path (0 new upserts).
+	feederFull.LoadPods()
+	assert.Equal(t, 2, syncerFull.upserts)
+
+	// Removing unmatchedPod queues it in podsToDelete and DeleteRemovedPods removes it.
+	streamer.pods = []*corev1.Pod{matchedPod}
+	feederFull.LoadPods()
+	assert.Equal(t, []model.PodID{{Namespace: "ns1", PodName: "unmatched"}}, feederFull.podsToDelete)
+	feederFull.DeleteRemovedPods()
+	assert.Empty(t, feederFull.podsToDelete)
+}
+
+type stubPodSpecStreamer struct {
+	spec.SpecClient
+	pods  []*corev1.Pod
+	inner spec.PodSpecStreamer
+}
+
+func (s *stubPodSpecStreamer) ListPods() ([]*corev1.Pod, error) {
+	return s.pods, nil
+}
+
+func (s *stubPodSpecStreamer) ExtractContainerResources(pod *corev1.Pod, container *corev1.Container, containerIdx int, isInit bool, counts *metrics_resources.SourceCounts) model.Resources {
+	return s.inner.ExtractContainerResources(pod, container, containerIdx, isInit, counts)
 }

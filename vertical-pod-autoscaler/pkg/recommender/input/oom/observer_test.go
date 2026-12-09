@@ -285,10 +285,10 @@ func TestOOMObserverOnUpdate(t *testing.T) {
 			observer := NewObserver()
 			observer.OnUpdate(oldPod, newPod)
 			if tc.wantOOMInfo == nil {
-				assert.Empty(t, observer.observedOomsChannel)
+				assert.Empty(t, observer.GetObservedOomsChannel())
 				return
 			}
-			info := <-observer.observedOomsChannel
+			info := <-observer.GetObservedOomsChannel()
 			assert.Equal(t, *tc.wantOOMInfo, info)
 		})
 	}
@@ -429,4 +429,119 @@ reason: Evicted
 		oomInfoArray := parseEvictionEvent(event)
 		assert.Equal(t, tc.oomInfo, oomInfoArray)
 	}
+}
+
+func TestOOMObserverDynamicQueueAndLazyChannel(t *testing.T) {
+	t.Run("idle zero allocation and drain releases backing slice", func(t *testing.T) {
+		o := NewObserver()
+		assert.Nil(t, o.buf)
+		assert.Nil(t, o.observedOomsChannel)
+
+		var drained []OomInfo
+		o.DrainObservedOoms(func(info OomInfo) {
+			drained = append(drained, info)
+		})
+		assert.Empty(t, drained)
+		assert.Nil(t, o.buf)
+		assert.Nil(t, o.observedOomsChannel)
+
+		for i := range 20 {
+			o.push(OomInfo{Memory: model.ResourceAmount(i + 1)})
+		}
+		assert.Nil(t, o.observedOomsChannel)
+		assert.NotNil(t, o.buf)
+
+		o.DrainObservedOoms(func(info OomInfo) {
+			drained = append(drained, info)
+		})
+		assert.Len(t, drained, 20)
+		for i, info := range drained {
+			assert.Equal(t, model.ResourceAmount(i+1), info.Memory)
+		}
+		assert.Nil(t, o.buf)
+		assert.Equal(t, 0, o.count)
+		assert.Equal(t, 0, o.head)
+	})
+
+	t.Run("ring wraparound preserves FIFO on grow and drain", func(t *testing.T) {
+		o := NewObserver()
+		o.buf = make([]OomInfo, 4)
+		o.head = 2
+		o.count = 3
+		o.buf[2] = OomInfo{Memory: 1}
+		o.buf[3] = OomInfo{Memory: 2}
+		o.buf[0] = OomInfo{Memory: 3}
+
+		o.push(OomInfo{Memory: 4})
+		o.push(OomInfo{Memory: 5}) // triggers grow across wraparound
+		o.push(OomInfo{Memory: 6})
+
+		var got []model.ResourceAmount
+		o.DrainObservedOoms(func(info OomInfo) {
+			got = append(got, info.Memory)
+		})
+		assert.Equal(t, []model.ResourceAmount{1, 2, 3, 4, 5, 6}, got)
+	})
+
+	t.Run("blocking backpressure at max capacity unblocks on drain", func(t *testing.T) {
+		o := NewObserver()
+		for i := range maxObservedOomsCapacity {
+			o.push(OomInfo{Memory: model.ResourceAmount(i)})
+		}
+		done := make(chan struct{})
+		go func() {
+			o.push(OomInfo{Memory: model.ResourceAmount(maxObservedOomsCapacity)})
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("push unexpectedly succeeded past maxObservedOomsCapacity")
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		drainedCount := 0
+		o.DrainObservedOoms(func(info OomInfo) {
+			assert.Equal(t, model.ResourceAmount(drainedCount), info.Memory)
+			drainedCount++
+		})
+		assert.Equal(t, maxObservedOomsCapacity, drainedCount)
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked push did not unblock after drain")
+		}
+
+		var extra []model.ResourceAmount
+		o.DrainObservedOoms(func(info OomInfo) {
+			extra = append(extra, info.Memory)
+		})
+		assert.Equal(t, []model.ResourceAmount{model.ResourceAmount(maxObservedOomsCapacity)}, extra)
+	})
+
+	t.Run("lazy GetObservedOomsChannel flushes buffered events FIFO and delegates subsequent pushes", func(t *testing.T) {
+		o := NewObserver()
+		for i := range 10 {
+			o.push(OomInfo{Memory: model.ResourceAmount(i)})
+		}
+		ch := o.GetObservedOomsChannel()
+		assert.Equal(t, maxObservedOomsCapacity, cap(ch))
+		assert.Nil(t, o.buf)
+		assert.Equal(t, 0, o.count)
+
+		o.push(OomInfo{Memory: 10})
+		for i := 0; i <= 10; i++ {
+			info := <-ch
+			assert.Equal(t, model.ResourceAmount(i), info.Memory)
+		}
+
+		// DrainObservedOoms also drains the materialized channel cleanly.
+		o.push(OomInfo{Memory: 99})
+		var got []model.ResourceAmount
+		o.DrainObservedOoms(func(info OomInfo) {
+			got = append(got, info.Memory)
+		})
+		assert.Equal(t, []model.ResourceAmount{99}, got)
+	})
 }

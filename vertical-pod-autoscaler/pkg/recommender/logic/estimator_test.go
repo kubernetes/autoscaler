@@ -190,3 +190,22 @@ func TestMinResourcesEstimator(t *testing.T) {
 	memoryEstimation := memoryEstimator.GetMemoryEstimation(s)
 	assert.Equal(t, 4e8, model.BytesFromMemoryAmount(memoryEstimation))
 }
+
+func TestConfidenceMultiplierNegativeSquaredExponent(t *testing.T) {
+	baseCPU := NewConstCPUEstimator(model.CPUAmountFromCores(4.0))
+	cpuEst := WithCPUConfidenceMultiplier(1.0, -2.0, baseCPU, defaultConfidenceInterval)
+	s := model.NewAggregateContainerState()
+	assert.Equal(t, model.ResourceAmount(0), cpuEst.GetCPUEstimation(s))
+
+	ts := anyTime
+	for range 60 * 24 {
+		s.AddSample(&model.ContainerUsageSample{
+			MeasureStart: ts,
+			Usage:        model.CPUAmountFromCores(1.0),
+			Resource:     model.ResourceCPU,
+		})
+		ts = ts.Add(time.Minute)
+	}
+	// confidence ~ (1439/1440), scale = 1 / (1 + 1/conf)^2 ~ 0.25 -> ~1.0 core
+	assert.InEpsilon(t, 1.0, model.CoresFromCPUAmount(cpuEst.GetCPUEstimation(s)), 0.01)
+}

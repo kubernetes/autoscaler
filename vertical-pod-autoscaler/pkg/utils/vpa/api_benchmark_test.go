@@ -19,13 +19,26 @@ package api
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
+	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	vpa_api "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/typed/autoscaling.k8s.io/v1"
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 )
+
+type benchmarkVPAClient struct {
+	vpa_api.VerticalPodAutoscalerInterface
+}
+
+func (*benchmarkVPAClient) Patch(context.Context, string, types.PatchType, []byte, metav1.PatchOptions, ...string) (*vpa_types.VerticalPodAutoscaler, error) {
+	return nil, nil
+}
 
 // BenchmarkFindParentControllerForPod measures resolving a pod's controller ownerReference
 // into the key handed to the ControllerFetcher. The fetcher is faked out, so this is the
@@ -55,4 +68,82 @@ func BenchmarkFindParentControllerForPod(b *testing.B) {
 	for b.Loop() {
 		_, _ = FindParentControllerForPod(ctx, pod, fetcher)
 	}
+}
+
+// BenchmarkUpdateVpaStatusIfNeeded measures VPA /status semantic comparison and
+// JSON patch serialization for both steady-state unchanged and changed statuses.
+func BenchmarkUpdateVpaStatusIfNeeded(b *testing.B) {
+	t0 := metav1.NewTime(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	gen := int64(7)
+	makeStatus := func(cpuTarget string) *vpa_types.VerticalPodAutoscalerStatus {
+		return &vpa_types.VerticalPodAutoscalerStatus{
+			ObservedGeneration: &gen,
+			Conditions: []vpa_types.VerticalPodAutoscalerCondition{{
+				Type:               vpa_types.RecommendationProvided,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: t0,
+			}},
+			Recommendation: &vpa_types.RecommendedPodResources{
+				ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+					{
+						ContainerName: "app",
+						Target: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse(cpuTarget),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+						LowerBound: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("100m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+						UpperBound: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("1500m"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+						UncappedTarget: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse(cpuTarget),
+							corev1.ResourceMemory: resource.MustParse("512Mi"),
+						},
+					},
+					{
+						ContainerName: "sidecar",
+						Target: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("50m"),
+							corev1.ResourceMemory: resource.MustParse("64Mi"),
+						},
+						LowerBound: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("25m"),
+							corev1.ResourceMemory: resource.MustParse("32Mi"),
+						},
+						UpperBound: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("200m"),
+							corev1.ResourceMemory: resource.MustParse("256Mi"),
+						},
+					},
+				},
+			},
+		}
+	}
+
+	client := &benchmarkVPAClient{}
+	oldStatus := makeStatus("250m")
+	unchangedStatus := makeStatus("250m")
+	changedStatus := makeStatus("300m")
+
+	b.Run("Unchanged", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := UpdateVpaStatusIfNeeded(client, "vpa-bench", unchangedStatus, oldStatus); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Changed", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := UpdateVpaStatusIfNeeded(client, "vpa-bench", changedStatus, oldStatus); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
