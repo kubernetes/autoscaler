@@ -1,8 +1,8 @@
 module k8s.io/autoscaler/cluster-autoscaler
 
-go 1.26.0
+go 1.27.0
 
-godebug default=go1.26
+godebug default=go1.27
 
 require (
 	cloud.google.com/go/compute/metadata v0.9.0
@@ -49,7 +49,7 @@ require (
 	k8s.io/api v0.37.2
 	k8s.io/apimachinery v0.37.2
 	k8s.io/apiserver v0.37.2
-	k8s.io/autoscaler/cluster-autoscaler/apis v0.0.0-20260717085528-eec9bc4dc1d2
+	k8s.io/autoscaler/cluster-autoscaler/apis v0.0.0-20261211051522-ed8ce992f5b2
 	k8s.io/client-go v0.37.2
 	k8s.io/cloud-provider-aws v1.35.1
 	k8s.io/cloud-provider-gcp/providers v0.28.2
@@ -323,7 +323,9 @@ replace k8s.io/kms => k8s.io/kms v0.37.0
 
 replace k8s.io/endpointslice => k8s.io/endpointslice v0.37.0
 
-replace k8s.io/autoscaler/cluster-autoscaler/apis => ./apis
+// TODO: uncomment once upgrade to 1.38 is complete (both apis and sigs.k8s.io/cluster-autoscaler
+// are upgraded). During the upgrade it needs to be commented out due to diamond dependency conflict.
+//replace k8s.io/autoscaler/cluster-autoscaler/apis => ./apis
 
 replace k8s.io/cri-client => k8s.io/cri-client v0.37.0
 
