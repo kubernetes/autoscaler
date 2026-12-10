@@ -67,6 +67,8 @@ func TestProcessVPAUpdateConfigUnsupported(t *testing.T) {
 	assert.NoError(t, r.clusterState.AddOrUpdateVpa(observedVpa, labels.Everything()))
 	vpa := r.clusterState.VPAs()[model.VpaID{Namespace: "default", VpaName: "vpa"}]
 	vpa.ContainersInitialAggregateState["app"] = model.NewAggregateContainerState()
+	processVPAUpdate(r, vpa, observedVpa)
+	assert.True(t, vpa.HasRecommendation())
 
 	vpa.SetCondition(vpaautoscalingv1.ConfigUnsupported, true, "", "")
 	processVPAUpdate(r, vpa, observedVpa)
