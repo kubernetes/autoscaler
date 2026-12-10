@@ -44,6 +44,40 @@ func (*mockPodResourceRecommender) GetRecommendedPodResources(containerNameToAgg
 	return logic.RecommendedPodResources{}
 }
 
+// perContainerPodResourceRecommender recommends 1 CPU for every container it's given.
+type perContainerPodResourceRecommender struct{}
+
+func (*perContainerPodResourceRecommender) GetRecommendedPodResources(containerNameToAggregateStateMap model.ContainerNameToAggregateStateMap) logic.RecommendedPodResources {
+	resources := logic.RecommendedPodResources{}
+	for containerName := range containerNameToAggregateStateMap {
+		cpu := model.Resources{model.ResourceCPU: model.CPUAmountFromCores(1)}
+		resources[containerName] = logic.RecommendedContainerResources{Target: cpu, LowerBound: cpu, UpperBound: cpu}
+	}
+	return resources
+}
+
+func TestProcessVPAUpdateConfigUnsupported(t *testing.T) {
+	observedVpa := test.VerticalPodAutoscaler().WithName("vpa").WithNamespace("default").WithContainer("app").Get()
+	r := &recommender{
+		clusterState:                model.NewClusterState(time.Minute),
+		vpaClient:                   vpa_fake.NewSimpleClientset(observedVpa).AutoscalingV1(), //nolint:staticcheck // https://github.com/kubernetes/autoscaler/issues/8954
+		podResourceRecommender:      &perContainerPodResourceRecommender{},
+		recommendationPostProcessor: []RecommendationPostProcessor{},
+	}
+	assert.NoError(t, r.clusterState.AddOrUpdateVpa(observedVpa, labels.Everything()))
+	vpa := r.clusterState.VPAs()[model.VpaID{Namespace: "default", VpaName: "vpa"}]
+	vpa.ContainersInitialAggregateState["app"] = model.NewAggregateContainerState()
+
+	vpa.SetCondition(vpaautoscalingv1.ConfigUnsupported, true, "", "")
+	processVPAUpdate(r, vpa, observedVpa)
+	assert.False(t, vpa.HasRecommendation())
+	assert.Contains(t, vpa.ContainersInitialAggregateState, "app")
+
+	vpa.DeleteCondition(vpaautoscalingv1.ConfigUnsupported)
+	processVPAUpdate(r, vpa, observedVpa)
+	assert.True(t, vpa.HasRecommendation())
+}
+
 // TestProcessUpdateVPAsConcurrency tests processVPAUpdate for race conditions when run concurrently
 func TestProcessUpdateVPAsConcurrency(t *testing.T) {
 	updateWorkerCount := 10
