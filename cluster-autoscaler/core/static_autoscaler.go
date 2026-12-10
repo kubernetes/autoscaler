@@ -721,7 +721,10 @@ func (a *StaticAutoscaler) isScaleDownInCooldown(currentTime time.Time) bool {
 
 // Sets the target size of node groups to the current number of nodes in them
 // if the difference was constant for a prolonged time. Returns true if managed
-// to fix something.
+// to fix something. A failure to decrease the size of one node group (for
+// example because the provider refuses to go below the group's min size) is
+// logged and does not stop the remaining node groups from being processed, nor
+// the rest of the autoscaling iteration.
 func fixNodeGroupSize(context *context.AutoscalingContext, clusterStateRegistry *clusterstate.ClusterStateRegistry, currentTime time.Time) (bool, error) {
 	fixed := false
 	for _, nodeGroup := range context.CloudProvider.NodeGroups() {
@@ -741,7 +744,10 @@ func fixNodeGroupSize(context *context.AutoscalingContext, clusterStateRegistry 
 					incorrectSize.CurrentSize,
 					delta)
 				if err := nodeGroup.DecreaseTargetSize(delta); err != nil {
-					return fixed, fmt.Errorf("failed to decrease %s: %v", nodeGroup.Id(), err)
+					klog.Warningf("Failed to decrease size of %s, skipping it: %v", nodeGroup.Id(), err)
+					// The iteration is no longer aborted, so keep counting the failure in errors_total.
+					metrics.RegisterError(caerrors.ToAutoscalerError(caerrors.CloudProviderError, err))
+					continue
 				}
 				fixed = true
 			}
