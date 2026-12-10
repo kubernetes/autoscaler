@@ -783,6 +783,8 @@ func fixNodeGroupSize(autoscalingCtx *ca_context.AutoscalingContext, clusterStat
 					delta)
 				if err := nodeGroup.DecreaseTargetSize(delta); err != nil {
 					klog.Warningf("Failed to decrease size of %s, skipping it: %v", nodeGroup.Id(), err)
+					// The iteration is no longer aborted, so keep counting the failure in errors_total.
+					metrics.RegisterError(caerrors.ToAutoscalerError(caerrors.CloudProviderError, err))
 					continue
 				}
 				fixed = true
