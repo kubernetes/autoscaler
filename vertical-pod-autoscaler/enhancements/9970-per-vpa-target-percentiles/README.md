@@ -118,11 +118,11 @@ The target estimators become parameterized: the effective target is carried on t
 
 The Updater evicts a pod when its current request is below the lower bound or above the upper bound recommendation (`pkg/updater/priority/priority_processor.go`). The target is what gets applied to the pod. So if the target is read at a percentile above the upper bound percentile (or below the lower one), every pod resized to the target is immediately outside the bounds again, and the Updater evicts it on every pass.
 
-This can happen today with the global flags alone, since nothing checks their order. A per-VPA target makes it easier to hit: a target of 99 with the default upper bound of 95 is enough.
+This can already happen with the global flags, since nothing checks their order. A per-VPA target makes it more likely, because the person writing the VPA sets the target but can't see the Recommender's bound flags. For example, a target of 99 is out of range with the default upper bound of 95.
 
 The check needs the Recommender's flags, so it can't be done in the API schema or the admission webhook. Instead:
 
-- **Recommender:** on each status update, it compares every per-container target against its own `--recommendation-lower-bound-*-percentile` and `--recommendation-upper-bound-*-percentile` flags. If one is out of range, it sets `ConfigInvalid=True` with a message naming the container and resource, e.g. `container "app": cpu target percentile 99 is outside the recommender's bound percentiles [50, 95]`. Otherwise it removes the condition. Recommendations are still computed and published.
+- **Recommender:** on each status update, it compares every per-container target against its own `--recommendation-lower-bound-*-percentile` and `--recommendation-upper-bound-*-percentile` flags. If one is out of range, it sets `ConfigInvalid=True` with a message naming the container, the resource and the bound it's past, e.g. `container "app": cpu target percentile 99 is above the recommender's upper bound percentile of 95`. Otherwise it removes the condition. Recommendations are still computed and published.
 - **Updater:** skips VPAs with `ConfigInvalid=True`. No evictions or in-place updates happen until the target is fixed.
 
 The check is based only on percentiles, so it doesn't need to wait for any history. The condition shows up on the first Recommender loop after the VPA is created or changed. The Admission Controller still applies the recommendation to new pods, so pods created by the workload itself (scale-up, rollout) get the per-VPA target.

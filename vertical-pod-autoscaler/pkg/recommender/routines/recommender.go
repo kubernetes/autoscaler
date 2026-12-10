@@ -92,9 +92,14 @@ func invalidTargetPercentileMessage(policy *vpaautoscalingv1.PodResourcePolicy, 
 		if rp == nil {
 			return ""
 		}
-		if target := float64(rp.Target) / 100.0; target < lower || target > upper {
-			return fmt.Sprintf("container %q: %s target percentile %d is outside the recommender's bound percentiles [%.4g, %.4g]",
-				container, resource, rp.Target, lower*100, upper*100)
+		target := float64(rp.Target) / 100.0
+		if target > upper {
+			return fmt.Sprintf("container %q: %s target percentile %d is above the recommender's upper bound percentile of %.4g",
+				container, resource, rp.Target, upper*100)
+		}
+		if target < lower {
+			return fmt.Sprintf("container %q: %s target percentile %d is below the recommender's lower bound percentile of %.4g",
+				container, resource, rp.Target, lower*100)
 		}
 		return ""
 	}

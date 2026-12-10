@@ -505,12 +505,12 @@ func TestInvalidTargetPercentileMessage(t *testing.T) {
 		{
 			name:     "cpu target above upper bound",
 			policy:   percentilePolicy("app", 99, 0),
-			expected: `container "app": cpu target percentile 99 is outside the recommender's bound percentiles [50, 95]`,
+			expected: `container "app": cpu target percentile 99 is above the recommender's upper bound percentile of 95`,
 		},
 		{
 			name:     "memory target below lower bound",
 			policy:   percentilePolicy("*", 0, 40),
-			expected: `container "*": memory target percentile 40 is outside the recommender's bound percentiles [50, 95]`,
+			expected: `container "*": memory target percentile 40 is below the recommender's lower bound percentile of 50`,
 		},
 	}
 	for _, tc := range testCases {
