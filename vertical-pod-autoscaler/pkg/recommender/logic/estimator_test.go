@@ -64,7 +64,7 @@ func TestPercentileEstimator(t *testing.T) {
 
 // Verifies that the target percentile estimators honor the per-container
 // override on AggregateContainerState, that the plain percentile estimators
-// (no override hook) ignore it, and that the target estimator falls back to
+// ignore it, and that the target estimator falls back to
 // the global percentile when unset.
 func TestTargetPercentileEstimatorOverride(t *testing.T) {
 	config := model.GetAggregationsConfig()
@@ -98,7 +98,7 @@ func TestTargetPercentileEstimatorOverride(t *testing.T) {
 	assert.Greater(t, targetCPU.GetCPUEstimation(withOverride), targetCPU.GetCPUEstimation(noOverride))
 	assert.Greater(t, targetMem.GetMemoryEstimation(withOverride), targetMem.GetMemoryEstimation(noOverride))
 
-	// Plain estimator has no override hook and ignores it entirely.
+	// Plain estimator ignores the override.
 	assert.Equal(t, plainCPU.GetCPUEstimation(noOverride), plainCPU.GetCPUEstimation(withOverride))
 	assert.Equal(t, plainMem.GetMemoryEstimation(noOverride), plainMem.GetMemoryEstimation(withOverride))
 
