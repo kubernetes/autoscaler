@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -2618,56 +2619,81 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	assert.Equal(t, "ng1/-2", change)
 }
 
+// orderedNodeGroupsProvider returns the node groups sorted by id. The test
+// provider keeps them in a map, so without this the order in which
+// fixNodeGroupSize visits them would change from run to run.
+type orderedNodeGroupsProvider struct {
+	*testprovider.TestCloudProvider
+}
+
+func (p orderedNodeGroupsProvider) NodeGroups() []cloudprovider.NodeGroup {
+	groups := p.TestCloudProvider.NodeGroups()
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Id() < groups[j].Id() })
+	return groups
+}
+
 func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
-	sizeChanges := make(chan string, 10)
-	now := time.Now()
-
-	failingNode := BuildTestNode("failing-1", 1000, 1000)
-	failingNode.Spec.ProviderID = "failing-1"
-	fixableNode := BuildTestNode("fixable-1", 1000, 1000)
-	fixableNode.Spec.ProviderID = "fixable-1"
-	provider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodegroup string, delta int) error {
-		if nodegroup == "failing" {
-			// Mimics a provider that refuses to go below the group's min size.
-			return fmt.Errorf("min size reached")
-		}
-		sizeChanges <- fmt.Sprintf("%s/%d", nodegroup, delta)
-		return nil
-	}).Build()
-	// The failing group is registered first so that an error from it would
-	// previously stop the loop before the fixable group is reached.
-	provider.AddNodeGroup("failing", 3, 3, 3)
-	provider.AddNode("failing", failingNode)
-	provider.AddNodeGroup("fixable", 1, 10, 3)
-	provider.AddNode("fixable", fixableNode)
-
-	fakeClient := &fake.Clientset{}
-	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
-
-	autoscalingCtx := &ca_context.AutoscalingContext{
-		AutoscalingOptions: config.AutoscalingOptions{
-			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
-				MaxNodeProvisionTime: 45 * time.Minute,
-			},
-		},
-		CloudProvider: provider,
+	// The failing group is visited first in one case and last in the other, so
+	// that stopping at the first failure is caught whatever the order.
+	testCases := map[string]struct {
+		failing string
+		fixable string
+	}{
+		"failing group visited first": {failing: "a-failing", fixable: "b-fixable"},
+		"failing group visited last":  {failing: "b-failing", fixable: "a-fixable"},
 	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			sizeChanges := make(chan string, 10)
+			now := time.Now()
 
-	clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.AutoscalingOptions.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
-		MaxTotalUnreadyPercentage: 10,
-		OkTotalUnreadyCount:       1,
-	}))
-	err := clusterState.UpdateNodes([]*apiv1.Node{failingNode, fixableNode}, now.Add(-time.Hour))
-	assert.NoError(t, err)
+			failingNode := BuildTestNode("failing-1", 1000, 1000)
+			failingNode.Spec.ProviderID = "failing-1"
+			fixableNode := BuildTestNode("fixable-1", 1000, 1000)
+			fixableNode.Spec.ProviderID = "fixable-1"
+			testProvider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodegroup string, delta int) error {
+				if nodegroup == tc.failing {
+					// Mimics a provider that refuses to go below the group's min size.
+					return fmt.Errorf("min size reached")
+				}
+				sizeChanges <- fmt.Sprintf("%s/%d", nodegroup, delta)
+				return nil
+			}).Build()
+			testProvider.AddNodeGroup(tc.failing, 3, 3, 3)
+			testProvider.AddNode(tc.failing, failingNode)
+			testProvider.AddNodeGroup(tc.fixable, 1, 10, 3)
+			testProvider.AddNode(tc.fixable, fixableNode)
+			provider := orderedNodeGroupsProvider{testProvider}
 
-	// The failing group must not abort the fix of the other group, and its
-	// error must not be returned to the caller (which would fail the whole
-	// autoscaling iteration).
-	fixed, err := fixNodeGroupSize(autoscalingCtx, clusterState, now)
-	assert.NoError(t, err)
-	assert.True(t, fixed)
-	change := core_utils.GetStringFromChan(sizeChanges)
-	assert.Equal(t, "fixable/-2", change)
+			fakeClient := &fake.Clientset{}
+			fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+			autoscalingCtx := &ca_context.AutoscalingContext{
+				AutoscalingOptions: config.AutoscalingOptions{
+					NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+						MaxNodeProvisionTime: 45 * time.Minute,
+					},
+				},
+				CloudProvider: provider,
+			}
+
+			clusterState := clusterstate.NewClusterStateRegistry(provider, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(autoscalingCtx.AutoscalingOptions.NodeGroupDefaults), nil, clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{
+				MaxTotalUnreadyPercentage: 10,
+				OkTotalUnreadyCount:       1,
+			}))
+			err := clusterState.UpdateNodes([]*apiv1.Node{failingNode, fixableNode}, now.Add(-time.Hour))
+			assert.NoError(t, err)
+
+			// The failing group must not stop the other group from being fixed,
+			// and its error must not be returned to the caller (which would fail
+			// the whole autoscaling iteration).
+			fixed, err := fixNodeGroupSize(autoscalingCtx, clusterState, now)
+			assert.NoError(t, err)
+			assert.True(t, fixed)
+			change := core_utils.GetStringFromChan(sizeChanges)
+			assert.Equal(t, tc.fixable+"/-2", change)
+		})
+	}
 }
 
 func TestRemoveOldUnregisteredNodes(t *testing.T) {
