@@ -1243,3 +1243,27 @@ func TestInitFromCheckpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldIgnoreNamespace(t *testing.T) {
+	tests := []struct {
+		name       string
+		list       []string
+		ignored    []string
+		namespace  string
+		wantIgnore bool
+	}{
+		{name: "nil list", list: nil, namespace: "b", wantIgnore: false},
+		{name: "all namespaces", list: []string{""}, namespace: "b", wantIgnore: false},
+		{name: "one namespace, match", list: []string{"a"}, namespace: "a", wantIgnore: false},
+		{name: "one namespace, no match", list: []string{"a"}, namespace: "b", wantIgnore: true},
+		{name: "two namespaces, match", list: []string{"a", "b"}, namespace: "b", wantIgnore: false},
+		{name: "two namespaces, no match", list: []string{"a", "b"}, namespace: "c", wantIgnore: true},
+		{name: "all namespaces, ignored", list: []string{""}, ignored: []string{"b"}, namespace: "b", wantIgnore: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			feeder := &clusterStateFeeder{vpaObjectNamespaces: tc.list, ignoredNamespaces: tc.ignored}
+			assert.Equal(t, tc.wantIgnore, feeder.shouldIgnoreNamespace(tc.namespace))
+		})
+	}
+}

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"k8s.io/client-go/informers"
@@ -42,6 +41,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/limitrange"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics"
 	metrics_admission "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/admission"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/server"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
@@ -70,10 +70,10 @@ func main() {
 	defer close(stopCh)
 
 	vpaClient := vpa_clientset.NewForConfigOrDie(kubeConfig)
-	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), config.CommonFlags.VpaObjectNamespace)
+	namespaces := config.CommonFlags.VpaObjectNamespaces()
+	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), namespaces)
 	kubeClient := kube_client.NewForConfigOrDie(kubeConfig)
-	factory := informers.NewSharedInformerFactoryWithOptions(kubeClient, defaultResyncPeriod,
-		informers.WithNamespace(config.CommonFlags.VpaObjectNamespace),
+	factory := multinamespace.NewFactories(kubeClient, namespaces, defaultResyncPeriod,
 		informers.WithTransform(client.StripManagedFields),
 	)
 	targetSelectorFetcher := target.NewVpaTargetSelectorFetcher(kubeConfig, kubeClient, factory, stopCh)
@@ -134,24 +134,9 @@ func main() {
 		Addr:      fmt.Sprintf(":%d", config.Port),
 		TLSConfig: configTLS(*config.CertsConfiguration, config.MinTlsVersion, config.Ciphers, stopCh, mutatingWebhookClient),
 	}
-	url := fmt.Sprintf("%v:%v", config.WebhookAddress, config.WebhookPort)
-	ignoredNamespaces := strings.Split(config.CommonFlags.IgnoredVpaObjectNamespaces, ",")
 	go func() {
 		if config.RegisterWebhook {
-			selfRegistration(
-				kubeClient,
-				readFile(config.CertsConfiguration.ClientCaFile),
-				webHookDelay,
-				config.Namespace,
-				config.ServiceName,
-				url,
-				config.RegisterByURL,
-				int32(config.WebhookTimeout),
-				config.CommonFlags.VpaObjectNamespace,
-				ignoredNamespaces,
-				config.WebhookFailurePolicy,
-				config.WebhookLabels,
-			)
+			selfRegistration(kubeClient, readFile(config.CertsConfiguration.ClientCaFile), webHookDelay, config)
 		}
 		// Start status updates after the webhook is initialized.
 		statusUpdater.Run(stopCh)

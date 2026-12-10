@@ -22,7 +22,6 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -55,6 +54,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/limitrange"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics"
 	metrics_updater "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/updater"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/server"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
@@ -157,13 +157,12 @@ func run(healthCheck *metrics.HealthCheck, commonFlag *common.CommonFlags) {
 	kubeConfig := common.CreateKubeConfigOrDie(commonFlag.KubeConfig, float32(commonFlag.KubeApiQps), int(commonFlag.KubeApiBurst))
 	kubeClient := kube_client.NewForConfigOrDie(kubeConfig)
 	vpaClient := vpa_clientset.NewForConfigOrDie(kubeConfig)
-	kubeFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, defaultResyncPeriod,
-		informers.WithNamespace(commonFlag.VpaObjectNamespace),
+	namespaces := commonFlag.VpaObjectNamespaces()
+	kubeFactory := multinamespace.NewFactories(kubeClient, namespaces, defaultResyncPeriod,
 		informers.WithTransform(client.StripManagedFields),
 	)
 
-	podInformerFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, defaultResyncPeriod,
-		informers.WithNamespace(commonFlag.VpaObjectNamespace),
+	podInformerFactory := multinamespace.NewFactories(kubeClient, namespaces, defaultResyncPeriod,
 		informers.WithTransform(client.StripManagedFields),
 		informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
 			// Filter out unscheduled pods and pods in terminal phases (Succeeded/Failed)
@@ -188,7 +187,7 @@ func run(healthCheck *metrics.HealthCheck, commonFlag *common.CommonFlags) {
 		admissionControllerStatusNamespace = config.AdmissionControllerStatusLeaseNamespace
 	}
 
-	ignoredNamespaces := strings.Split(commonFlag.IgnoredVpaObjectNamespaces, ",")
+	ignoredNamespaces := commonFlag.IgnoredNamespaces()
 
 	recommendationProvider := recommendation.NewProvider(limitRangeCalculator, vpa_api_util.NewCappingRecommendationProcessor(limitRangeCalculator))
 
@@ -216,7 +215,7 @@ func run(healthCheck *metrics.HealthCheck, commonFlag *common.CommonFlags) {
 		targetSelectorFetcher,
 		controllerFetcher,
 		priority.NewProcessor(),
-		commonFlag.VpaObjectNamespace,
+		namespaces,
 		ignoredNamespaces,
 		calculators,
 	)
