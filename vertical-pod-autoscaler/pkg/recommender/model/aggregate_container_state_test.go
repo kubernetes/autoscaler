@@ -452,7 +452,7 @@ func TestUpdateFromPolicyRecommendationPercentiles(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.PerVPAConfig, tc.featureEnabled)
 			cs := NewAggregateContainerState()
 			cs.UpdateFromPolicy(tc.policy)
-			got := [2]float64{cs.GetTargetCPUPercentile(), cs.GetTargetMemoryPercentile()}
+			got := [2]float64{cs.TargetCPUPercentile, cs.TargetMemoryPercentile}
 			assert.Equal(t, tc.expected, got)
 		})
 	}
@@ -470,13 +470,13 @@ func TestUpdateFromPolicyRecommendationPercentilesReset(t *testing.T) {
 			Memory: &vpa_types.ResourcePercentiles{Target: 80},
 		},
 	})
-	assert.Equal(t, 0.95, cs.GetTargetCPUPercentile())
-	assert.Equal(t, 0.8, cs.GetTargetMemoryPercentile())
+	assert.Equal(t, 0.95, cs.TargetCPUPercentile)
+	assert.Equal(t, 0.8, cs.TargetMemoryPercentile)
 
 	// Re-applying a policy without the fields must clear the previous overrides.
 	cs.UpdateFromPolicy(&vpa_types.ContainerResourcePolicy{})
-	assert.Equal(t, float64(0), cs.GetTargetCPUPercentile())
-	assert.Equal(t, float64(0), cs.GetTargetMemoryPercentile())
+	assert.Equal(t, float64(0), cs.TargetCPUPercentile)
+	assert.Equal(t, float64(0), cs.TargetMemoryPercentile)
 }
 
 func TestAggregateContainerStateIsExpiredWithCustomIntervalCount(t *testing.T) {

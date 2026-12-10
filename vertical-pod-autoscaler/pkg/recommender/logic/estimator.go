@@ -48,18 +48,20 @@ type combinedEstimator struct {
 
 type percentileCPUEstimator struct {
 	percentile float64
-	// overrideFn, when non-nil, returns the per-container CPU percentile override
-	// from the AggregateContainerState (0 if unset). A positive value replaces the
-	// construction-time global percentile.
-	overrideFn func(*model.AggregateContainerState) float64
 }
 
 type percentileMemoryEstimator struct {
 	percentile float64
-	// overrideFn, when non-nil, returns the per-container memory percentile override
-	// from the AggregateContainerState (0 if unset). A positive value replaces the
-	// construction-time global percentile.
-	overrideFn func(*model.AggregateContainerState) float64
+}
+
+// targetPercentileCPUEstimator uses the container's CPU target percentile when set.
+type targetPercentileCPUEstimator struct {
+	defaultPercentile float64
+}
+
+// targetPercentileMemoryEstimator uses the container's memory target percentile when set.
+type targetPercentileMemoryEstimator struct {
+	defaultPercentile float64
 }
 
 // margins
@@ -105,29 +107,29 @@ func NewCombinedEstimator(cpuEstimator CPUEstimator, memoryEstimator MemoryEstim
 
 // NewPercentileCPUEstimator returns a new percentileCPUEstimator that uses provided percentile.
 func NewPercentileCPUEstimator(percentile float64) CPUEstimator {
-	return &percentileCPUEstimator{percentile: percentile}
-}
-
-// NewTargetPercentileCPUEstimator returns a percentileCPUEstimator that prefers the
-// per-container CPU target percentile override (when set) over the given global percentile.
-func NewTargetPercentileCPUEstimator(percentile float64) CPUEstimator {
-	return &percentileCPUEstimator{percentile: percentile, overrideFn: (*model.AggregateContainerState).GetTargetCPUPercentile}
+	return &percentileCPUEstimator{percentile}
 }
 
 // NewPercentileMemoryEstimator returns a new percentileMemoryEstimator that uses provided percentile.
 func NewPercentileMemoryEstimator(percentile float64) MemoryEstimator {
-	return &percentileMemoryEstimator{percentile: percentile}
-}
-
-// NewTargetPercentileMemoryEstimator returns a percentileMemoryEstimator that prefers the
-// per-container memory target percentile override (when set) over the given global percentile.
-func NewTargetPercentileMemoryEstimator(percentile float64) MemoryEstimator {
-	return &percentileMemoryEstimator{percentile: percentile, overrideFn: (*model.AggregateContainerState).GetTargetMemoryPercentile}
+	return &percentileMemoryEstimator{percentile}
 }
 
 // NewMemoryEstimator returns a new percentileMemoryEstimator that uses provided percentile.
 func NewMemoryEstimator(percentile float64) MemoryEstimator {
-	return &percentileMemoryEstimator{percentile: percentile}
+	return &percentileMemoryEstimator{percentile}
+}
+
+// NewTargetPercentileCPUEstimator returns a CPU estimator that uses the container's
+// target percentile when set, and the given percentile otherwise.
+func NewTargetPercentileCPUEstimator(percentile float64) CPUEstimator {
+	return &targetPercentileCPUEstimator{defaultPercentile: percentile}
+}
+
+// NewTargetPercentileMemoryEstimator returns a memory estimator that uses the container's
+// target percentile when set, and the given percentile otherwise.
+func NewTargetPercentileMemoryEstimator(percentile float64) MemoryEstimator {
+	return &targetPercentileMemoryEstimator{defaultPercentile: percentile}
 }
 
 // GetCPUEstimation returns the CPU estimation for the given AggregateContainerState.
@@ -175,21 +177,25 @@ func WithMemoryConfidenceMultiplier(multiplier, exponent float64, baseEstimator 
 }
 
 func (e *percentileCPUEstimator) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
-	percentile := e.percentile
-	if e.overrideFn != nil {
-		if override := e.overrideFn(s); override > 0 {
-			percentile = override
-		}
+	return model.CPUAmountFromCores(s.AggregateCPUUsage.Percentile(e.percentile))
+}
+
+func (e *percentileMemoryEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	return model.MemoryAmountFromBytes(s.AggregateMemoryPeaks.Percentile(e.percentile))
+}
+
+func (e *targetPercentileCPUEstimator) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	percentile := e.defaultPercentile
+	if s.TargetCPUPercentile > 0 {
+		percentile = s.TargetCPUPercentile
 	}
 	return model.CPUAmountFromCores(s.AggregateCPUUsage.Percentile(percentile))
 }
 
-func (e *percentileMemoryEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
-	percentile := e.percentile
-	if e.overrideFn != nil {
-		if override := e.overrideFn(s); override > 0 {
-			percentile = override
-		}
+func (e *targetPercentileMemoryEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	percentile := e.defaultPercentile
+	if s.TargetMemoryPercentile > 0 {
+		percentile = s.TargetMemoryPercentile
 	}
 	return model.MemoryAmountFromBytes(s.AggregateMemoryPeaks.Percentile(percentile))
 }

@@ -91,10 +91,6 @@ type ContainerStateAggregator interface {
 	GetOOMMinBumpUp() float64
 	// GetMemoryAggregationIntervalDuration returns the memory aggregation interval for this container.
 	GetMemoryAggregationIntervalDuration() time.Duration
-	// GetTargetCPUPercentile returns the CPU target percentile override for this container (0 if unset).
-	GetTargetCPUPercentile() float64
-	// GetTargetMemoryPercentile returns the memory target percentile override for this container (0 if unset).
-	GetTargetMemoryPercentile() float64
 }
 
 // AggregateContainerState holds input signals aggregated from a set of containers.
@@ -186,16 +182,6 @@ func (a *AggregateContainerState) GetOOMBumpUpRatio() float64 {
 // GetOOMMinBumpUp returns the minimum absolute increase in memory recommendation in case of OOM
 func (a *AggregateContainerState) GetOOMMinBumpUp() float64 {
 	return a.OOMMinBumpUp
-}
-
-// GetTargetCPUPercentile returns the per-container CPU target percentile override, or 0 if unset.
-func (a *AggregateContainerState) GetTargetCPUPercentile() float64 {
-	return a.TargetCPUPercentile
-}
-
-// GetTargetMemoryPercentile returns the per-container memory target percentile override, or 0 if unset.
-func (a *AggregateContainerState) GetTargetMemoryPercentile() float64 {
-	return a.TargetMemoryPercentile
 }
 
 // GetMemoryAggregationIntervalDuration returns the memory aggregation interval for this container state.
@@ -508,18 +494,6 @@ func (p *ContainerStateAggregatorProxy) GetOOMMinBumpUp() float64 {
 func (p *ContainerStateAggregatorProxy) GetOOMBumpUpRatio() float64 {
 	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
 	return aggregator.GetOOMBumpUpRatio()
-}
-
-// GetTargetCPUPercentile returns the per-container CPU target percentile override.
-func (p *ContainerStateAggregatorProxy) GetTargetCPUPercentile() float64 {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetTargetCPUPercentile()
-}
-
-// GetTargetMemoryPercentile returns the per-container memory target percentile override.
-func (p *ContainerStateAggregatorProxy) GetTargetMemoryPercentile() float64 {
-	aggregator := p.cluster.findOrCreateAggregateContainerState(p.containerID)
-	return aggregator.GetTargetMemoryPercentile()
 }
 
 // GetMemoryAggregationIntervalDuration returns the memory aggregation interval from the underlying aggregate container state.
