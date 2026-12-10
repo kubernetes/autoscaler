@@ -25,8 +25,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
 
@@ -389,6 +391,34 @@ func TestUseAggregationIfMatching(t *testing.T) {
 			assert.Equal(t, tc.expectedUpdateMode, aggregationUnderTest.GetUpdateMode())
 		})
 	}
+}
+
+// A container's own policy replaces the "*" policy, so a percentile it doesn't
+// set uses the global flag, not the "*" value.
+func TestUseAggregationIfMatchingTargetPercentiles(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.PerVPAConfig, true)
+	vpa := NewVpa(VpaID{Namespace: "ns", VpaName: "vpa"}, labels.Everything(), anyTime)
+	vpa.SetResourcePolicy(&vpa_types.PodResourcePolicy{
+		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+			{
+				ContainerName:             "*",
+				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{CPU: &vpa_types.ResourcePercentiles{Target: 95}},
+			},
+			{
+				ContainerName:             "app",
+				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{Memory: &vpa_types.ResourcePercentiles{Target: 80}},
+			},
+		},
+	})
+	app := NewAggregateContainerState()
+	sidecar := NewAggregateContainerState()
+	vpa.UseAggregationIfMatching(mockAggregateStateKey{namespace: "ns", containerName: "app"}, app)
+	vpa.UseAggregationIfMatching(mockAggregateStateKey{namespace: "ns", containerName: "sidecar"}, sidecar)
+
+	assert.Equal(t, float64(0), app.TargetCPUPercentile)
+	assert.Equal(t, 0.8, app.TargetMemoryPercentile)
+	assert.Equal(t, 0.95, sidecar.TargetCPUPercentile)
+	assert.Equal(t, float64(0), sidecar.TargetMemoryPercentile)
 }
 
 func TestDeleteAggregation(t *testing.T) {

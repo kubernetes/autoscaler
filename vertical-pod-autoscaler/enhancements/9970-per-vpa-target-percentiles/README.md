@@ -100,13 +100,13 @@ The target is a plain integer (`int32`, `[1, 100]`) rather than a `resource.Quan
 
 ### Effective-Value Resolution
 
-Targets resolve per resource:
+Targets resolve the same way as the other `containerPolicies` fields:
 
-1. `containerPolicies` entry matching the container's name, if it sets the resource's target.
-2. `containerPolicies` entry with `containerName: "*"`, if it sets it.
-3. The global `--target-{cpu,memory}-percentile` flag.
+1. The `containerPolicies` entry matching the container's name, if there is one.
+2. Otherwise, the entry with `containerName: "*"`.
+3. A resource that entry doesn't set uses the global `--target-{cpu,memory}-percentile` flag.
 
-CPU and memory resolve independently.
+A named entry replaces the `"*"` entry as a whole. With `"*"` setting CPU to 95 and `app` setting memory to 80, `app` uses memory 80 and the global CPU flag.
 
 ### Recommender Integration
 
@@ -156,7 +156,7 @@ The feature is internal to the VPA controllers and depends on no new Kubernetes 
 
 **Unit tests:**
 
-- Effective-value resolution: the target is set from the policy, reset when removed, and ignored when the gate is disabled; CPU and memory resolve independently.
+- Effective-value resolution: the target is set from the policy, reset when removed, and ignored when the gate is disabled; CPU and memory resolve independently, and a named entry replaces the `"*"` entry.
 - Estimator behaviour: the target estimator uses the per-container percentile when set and the global value otherwise; the lower and upper bound estimators ignore it.
 - Recommender: `ConfigInvalid` is set for a target above the upper bound or below the lower bound, not set at or inside the bounds, cleared once the target is fixed, and cleared when the gate is disabled.
 - Updater: no evictions for a VPA with `ConfigInvalid=True`; normal evictions when it's `False` or absent.
