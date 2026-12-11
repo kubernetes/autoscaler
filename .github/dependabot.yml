@@ -118,9 +118,9 @@ updates:
       update-types: ["version-update:semver-minor"]
     - dependency-name: "sigs.k8s.io/controller-runtime"
       update-types: ["version-update:semver-minor"]
-    # skewer v2.1+ requires armcompute/v9; this branch uses armcompute/v7.
+    # skewer v2.0.5+ requires armcompute/v8 or later; this branch uses armcompute/v7.
     - dependency-name: "github.com/Azure/skewer/v2"
-      update-types: ["version-update:semver-minor"]
+      versions: [">= 2.0.5"]
     # Update providers manually.
     - dependency-name: "k8s.io/cloud-provider-aws"
     - dependency-name: "k8s.io/cloud-provider-aws/*"
