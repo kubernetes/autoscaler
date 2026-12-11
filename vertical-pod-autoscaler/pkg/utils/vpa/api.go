@@ -17,19 +17,24 @@ limitations under the License.
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
@@ -84,29 +89,371 @@ type patchRecord struct {
 	Value any    `json:"value"`
 }
 
-func patchVpaStatus(vpaClient vpa_api.VerticalPodAutoscalerInterface, vpaName string, patches []patchRecord) (result *vpa_types.VerticalPodAutoscaler, err error) {
-	bytes, err := json.Marshal(patches)
-	if err != nil {
-		klog.ErrorS(err, "Cannot marshal VPA status patches", "patches", patches)
-		return nil, err
+func resourceListSemanticEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok {
+			return false
+		}
+		if va != vb && va.Cmp(vb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func vpaStatusSemanticEqual(a, b *vpa_types.VerticalPodAutoscalerStatus) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if (a.ObservedGeneration == nil) != (b.ObservedGeneration == nil) {
+		return false
+	}
+	if a.ObservedGeneration != nil && *a.ObservedGeneration != *b.ObservedGeneration {
+		return false
+	}
+	if len(a.Conditions) != len(b.Conditions) {
+		return false
+	}
+	for i := range a.Conditions {
+		ca := &a.Conditions[i]
+		cb := &b.Conditions[i]
+		if ca.Type != cb.Type ||
+			ca.Status != cb.Status ||
+			ca.Reason != cb.Reason ||
+			ca.Message != cb.Message ||
+			ca.ObservedGeneration != cb.ObservedGeneration ||
+			!ca.LastTransitionTime.Time.Equal(cb.LastTransitionTime.Time) {
+			return false
+		}
+	}
+	if a.Recommendation == b.Recommendation {
+		return true
+	}
+	if a.Recommendation == nil || b.Recommendation == nil {
+		return false
+	}
+	aRecs := a.Recommendation.ContainerRecommendations
+	bRecs := b.Recommendation.ContainerRecommendations
+	if len(aRecs) != len(bRecs) {
+		return false
+	}
+	for i := range aRecs {
+		ar := &aRecs[i]
+		br := &bRecs[i]
+		if ar.ContainerName != br.ContainerName {
+			return false
+		}
+		if !resourceListSemanticEqual(ar.Target, br.Target) ||
+			!resourceListSemanticEqual(ar.LowerBound, br.LowerBound) ||
+			!resourceListSemanticEqual(ar.UpperBound, br.UpperBound) ||
+			!resourceListSemanticEqual(ar.UncappedTarget, br.UncappedTarget) {
+			return false
+		}
+	}
+	return true
+}
+
+func appendJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			b, err := json.Marshal(s)
+			if err == nil {
+				return append(dst, b...)
+			}
+			return strconv.AppendQuote(dst, s)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	return append(dst, '"')
+}
+
+func appendMetav1TimeJSON(dst []byte, t metav1.Time) []byte {
+	if t.IsZero() {
+		return append(dst, "null"...)
+	}
+	dst = append(dst, '"')
+	dst = t.UTC().AppendFormat(dst, time.RFC3339)
+	return append(dst, '"')
+}
+
+var decimalSISuffixes = [...]string{"n", "u", "m", "", "k", "M", "G", "T", "P", "E"}
+var binarySISuffixes = [...]string{"", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"}
+
+func appendDecimalSIQuantityDigits(dst []byte, neg bool, u uint64, exp int) []byte {
+	for u%10 == 0 {
+		u /= 10
+		exp++
+	}
+	rem := exp % 3
+	if rem < 0 {
+		rem += 3
+	}
+	for rem > 0 {
+		u *= 10
+		exp--
+		rem--
+	}
+	idx := (exp + 9) / 3
+	if idx < 0 || idx >= len(decimalSISuffixes) || exp != idx*3-9 {
+		return nil
+	}
+	dst = append(dst, '"')
+	if neg {
+		dst = append(dst, '-')
+	}
+	dst = strconv.AppendUint(dst, u, 10)
+	dst = append(dst, decimalSISuffixes[idx]...)
+	return append(dst, '"')
+}
+
+func appendQuantityJSON(dst []byte, q resource.Quantity) []byte {
+	if q.IsZero() {
+		return append(dst, `"0"`...)
+	}
+	switch q.Format {
+	case resource.BinarySI:
+		if val, ok := q.AsInt64(); ok && val != math.MinInt64 && q == *resource.NewQuantity(val, resource.BinarySI) {
+			neg := val < 0
+			var u uint64
+			if neg {
+				u = uint64(-val)
+			} else {
+				u = uint64(val)
+			}
+			if val <= -1024 || val >= 1024 {
+				exp := 0
+				for u%1024 == 0 && exp < len(binarySISuffixes)-1 {
+					u /= 1024
+					exp++
+				}
+				dst = append(dst, '"')
+				if neg {
+					dst = append(dst, '-')
+				}
+				dst = strconv.AppendUint(dst, u, 10)
+				dst = append(dst, binarySISuffixes[exp]...)
+				return append(dst, '"')
+			}
+			if out := appendDecimalSIQuantityDigits(dst, neg, u, 0); out != nil {
+				return out
+			}
+		}
+	case resource.DecimalSI:
+		milli := q.MilliValue()
+		if milli != 0 && milli != math.MinInt64 && q == *resource.NewScaledQuantity(milli, resource.Milli) {
+			neg := milli < 0
+			var u uint64
+			if neg {
+				u = uint64(-milli)
+			} else {
+				u = uint64(milli)
+			}
+			if out := appendDecimalSIQuantityDigits(dst, neg, u, -3); out != nil {
+				return out
+			}
+		}
+	default:
+	}
+	return appendJSONString(dst, q.String())
+}
+
+func appendResourceListJSON(dst []byte, rl corev1.ResourceList) []byte {
+	if rl == nil {
+		return append(dst, "null"...)
+	}
+	if len(rl) == 0 {
+		return append(dst, "{}"...)
+	}
+	cpuQ, hasCPU := rl[corev1.ResourceCPU]
+	memQ, hasMem := rl[corev1.ResourceMemory]
+	known := 0
+	if hasCPU {
+		known++
+	}
+	if hasMem {
+		known++
+	}
+	if known == len(rl) {
+		dst = append(dst, '{')
+		if hasCPU {
+			dst = append(dst, `"cpu":`...)
+			dst = appendQuantityJSON(dst, cpuQ)
+		}
+		if hasMem {
+			if hasCPU {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, `"memory":`...)
+			dst = appendQuantityJSON(dst, memQ)
+		}
+		return append(dst, '}')
 	}
 
-	return vpaClient.Patch(context.TODO(), vpaName, types.JSONPatchType, bytes, metav1.PatchOptions{}, "status")
+	var keysBuf [8]corev1.ResourceName
+	var keys []corev1.ResourceName
+	if len(rl) <= len(keysBuf) {
+		keys = keysBuf[:0]
+	} else {
+		keys = make([]corev1.ResourceName, 0, len(rl))
+	}
+	for k := range rl {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendJSONString(dst, string(k))
+		dst = append(dst, ':')
+		dst = appendQuantityJSON(dst, rl[k])
+	}
+	return append(dst, '}')
+}
+
+func appendConditionJSON(dst []byte, c *vpa_types.VerticalPodAutoscalerCondition) []byte {
+	dst = append(dst, `{"type":`...)
+	dst = appendJSONString(dst, string(c.Type))
+	dst = append(dst, `,"status":`...)
+	dst = appendJSONString(dst, string(c.Status))
+	dst = append(dst, `,"lastTransitionTime":`...)
+	dst = appendMetav1TimeJSON(dst, c.LastTransitionTime)
+	if c.Reason != "" {
+		dst = append(dst, `,"reason":`...)
+		dst = appendJSONString(dst, c.Reason)
+	}
+	if c.Message != "" {
+		dst = append(dst, `,"message":`...)
+		dst = appendJSONString(dst, c.Message)
+	}
+	if c.ObservedGeneration != 0 {
+		dst = append(dst, `,"observedGeneration":`...)
+		dst = strconv.AppendInt(dst, c.ObservedGeneration, 10)
+	}
+	return append(dst, '}')
+}
+
+func appendContainerRecommendationJSON(dst []byte, cr *vpa_types.RecommendedContainerResources) []byte {
+	dst = append(dst, '{')
+	wrote := false
+	if cr.ContainerName != "" {
+		dst = append(dst, `"containerName":`...)
+		dst = appendJSONString(dst, cr.ContainerName)
+		wrote = true
+	}
+	if wrote {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, `"target":`...)
+	dst = appendResourceListJSON(dst, cr.Target)
+	if len(cr.LowerBound) > 0 {
+		dst = append(dst, `,"lowerBound":`...)
+		dst = appendResourceListJSON(dst, cr.LowerBound)
+	}
+	if len(cr.UpperBound) > 0 {
+		dst = append(dst, `,"upperBound":`...)
+		dst = appendResourceListJSON(dst, cr.UpperBound)
+	}
+	if len(cr.UncappedTarget) > 0 {
+		dst = append(dst, `,"uncappedTarget":`...)
+		dst = appendResourceListJSON(dst, cr.UncappedTarget)
+	}
+	return append(dst, '}')
+}
+
+func marshalVpaStatusPatch(dst []byte, newStatus *vpa_types.VerticalPodAutoscalerStatus) []byte {
+	dst = append(dst, `[{"op":"add","path":"/status","value":{`...)
+	wrote := false
+	if newStatus.Recommendation != nil {
+		dst = append(dst, `"recommendation":{`...)
+		if len(newStatus.Recommendation.ContainerRecommendations) > 0 {
+			dst = append(dst, `"containerRecommendations":[`...)
+			for i := range newStatus.Recommendation.ContainerRecommendations {
+				if i > 0 {
+					dst = append(dst, ',')
+				}
+				dst = appendContainerRecommendationJSON(dst, &newStatus.Recommendation.ContainerRecommendations[i])
+			}
+			dst = append(dst, ']')
+		}
+		dst = append(dst, '}')
+		wrote = true
+	}
+	if len(newStatus.Conditions) > 0 {
+		if wrote {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `"conditions":[`...)
+		for i := range newStatus.Conditions {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendConditionJSON(dst, &newStatus.Conditions[i])
+		}
+		dst = append(dst, ']')
+		wrote = true
+	}
+	if newStatus.ObservedGeneration != nil {
+		if wrote {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `"observedGeneration":`...)
+		dst = strconv.AppendInt(dst, *newStatus.ObservedGeneration, 10)
+	}
+	return append(dst, `}}]`...)
 }
 
 // UpdateVpaStatusIfNeeded updates the status field of the VPA API object.
 func UpdateVpaStatusIfNeeded(vpaClient vpa_api.VerticalPodAutoscalerInterface, vpaName string, newStatus,
 	oldStatus *vpa_types.VerticalPodAutoscalerStatus) (result *vpa_types.VerticalPodAutoscaler, err error) {
-	patches := []patchRecord{{
-		Op:    "add",
-		Path:  "/status",
-		Value: *newStatus,
-	}}
+	result, _, err = UpdateVpaStatusIfNeededWithBuf(vpaClient, vpaName, newStatus, oldStatus, nil)
+	return result, err
+}
 
-	if !apiequality.Semantic.DeepEqual(*oldStatus, *newStatus) {
-		return patchVpaStatus(vpaClient, vpaName, patches)
+const maxReusablePatchBufCap = 64 * 1024
+
+// UpdateVpaStatusIfNeededWithBuf updates the status field of the VPA API object
+// when newStatus differs semantically from oldStatus, reusing scratch for JSON
+// patch serialization. The returned slice may be retained by the caller for
+// subsequent invocations.
+func UpdateVpaStatusIfNeededWithBuf(
+	vpaClient vpa_api.VerticalPodAutoscalerInterface,
+	vpaName string,
+	newStatus, oldStatus *vpa_types.VerticalPodAutoscalerStatus,
+	scratch []byte,
+) (*vpa_types.VerticalPodAutoscaler, []byte, error) {
+	if vpaStatusSemanticEqual(oldStatus, newStatus) {
+		return nil, scratch, nil
 	}
-	return nil, nil
+	if cap(scratch) > maxReusablePatchBufCap {
+		scratch = nil
+	}
+	if scratch == nil {
+		scratch = make([]byte, 0, 1024)
+	} else {
+		scratch = scratch[:0]
+	}
+	scratch = marshalVpaStatusPatch(scratch, newStatus)
+	payload := scratch
+	if _, recordsActions := vpaClient.(interface{ Actions() []k8stesting.Action }); recordsActions {
+		// client-go testing.Fake retains PatchAction slices across calls; clone only for fake clients.
+		payload = bytes.Clone(scratch)
+	}
+	result, err := vpaClient.Patch(context.TODO(), vpaName, types.JSONPatchType, payload, metav1.PatchOptions{}, "status")
+	return result, scratch, err
 }
 
 // NewVpasLister returns VerticalPodAutoscalerLister configured to fetch all VPA objects from namespace,
@@ -286,22 +633,68 @@ func GetContainerControlledValues(name string, vpaResourcePolicy *vpa_types.PodR
 	return *containerPolicy.ControlledValues
 }
 
+func isCheckpointNotFoundErr(err error, checkpointName string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	const suffix = `" not found`
+	if checkpointName == "" {
+		return strings.Contains(msg, `"" not found`)
+	}
+	for idx := 0; idx < len(msg); {
+		pos := strings.Index(msg[idx:], checkpointName)
+		if pos < 0 {
+			return false
+		}
+		abs := idx + pos
+		after := abs + len(checkpointName)
+		if abs > 0 && msg[abs-1] == '"' && after+len(suffix) <= len(msg) && msg[after:after+len(suffix)] == suffix {
+			return true
+		}
+		idx = abs + 1
+	}
+	return false
+}
+
+// PatchOrCreateVpaCheckpointRaw patches the checkpoint /status using a
+// pre-serialized JSON patch payload and invokes buildCreateObj only if the
+// checkpoint does not yet exist on the API server.
+func PatchOrCreateVpaCheckpointRaw(
+	vpaCheckpointClient vpa_api.VerticalPodAutoscalerCheckpointInterface,
+	namespace, checkpointName, containerName string,
+	patchBytes []byte,
+	buildCreateObj func() (*vpa_types.VerticalPodAutoscalerCheckpoint, error),
+) error {
+	_, err := vpaCheckpointClient.Patch(context.TODO(), checkpointName, types.JSONPatchType, patchBytes, metav1.PatchOptions{})
+	if isCheckpointNotFoundErr(err, checkpointName) {
+		vpaCheckpoint, buildErr := buildCreateObj()
+		if buildErr != nil {
+			return buildErr
+		}
+		_, err = vpaCheckpointClient.Create(context.TODO(), vpaCheckpoint, metav1.CreateOptions{})
+	}
+	if err != nil {
+		return fmt.Errorf("cannot save checkpoint for vpa %s/%s container %s. Reason: %+v", namespace, checkpointName, containerName, err)
+	}
+	return nil
+}
+
 // CreateOrUpdateVpaCheckpoint updates the status field of the VPA Checkpoint API object.
 // If object doesn't exits it is created.
 func CreateOrUpdateVpaCheckpoint(vpaCheckpointClient vpa_api.VerticalPodAutoscalerCheckpointInterface,
 	vpaCheckpoint *vpa_types.VerticalPodAutoscalerCheckpoint) error {
-	patches := make([]patchRecord, 0)
-	patches = append(patches, patchRecord{
+	patches := []patchRecord{{
 		Op:    "replace",
 		Path:  "/status",
 		Value: vpaCheckpoint.Status,
-	})
-	bytes, err := json.Marshal(patches)
+	}}
+	patchBytes, err := json.Marshal(patches)
 	if err != nil {
 		return fmt.Errorf("cannot marshal VPA checkpoint status patches %+v. Reason: %+v", patches, err)
 	}
-	_, err = vpaCheckpointClient.Patch(context.TODO(), vpaCheckpoint.Name, types.JSONPatchType, bytes, metav1.PatchOptions{})
-	if err != nil && strings.Contains(err.Error(), fmt.Sprintf("\"%s\" not found", vpaCheckpoint.Name)) {
+	_, err = vpaCheckpointClient.Patch(context.TODO(), vpaCheckpoint.Name, types.JSONPatchType, patchBytes, metav1.PatchOptions{})
+	if isCheckpointNotFoundErr(err, vpaCheckpoint.Name) {
 		_, err = vpaCheckpointClient.Create(context.TODO(), vpaCheckpoint, metav1.CreateOptions{})
 	}
 	if err != nil {
