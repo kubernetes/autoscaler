@@ -274,22 +274,23 @@ Please see the [AKS autoscaler documentation][] for details.
 
 ## End-to-end testing
 
-The Azure provider-specific suites under [test/suites](test/suites) run with
-`make test-e2e` in [test/](test/). The separate `make test-e2e-autoscaling`
-target runs the upstream [Standard and DRA autoscaling suites](../../e2e/cluster_size_autoscaling.go)
+`make test-e2e-autoscaling` in [test/](test/) runs the upstream
+[Standard and DRA autoscaling suites](../../e2e/cluster_size_autoscaling.go)
 against AKS without changing their Go test code.
-The optional, master-only Prow job `pull-autoscaling-e2e-aks-azure-ca-test` runs
-this target for Cluster Autoscaler changes and can also be requested with
-`/test pull-autoscaling-e2e-aks-azure-ca-test`.
+The optional Prow job `pull-autoscaling-e2e-aks-azure-ca-test` runs this target
+for Cluster Autoscaler changes on master and can also be requested with
+`/test pull-autoscaling-e2e-aks-azure-ca-test`. Supported release branches have
+equivalent jobs with a version suffix, such as
+`pull-autoscaling-e2e-aks-azure-ca-test-1-37`.
 
-Both CI targets reuse the CAPZ `scripts/ci-entrypoint.sh` lifecycle and the
+The target reuses the CAPZ `scripts/ci-entrypoint.sh` lifecycle and the
 `build-e2e` target, which builds and pushes the Azure image from the PR checkout.
 CAPZ supplies the workload kubeconfig, Azure credentials, registry access,
-workload identity, and cluster cleanup. The upstream suite's target discovers
-the node resource group and autoscaler identity from the CAPZ management cluster,
-then invokes [run-e2e-azure.sh](../../hack/e2e/run-e2e-azure.sh).
+workload identity, and cluster cleanup. The target discovers the node resource
+group and autoscaler identity from the CAPZ management cluster, then invokes
+[run-e2e-azure.sh](../../hack/e2e/run-e2e-azure.sh).
 
-For the upstream suites, provision the
+Provision the
 [AKS template](test/templates/cluster-template-prow-aks-aso-cluster-autoscaler.yaml)
 with these environment variables:
 
@@ -303,8 +304,8 @@ CLUSTER_AUTOSCALER_SYSTEM_NODE_TAINTS='["CriticalAddonsOnly=true:NoSchedule"]'
 
 This keeps the autoscaler on an isolated Linux system pool and scales one Linux
 user VMSS between three and six nodes. Windows nodes must not participate in the
-upstream suites. The template defaults preserve the existing Azure-specific
-suite's topology. Do not enable the AKS-managed autoscaler alongside the
+upstream suites, so set these variables explicitly instead of relying on the
+template defaults. Do not enable the AKS-managed autoscaler alongside the
 autoscaler under test.
 
 The runner deploys the image with workload identity, runs Standard Autoscaling,
