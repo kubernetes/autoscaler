@@ -56,6 +56,8 @@ const (
 // This key is applicable to both GCE and GKE
 const gceCSITopologyKeyZone = "topology.gke.io/zone"
 
+var kubeReservedRegexp = regexp.MustCompile(`--kube-reserved=([^ ]+)`)
+
 func (t *GceTemplateBuilder) getAcceleratorCount(accelerators []*gce.AcceleratorConfig) int64 {
 	count := int64(0)
 	for _, accelerator := range accelerators {
@@ -430,9 +432,7 @@ func extractKubeReservedFromKubeEnv(ctx context.Context, kubeEnv KubeEnv) (strin
 	}
 	if !found {
 		kubeletArgs, _ := kubeEnv.Var("KUBELET_TEST_ARGS")
-		resourcesRegexp := regexp.MustCompile(`--kube-reserved=([^ ]+)`)
-
-		matches := resourcesRegexp.FindStringSubmatch(kubeletArgs)
+		matches := kubeReservedRegexp.FindStringSubmatch(kubeletArgs)
 		if len(matches) > 1 {
 			return matches[1], nil
 		}
