@@ -829,6 +829,145 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_OOMEventsWithDeletedPods(t *test
 	assert.NotContains(t, feeder.clusterState.Pods(), pod2ID)
 }
 
+func newContainerMetricsSnapshotAt(id model.ContainerID, snapshotTime time.Time, cpuUsage int64, memUsage int64) *metrics.ContainerMetricsSnapshot {
+	return &metrics.ContainerMetricsSnapshot{
+		ID:             id,
+		SnapshotTime:   snapshotTime,
+		SnapshotWindow: time.Minute,
+		Usage: model.Resources{
+			model.ResourceCPU:    model.ResourceAmount(cpuUsage),
+			model.ResourceMemory: model.ResourceAmount(memUsage),
+		},
+	}
+}
+
+func newFeederWithOneContainer(containerID model.ContainerID, oomChan <-chan oom.OomInfo) *clusterStateFeeder {
+	containerSpecs := []spec.BasicContainerSpec{
+		newTestContainerSpec(containerID.PodID, containerID.ContainerName, 500, 512*1024*1024),
+	}
+	feeder := &clusterStateFeeder{
+		specClient:     &testSpecClient{pods: []*spec.BasicPodSpec{newTestPodSpec(containerID.PodID, containerSpecs, nil)}},
+		memorySaveMode: false,
+		clusterState:   model.NewClusterState(testGcPeriod),
+		oomChan:        oomChan,
+		metricsClient:  fakeMetricsClient{snapshots: nil},
+	}
+	feeder.LoadPods()
+	return feeder
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SampleTimeAhead(t *testing.T) {
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+
+	for _, tc := range []struct {
+		name         string
+		ahead        time.Duration
+		expectLoaded bool
+	}{
+		{name: "an hour ago", ahead: -time.Hour, expectLoaded: true},
+		{name: "now", ahead: 0, expectLoaded: true},
+		{name: "a minute ahead", ahead: time.Minute, expectLoaded: true},
+		{name: "just below maxSampleTimeAhead", ahead: maxSampleTimeAhead - 10*time.Second, expectLoaded: true},
+		{name: "just above maxSampleTimeAhead", ahead: maxSampleTimeAhead + 10*time.Second, expectLoaded: false},
+		{name: "an hour ahead", ahead: time.Hour, expectLoaded: false},
+		{name: "30 days ahead", ahead: 30 * 24 * time.Hour, expectLoaded: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("usage snapshot", func(t *testing.T) {
+				_, tctx := ktesting.NewTestContext(t)
+				feeder := newFeederWithOneContainer(containerID, nil)
+				snapshotTime := time.Now().Add(tc.ahead)
+				feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+					newContainerMetricsSnapshotAt(containerID, snapshotTime, 100, 1024),
+				}}
+
+				feeder.LoadRealTimeMetrics(tctx)
+
+				containerState := feeder.clusterState.GetContainer(containerID)
+				assert.NotNil(t, containerState)
+				if tc.expectLoaded {
+					assert.True(t, containerState.LastCPUSampleStart.Equal(snapshotTime), "the CPU sample should be loaded")
+					assert.Equal(t, model.ResourceAmount(1024), containerState.GetMaxMemoryPeak(), "the memory sample should be loaded")
+				} else {
+					assert.True(t, containerState.LastCPUSampleStart.IsZero(), "the CPU sample should be skipped")
+					assert.Equal(t, model.ResourceAmount(0), containerState.GetMaxMemoryPeak(), "the memory sample should be skipped")
+				}
+			})
+
+			t.Run("OOM", func(t *testing.T) {
+				_, tctx := ktesting.NewTestContext(t)
+				oomChan := make(chan oom.OomInfo, 1)
+				feeder := newFeederWithOneContainer(containerID, oomChan)
+				oomChan <- oom.OomInfo{
+					Timestamp:   time.Now().Add(tc.ahead),
+					Memory:      model.ResourceAmount(1024 * 1024 * 1024),
+					ContainerID: containerID,
+				}
+
+				feeder.LoadRealTimeMetrics(tctx)
+
+				containerState := feeder.clusterState.GetContainer(containerID)
+				assert.NotNil(t, containerState)
+				if tc.expectLoaded {
+					assert.Greater(t, int64(containerState.GetMaxMemoryPeak()), int64(1024*1024*1024), "the OOM should be recorded")
+				} else {
+					assert.Equal(t, model.ResourceAmount(0), containerState.GetMaxMemoryPeak(), "the OOM should be skipped")
+				}
+			})
+		})
+	}
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SamplesAfterOneFromTheFuture(t *testing.T) {
+	_, tctx := ktesting.NewTestContext(t)
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+	feeder := newFeederWithOneContainer(containerID, nil)
+	now := time.Now()
+
+	// One snapshot whose timestamp is 30 days ahead, as a node with a wrong clock reports it.
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, now.Add(30*24*time.Hour), 100, 1024),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	// The snapshots that follow have the right time and must still be loaded.
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, now, 200, 2048),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	containerState := feeder.clusterState.GetContainer(containerID)
+	assert.NotNil(t, containerState)
+	assert.True(t, containerState.LastCPUSampleStart.Equal(now), "the CPU sample with the right time should be loaded, last CPU sample start is %v", containerState.LastCPUSampleStart)
+	assert.Equal(t, model.ResourceAmount(2048), containerState.GetMaxMemoryPeak(), "the memory sample with the right time should be loaded")
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SamplesAfterOOMFromTheFuture(t *testing.T) {
+	_, tctx := ktesting.NewTestContext(t)
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+	oomChan := make(chan oom.OomInfo, 1)
+	feeder := newFeederWithOneContainer(containerID, oomChan)
+	now := time.Now()
+
+	// One OOM whose timestamp is 30 days ahead.
+	oomChan <- oom.OomInfo{
+		Timestamp:   now.Add(30 * 24 * time.Hour),
+		Memory:      model.ResourceAmount(1024 * 1024 * 1024),
+		ContainerID: containerID,
+	}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	// The memory samples that follow have the right time and must still be loaded.
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, now, 200, 2048),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	containerState := feeder.clusterState.GetContainer(containerID)
+	assert.NotNil(t, containerState)
+	assert.Equal(t, model.ResourceAmount(2048), containerState.GetMaxMemoryPeak(), "the memory sample with the right time should be loaded")
+}
+
 type fakeHistoryProvider struct {
 	history map[model.PodID]*history.PodHistory
 	err     error

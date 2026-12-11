@@ -53,6 +53,13 @@ const (
 	evictionWatchJitterFactor = 0.5
 	// DefaultRecommenderName recommender name explicitly (and so implicitly specify that the default recommender should handle them)
 	DefaultRecommenderName = "default"
+	// maxSampleTimeAhead is how far ahead of the recommender's clock the timestamp of a usage
+	// sample or of an OOM may be. The timestamp is set on another machine, when the usage was
+	// measured or the container was killed, so it is ahead of the recommender only by the
+	// difference between the two clocks. Once a ContainerState takes a sample it discards the
+	// ones with an earlier timestamp, so a sample from further ahead would keep out the samples
+	// with the right time until the clock catches up with it.
+	maxSampleTimeAhead = 5 * time.Minute
 )
 
 // ClusterStateFeeder can update state of clusterState object.
@@ -491,6 +498,7 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 
 	sampleCount := 0
 	droppedSampleCount := 0
+	latestSampleTime := time.Now().Add(maxSampleTimeAhead)
 	for _, containerMetrics := range containersMetrics {
 		// Container metrics are fetched for all pods, however, not all pod states are tracked in memory saver mode.
 		if pod, exists := feeder.clusterState.Pods()[containerMetrics.ID.PodID]; exists && pod != nil {
@@ -499,6 +507,11 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 				droppedSampleCount += len(containerMetrics.Usage)
 				continue
 			}
+		}
+		if containerMetrics.SnapshotTime.After(latestSampleTime) {
+			klog.V(0).InfoS("Skipping metric samples with a timestamp in the future", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName, "timestamp", containerMetrics.SnapshotTime)
+			droppedSampleCount += len(containerMetrics.Usage)
+			continue
 		}
 		for _, sample := range newContainerUsageSamplesWithKey(containerMetrics) {
 			if err := feeder.clusterState.AddSample(sample); err != nil {
@@ -519,6 +532,10 @@ Loop:
 		select {
 		case oomInfo := <-feeder.oomChan:
 			klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
+			if oomInfo.Timestamp.After(latestSampleTime) {
+				klog.V(0).InfoS("Skipping OOM with a timestamp in the future", "oomInfo", oomInfo)
+				continue
+			}
 			if err = feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
 				klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
 			}
