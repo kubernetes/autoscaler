@@ -43,6 +43,7 @@ type CapacityBufferInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, capacityBuffer *autoscalingxk8siov1beta1.CapacityBuffer, opts v1.UpdateOptions) (*autoscalingxk8siov1beta1.CapacityBuffer, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts v1.DeleteOptions) (v1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*autoscalingxk8siov1beta1.CapacityBuffer, error)
 	List(ctx context.Context, opts v1.ListOptions) (*autoscalingxk8siov1beta1.CapacityBufferList, error)

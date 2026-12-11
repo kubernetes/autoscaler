@@ -24,7 +24,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// CapacityQuotas returns a CapacityQuotaInformer.
+	// CapacityQuotas returns a TypedCapacityQuotaInformer.
 	CapacityQuotas() TypedCapacityQuotaInformer
 }
 

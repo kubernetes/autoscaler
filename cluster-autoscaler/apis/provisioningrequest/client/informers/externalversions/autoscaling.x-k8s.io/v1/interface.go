@@ -24,7 +24,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// ProvisioningRequests returns a ProvisioningRequestInformer.
+	// ProvisioningRequests returns a TypedProvisioningRequestInformer.
 	ProvisioningRequests() TypedProvisioningRequestInformer
 }
 
