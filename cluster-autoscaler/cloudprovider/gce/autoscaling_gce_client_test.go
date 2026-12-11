@@ -156,6 +156,27 @@ func TestWaitForOpContextTimeout(t *testing.T) {
 	mock.AssertExpectationsForObjects(t, server)
 }
 
+func BenchmarkGetErrorInfo(b *testing.B) {
+	for _, bc := range []struct {
+		name, code, message, expectedErrorCode string
+	}{
+		{"Unmatched", "CONDITION_NOT_MET", "Instance 'myinst' creation failed: something unexpected happened.", ErrorCodeOther},
+		{"ReservationNotFound", "CONDITION_NOT_MET", "Specified reservation 'rsv-name' does not exist.", ErrorReservationNotFound},
+		{"ReservationCapacityExceeded", "CONDITION_NOT_MET", "Specified reservation 'rsv-name' does not have available resources for the request.", ErrorReservationCapacityExceeded},
+		{"VmExternalIpAccess", "CONDITION_NOT_MET", "Instance 'myinst' creation failed: Constraint constraints/compute.vmExternalIpAccess violated for project 1234567890.", ErrorCodeVmExternalIpAccessPolicyConstraint},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			if got := GetErrorInfo(bc.code, bc.message, "", nil); got.ErrorCode != bc.expectedErrorCode {
+				b.Fatalf("GetErrorInfo() ErrorCode = %q, want %q", got.ErrorCode, bc.expectedErrorCode)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				GetErrorInfo(bc.code, bc.message, "", nil)
+			}
+		})
+	}
+}
+
 func TestErrors(t *testing.T) {
 	const instanceUrl = "https://content.googleapis.com/compute/v1/projects/myprojid/zones/myzone/instances/myinst"
 	server := test_util.NewHttpServerMock()
