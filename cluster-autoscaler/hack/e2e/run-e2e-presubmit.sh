@@ -40,13 +40,21 @@ EXTRACT="ci/latest-${K8S_VERSION}"
 echo "### Detected Kubernetes version: ${K8S_VERSION} (branch: ${PULL_BASE_REF:-master})"
 echo "### Using --extract=${EXTRACT}"
 
+# Scale-up tests fail when the zone runs out of capacity (RESOURCE_POOL_EXHAUSTED),
+# and pinning every run to one zone made those stockouts hit runs back to back.
+# Pick a zone per run from a single region, so regional quota is unchanged.
+# Set CA_E2E_GCP_ZONE to force a zone, e.g. to reproduce a failed run.
+GCP_ZONES=(us-central1-a us-central1-b us-central1-c us-central1-f)
+GCP_ZONE="${CA_E2E_GCP_ZONE:-${GCP_ZONES[RANDOM % ${#GCP_ZONES[@]}]}}"
+echo "### Using --gcp-zone=${GCP_ZONE}"
+
 # Call kubernetes_e2e.py with the correct --extract flag.
 exec /workspace/scenarios/kubernetes_e2e.py \
   --cluster=ca \
   --extract="${EXTRACT}" \
   --gcp-node-image=gci \
   --gcp-nodes=3 \
-  --gcp-zone=us-central1-b \
+  --gcp-zone="${GCP_ZONE}" \
   --provider=gce \
   --test=false \
   --test-cmd="${CA_ROOT}/hack/e2e/run-e2e.sh" \
