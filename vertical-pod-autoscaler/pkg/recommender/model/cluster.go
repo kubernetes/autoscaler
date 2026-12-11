@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
@@ -311,16 +312,41 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 	}
 
 	vpa, vpaExists := cluster.vpas[vpaID]
-	if vpaExists && (vpa.PodSelector.String() != selector.String()) {
-		// Pod selector was changed. Delete the VPA object and recreate
-		// it with the new selector.
+	targetChanged := false
+	if vpaExists && vpa.TargetRef != nil {
+		oldRef, newRef := vpa.TargetRef, apiObject.Spec.TargetRef
+		// The API version can change without the target changing.
+		targetChanged = newRef == nil || oldRef.Name != newRef.Name ||
+			schema.FromAPIVersionAndKind(oldRef.APIVersion, oldRef.Kind).GroupKind() !=
+				schema.FromAPIVersionAndKind(newRef.APIVersion, newRef.Kind).GroupKind()
+	}
+	var preservedInitialState ContainerNameToAggregateStateMap
+	if targetChanged {
+		// A new target has different pods, so drop the old selector and history.
 		if err := cluster.DeleteVpa(vpaID); err != nil {
 			return err
 		}
 		vpaExists = false
+		vpa = nil
+	} else if vpaExists && vpa.PodSelector.String() != selector.String() {
+		// A target resolution failure gives labels.Nothing(), so keep the previous selector.
+		if selector.String() == "" {
+			selector = vpa.PodSelector
+		} else {
+			// Keep the history loaded from checkpoints when recreating the VPA.
+			preservedInitialState = vpa.ContainersInitialAggregateState
+			if err := cluster.DeleteVpa(vpaID); err != nil {
+				return err
+			}
+			vpaExists = false
+			vpa = nil
+		}
 	}
 	if !vpaExists {
 		vpa = NewVpa(vpaID, selector, apiObject.CreationTimestamp.Time)
+		if len(preservedInitialState) > 0 {
+			vpa.ContainersInitialAggregateState = preservedInitialState
+		}
 		cluster.vpas[vpaID] = vpa
 		for aggregationKey, aggregation := range cluster.aggregateStateMap {
 			vpa.UseAggregationIfMatching(aggregationKey, aggregation)

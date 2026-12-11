@@ -107,7 +107,12 @@ func updateInitialDelayCondition(vpa *model.Vpa, observedVpa *vpaautoscalingv1.V
 }
 
 func processVPAUpdate(r *recommender, vpa *model.Vpa, observedVpa *vpaautoscalingv1.VerticalPodAutoscaler) {
-	resources := r.podResourceRecommender.GetRecommendedPodResources(GetContainerNameToAggregateStateMap(vpa))
+	containers := GetContainerNameToAggregateStateMap(vpa)
+	// An unsupported VPA gets no recommendations, but keeps its history for when the target is fixed.
+	if vpa.ConditionActive(vpaautoscalingv1.ConfigUnsupported) {
+		containers = model.ContainerNameToAggregateStateMap{}
+	}
+	resources := r.podResourceRecommender.GetRecommendedPodResources(containers)
 	had := vpa.HasRecommendation()
 
 	listOfResourceRecommendation := logic.MapToListOfRecommendedContainerResources(resources, r.recommendationFormat)

@@ -509,6 +509,55 @@ func TestUpdatePodSelector(t *testing.T) {
 	assert.Contains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(testContainerID))
 }
 
+func TestAddOrUpdateVpaSelectorAndTargetChanges(t *testing.T) {
+	realSelector, err := labels.Parse(testSelectorStr)
+	assert.NoError(t, err)
+	otherSelector, err := labels.Parse("label-1 = value-2")
+	assert.NoError(t, err)
+	target := &autoscalingv1.CrossVersionObjectReference{APIVersion: "example.io/v1alpha1", Kind: "Scalable", Name: "name-1"}
+	newVersionTarget := &autoscalingv1.CrossVersionObjectReference{APIVersion: "example.io/v1", Kind: "Scalable", Name: "name-1"}
+	otherTarget := &autoscalingv1.CrossVersionObjectReference{APIVersion: "example.io/v1", Kind: "Scalable", Name: "name-2"}
+
+	testCases := []struct {
+		name         string
+		oldSelector  labels.Selector
+		newSelector  labels.Selector
+		newTarget    *autoscalingv1.CrossVersionObjectReference
+		wantSelector labels.Selector
+		keepsHistory bool
+	}{
+		{name: "target can't be resolved", oldSelector: realSelector, newSelector: labels.Nothing(), newTarget: target, wantSelector: realSelector, keepsHistory: true},
+		{name: "target resolved for the first time", oldSelector: labels.Nothing(), newSelector: realSelector, newTarget: target, wantSelector: realSelector, keepsHistory: true},
+		{name: "selector changed", oldSelector: realSelector, newSelector: otherSelector, newTarget: target, wantSelector: otherSelector, keepsHistory: true},
+		{name: "only the API version changed", oldSelector: realSelector, newSelector: realSelector, newTarget: newVersionTarget, wantSelector: realSelector, keepsHistory: true},
+		{name: "target changed", oldSelector: realSelector, newSelector: realSelector, newTarget: otherTarget, wantSelector: realSelector, keepsHistory: false},
+		{name: "target changed and can't be resolved", oldSelector: realSelector, newSelector: labels.Nothing(), newTarget: otherTarget, wantSelector: labels.Nothing(), keepsHistory: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := NewClusterState(testGcPeriod)
+			vpaBuilder := test.VerticalPodAutoscaler().WithNamespace(testVpaID.Namespace).
+				WithName(testVpaID.VpaName).WithContainer(testContainerID.ContainerName).
+				WithAnnotations(testAnnotations)
+			assert.NoError(t, cluster.AddOrUpdateVpa(vpaBuilder.WithTargetRef(target).Get(), tc.oldSelector))
+			state := NewAggregateContainerState()
+			cluster.VPAs()[testVpaID].ContainersInitialAggregateState[testContainerID.ContainerName] = state
+
+			assert.NoError(t, cluster.AddOrUpdateVpa(vpaBuilder.WithTargetRef(tc.newTarget).Get(), tc.newSelector))
+
+			stored := cluster.VPAs()[testVpaID]
+			assert.Equal(t, tc.newTarget, stored.TargetRef)
+			assert.Equal(t, tc.wantSelector.String(), stored.PodSelector.String())
+			if tc.keepsHistory {
+				assert.Same(t, state, stored.ContainersInitialAggregateState[testContainerID.ContainerName])
+			} else {
+				assert.Empty(t, stored.ContainersInitialAggregateState)
+			}
+		})
+	}
+}
+
 // Test setting ResourcePolicy and UpdatePolicy on adding or updating VPA object
 func TestAddOrUpdateVPAPolicies(t *testing.T) {
 	testVpaBuilder := test.VerticalPodAutoscaler().WithName(testVpaID.VpaName).
