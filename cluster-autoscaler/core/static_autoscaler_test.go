@@ -2645,6 +2645,7 @@ func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			sizeChanges := make(chan string, 10)
+			failingAttempts := 0
 			now := time.Now()
 
 			failingNode := BuildTestNode("failing-1", 1000, 1000)
@@ -2653,6 +2654,7 @@ func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
 			fixableNode.Spec.ProviderID = "fixable-1"
 			testProvider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodegroup string, delta int) error {
 				if nodegroup == tc.failing {
+					failingAttempts++
 					// Mimics a provider that refuses to go below the group's min size.
 					return fmt.Errorf("min size reached")
 				}
@@ -2692,6 +2694,16 @@ func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
 			assert.True(t, fixed)
 			change := core_utils.GetStringFromChan(sizeChanges)
 			assert.Equal(t, tc.fixable+"/-2", change)
+
+			// A failure is not retried on the next loops, only once the max node
+			// provision time has elapsed again.
+			assert.Equal(t, 1, failingAttempts)
+			_, err = fixNodeGroupSize(autoscalingCtx, clusterState, now.Add(time.Minute))
+			assert.NoError(t, err)
+			assert.Equal(t, 1, failingAttempts)
+			_, err = fixNodeGroupSize(autoscalingCtx, clusterState, now.Add(autoscalingCtx.AutoscalingOptions.NodeGroupDefaults.MaxNodeProvisionTime+time.Minute))
+			assert.NoError(t, err)
+			assert.Equal(t, 2, failingAttempts)
 		})
 	}
 }
