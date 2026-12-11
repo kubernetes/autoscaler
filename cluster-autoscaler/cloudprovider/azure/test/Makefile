@@ -20,6 +20,14 @@ build-e2e:
 
 .PHONY: test-e2e-autoscaling
 test-e2e-autoscaling: build-e2e ## CI: run upstream Standard and DRA autoscaling tests on AKS
+	# The autoscaler resizes the agent pool VMSS directly, but ASO periodically re-PUTs the
+	# ManagedCluster and its agent pools, and each PUT makes AKS reset the VMSS to the stale
+	# agent pool count it has recorded, adding or deleting nodes in the middle of a test.
+	# Stop ASO from writing to Azure for the rest of the run. Teardown is unaffected:
+	# deleting the (still managed) ResourceGroup deletes the AKS cluster with it.
+	KUBECONFIG= kubectl annotate --overwrite --all --namespace default \
+		managedclusters.containerservice.azure.com,managedclustersagentpools.containerservice.azure.com \
+		serviceoperator.azure.com/reconcile-policy=skip
 	AZURE_RESOURCE_GROUP="$$(KUBECONFIG= kubectl get managedclusters -n default -o jsonpath='{.items[0].status.nodeResourceGroup}')" \
 		CLUSTER_AUTOSCALER_CLIENT_ID="$$(KUBECONFIG= kubectl get userassignedidentities -n default -o jsonpath='{.items[0].status.clientId}')" \
 		ARTIFACTS="$(ARTIFACTS)" \
