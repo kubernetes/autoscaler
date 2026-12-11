@@ -1,3 +1,6 @@
+{{- if and .Values.vpaObjectNamespace .Values.admissionController.enabled .Values.admissionController.registerWebhook }}
+{{- fail "vpaObjectNamespace cannot be used with admissionController.registerWebhook: true. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (certGen or certManager) instead." }}
+{{- end }}
 {{- if .Values.admissionController.enabled }}
 {{- $ac := .Values.admissionController }}
 {{- if and $ac.tls.create $ac.registerWebhook }}
