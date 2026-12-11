@@ -110,6 +110,17 @@ updates:
   ignore:
     - dependency-name: "*"
       update-types: ["version-update:semver-major"]
+    # Minor versions of these track the Kubernetes minor version and pull in
+    # k8s.io/* modules from a newer release. Update them manually on release branches.
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure/*"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/controller-runtime"
+      update-types: ["version-update:semver-minor"]
+    # skewer v2.1+ requires armcompute/v9; this branch uses armcompute/v7.
+    - dependency-name: "github.com/Azure/skewer/v2"
+      update-types: ["version-update:semver-minor"]
     # Update providers manually.
     - dependency-name: "k8s.io/cloud-provider-aws"
     - dependency-name: "k8s.io/cloud-provider-aws/*"
@@ -186,6 +197,14 @@ updates:
   ignore:
     - dependency-name: "*"
       update-types: ["version-update:semver-major"]
+    # Minor versions of these track the Kubernetes minor version and pull in
+    # k8s.io/* modules from a newer release. Update them manually on release branches.
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure/*"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/controller-runtime"
+      update-types: ["version-update:semver-minor"]
     # Update providers manually.
     - dependency-name: "k8s.io/cloud-provider-aws"
     - dependency-name: "k8s.io/cloud-provider-aws/*"
@@ -262,6 +281,14 @@ updates:
   ignore:
     - dependency-name: "*"
       update-types: ["version-update:semver-major"]
+    # Minor versions of these track the Kubernetes minor version and pull in
+    # k8s.io/* modules from a newer release. Update them manually on release branches.
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure/*"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/controller-runtime"
+      update-types: ["version-update:semver-minor"]
     # Update providers manually.
     - dependency-name: "k8s.io/cloud-provider-aws"
     - dependency-name: "k8s.io/cloud-provider-aws/*"
@@ -338,6 +365,14 @@ updates:
   ignore:
     - dependency-name: "*"
       update-types: ["version-update:semver-major"]
+    # Minor versions of these track the Kubernetes minor version and pull in
+    # k8s.io/* modules from a newer release. Update them manually on release branches.
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/cloud-provider-azure/*"
+      update-types: ["version-update:semver-minor"]
+    - dependency-name: "sigs.k8s.io/controller-runtime"
+      update-types: ["version-update:semver-minor"]
     # Update providers manually.
     - dependency-name: "k8s.io/cloud-provider-aws"
     - dependency-name: "k8s.io/cloud-provider-aws/*"
