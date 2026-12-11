@@ -37,10 +37,10 @@ func TestConcurrentUpdateRecommendationAndHasRecommendation(t *testing.T) {
 
 	// Add a container state for the recommendation to update
 	containerName := "test-container"
-	vpa.aggregateContainerStates[aggregateStateKey{
+	vpa.putInternalAgg(aggregateStateKey{
 		namespace:     "test",
 		containerName: containerName,
-	}] = &AggregateContainerState{}
+	}, &AggregateContainerState{})
 
 	iterations := 1000
 	var wg sync.WaitGroup
@@ -190,10 +190,10 @@ func TestConcurrentRecommendationAndConditionUpdates(t *testing.T) {
 	// Add container states
 	containerNames := []string{"container1", "container2", "container3"}
 	for _, name := range containerNames {
-		vpa.aggregateContainerStates[aggregateStateKey{
+		vpa.putInternalAgg(aggregateStateKey{
 			namespace:     "test",
 			containerName: name,
-		}] = &AggregateContainerState{}
+		}, &AggregateContainerState{})
 	}
 
 	workerCount := 10
@@ -261,10 +261,10 @@ func TestConcurrentUpdateRecommendationAndAsStatus(t *testing.T) {
 	vpa := NewVpa(VpaID{Namespace: "test", VpaName: "test-vpa"}, labels.Nothing(), time.Now())
 
 	containerName := "test-container"
-	vpa.aggregateContainerStates[aggregateStateKey{
+	vpa.putInternalAgg(aggregateStateKey{
 		namespace:     "test",
 		containerName: containerName,
-	}] = &AggregateContainerState{}
+	}, &AggregateContainerState{})
 
 	iterations := 1000
 	workerCount := 8 // Similar to production worker count
@@ -351,15 +351,15 @@ func TestHighContentionScenario(t *testing.T) {
 	// Setup multiple containers
 	for i := range 5 {
 		containerName := "container" + string(rune('0'+i))
-		vpa.aggregateContainerStates[aggregateStateKey{
+		vpa.putInternalAgg(aggregateStateKey{
 			namespace:     "test",
 			containerName: containerName,
-		}] = &AggregateContainerState{
+		}, &AggregateContainerState{
 			lastRecommendation: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("100m"),
 				corev1.ResourceMemory: resource.MustParse("100Mi"),
 			},
-		}
+		})
 	}
 
 	goroutineCount := 50

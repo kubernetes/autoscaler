@@ -75,19 +75,22 @@ type clusterState struct {
 	// VPA objects in the cluster that have no recommendation mapped to the first
 	// time we've noticed the recommendation missing or last time we logged
 	// a warning about it.
-	// TODO consider switching to a sync.Map for emptyVPAs
 	emptyVPAs map[VpaID]time.Time
 	// Observed VPAs. Used to check if there are updates needed.
 	observedVPAs []*vpa_types.VerticalPodAutoscaler
 
-	// All container aggregations where the usage samples are stored.
-	aggregateStateMap aggregateContainerStatesMap
+	// All container aggregations where the usage samples are stored, keyed by
+	// concrete value-type aggregateStateKey to avoid per-lookup interface boxing.
+	aggregateStateMap map[aggregateStateKey]*AggregateContainerState
 	// Map with all label sets used by the aggregations. It serves as a cache
 	// that allows to quickly access labels.Set corresponding to a labelSetKey.
 	labelSetMap labelSetMap
 
 	lastAggregateContainerStateGC time.Time
 	gcInterval                    time.Duration
+
+	lastCheckpointHeads int
+	lastCheckpointNodes int
 
 	// Mutex to protect concurrent access to maps
 	mutex sync.RWMutex
@@ -136,7 +139,7 @@ func NewClusterState(gcInterval time.Duration) *clusterState {
 		pods:                          make(map[PodID]*PodState),
 		vpas:                          make(map[VpaID]*Vpa),
 		emptyVPAs:                     make(map[VpaID]time.Time),
-		aggregateStateMap:             make(aggregateContainerStatesMap),
+		aggregateStateMap:             make(map[aggregateStateKey]*AggregateContainerState),
 		labelSetMap:                   make(labelSetMap),
 		lastAggregateContainerStateGC: time.Unix(0, 0),
 		gcInterval:                    gcInterval,
@@ -200,10 +203,10 @@ func (cluster *clusterState) SetInitContainers(podID PodID, initContainers []str
 }
 
 // addPodToItsVpa increases the count of Pods associated with a VPA object.
-// Does a scan similar to findOrCreateAggregateContainerState so could be optimized if needed.
 func (cluster *clusterState) addPodToItsVpa(pod *PodState) {
+	podLabels := cluster.labelSetMap[pod.labelSetKey]
 	for _, vpa := range cluster.vpas {
-		if vpa_utils.PodLabelsMatchVPA(pod.ID.Namespace, cluster.labelSetMap[pod.labelSetKey], vpa.ID.Namespace, vpa.PodSelector) {
+		if vpa_utils.PodLabelsMatchVPA(pod.ID.Namespace, podLabels, vpa.ID.Namespace, vpa.PodSelector) {
 			vpa.PodCount++
 		}
 	}
@@ -211,8 +214,9 @@ func (cluster *clusterState) addPodToItsVpa(pod *PodState) {
 
 // removePodFromItsVpa decreases the count of Pods associated with a VPA object.
 func (cluster *clusterState) removePodFromItsVpa(pod *PodState) {
+	podLabels := cluster.labelSetMap[pod.labelSetKey]
 	for _, vpa := range cluster.vpas {
-		if vpa_utils.PodLabelsMatchVPA(pod.ID.Namespace, cluster.labelSetMap[pod.labelSetKey], vpa.ID.Namespace, vpa.PodSelector) {
+		if vpa_utils.PodLabelsMatchVPA(pod.ID.Namespace, podLabels, vpa.ID.Namespace, vpa.PodSelector) {
 			vpa.PodCount--
 		}
 	}
@@ -253,7 +257,6 @@ func (cluster *clusterState) AddOrUpdateContainer(containerID ContainerID, reque
 		cluster.findOrCreateAggregateContainerState(containerID)
 		pod.Containers[containerID.ContainerName] = NewContainerState(request, NewContainerStateAggregatorProxy(cluster, containerID))
 	} else {
-		// Container aleady exists. Possibly update the request.
 		container.Request = request
 	}
 	return nil
@@ -301,19 +304,9 @@ func (cluster *clusterState) RecordOOM(containerID ContainerID, timestamp time.T
 func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAutoscaler, selector labels.Selector) error {
 	vpaID := VpaID{Namespace: apiObject.Namespace, VpaName: apiObject.Name}
 	annotationsMap := apiObject.Annotations
-	conditionsMap := make(vpaConditionsMap)
-	for _, condition := range apiObject.Status.Conditions {
-		conditionsMap[condition.Type] = condition
-	}
-	var currentRecommendation *vpa_types.RecommendedPodResources
-	if conditionsMap[vpa_types.RecommendationProvided].Status == corev1.ConditionTrue {
-		currentRecommendation = apiObject.Status.Recommendation
-	}
 
 	vpa, vpaExists := cluster.vpas[vpaID]
 	if vpaExists && (vpa.PodSelector.String() != selector.String()) {
-		// Pod selector was changed. Delete the VPA object and recreate
-		// it with the new selector.
 		if err := cluster.DeleteVpa(vpaID); err != nil {
 			return err
 		}
@@ -323,13 +316,17 @@ func (cluster *clusterState) AddOrUpdateVpa(apiObject *vpa_types.VerticalPodAuto
 		vpa = NewVpa(vpaID, selector, apiObject.CreationTimestamp.Time)
 		cluster.vpas[vpaID] = vpa
 		for aggregationKey, aggregation := range cluster.aggregateStateMap {
-			vpa.UseAggregationIfMatching(aggregationKey, aggregation)
+			vpa.useInternalAggregationIfMatching(aggregationKey, aggregation, cluster.labelSetMap[aggregationKey.labelSetKey])
 		}
 		vpa.PodCount = len(cluster.GetMatchingPods(vpa))
 	}
 	vpa.TargetRef = apiObject.Spec.TargetRef
 	vpa.Annotations = annotationsMap
-	vpa.SetConditionsMap(conditionsMap)
+	vpa.SetConditionsFromAPI(apiObject.Status.Conditions)
+	var currentRecommendation *vpa_types.RecommendedPodResources
+	if vpa.ConditionActive(vpa_types.RecommendationProvided) {
+		currentRecommendation = apiObject.Status.Recommendation
+	}
 	vpa.SetRecommendationDirect(currentRecommendation)
 	vpa.SetUpdateMode(apiObject.Spec.UpdatePolicy)
 	vpa.SetResourcePolicy(apiObject.Spec.ResourcePolicy)
@@ -344,9 +341,9 @@ func (cluster *clusterState) DeleteVpa(vpaID VpaID) error {
 	if !vpaExists {
 		return NewKeyError(vpaID)
 	}
-	for _, state := range vpa.aggregateContainerStates {
+	vpa.forEachAggregation(func(_ string, state *AggregateContainerState) {
 		state.MarkNotAutoscaled()
-	}
+	})
 	delete(cluster.vpas, vpaID)
 	cluster.mutex.Lock()
 	defer cluster.mutex.Unlock()
@@ -380,20 +377,26 @@ func newPod(id PodID) *PodState {
 // getLabelSetKey puts the given labelSet in the global labelSet map and returns a
 // corresponding labelSetKey.
 func (cluster *clusterState) getLabelSetKey(labelSet labels.Set) labelSetKey {
-	labelSetKey := labelSetKey(labelSet.String())
-	cluster.labelSetMap[labelSetKey] = labelSet
-	return labelSetKey
+	key := labelSetKey(labelSet.String())
+	if _, exists := cluster.labelSetMap[key]; !exists {
+		cluster.labelSetMap[key] = labelSet
+	}
+	return key
 }
 
-// MakeAggregateStateKey returns the AggregateStateKey that should be used
-// to aggregate usage samples from a container with the given name in a given pod.
-func (cluster *clusterState) MakeAggregateStateKey(pod *PodState, containerName string) AggregateStateKey {
+func (cluster *clusterState) makeConcreteAggregateStateKey(pod *PodState, containerName string) aggregateStateKey {
 	return aggregateStateKey{
 		namespace:     pod.ID.Namespace,
 		containerName: containerName,
 		labelSetKey:   pod.labelSetKey,
 		labelSetMap:   &cluster.labelSetMap,
 	}
+}
+
+// MakeAggregateStateKey returns the AggregateStateKey that should be used
+// to aggregate usage samples from a container with the given name in a given pod.
+func (cluster *clusterState) MakeAggregateStateKey(pod *PodState, containerName string) AggregateStateKey {
+	return cluster.makeConcreteAggregateStateKey(pod, containerName)
 }
 
 // aggregateStateKeyForContainerID returns the AggregateStateKey for the ContainerID.
@@ -403,42 +406,38 @@ func (cluster *clusterState) aggregateStateKeyForContainerID(containerID Contain
 	if !podExists {
 		panic(fmt.Sprintf("Pod not present in the ClusterState: %s/%s", containerID.Namespace, containerID.PodName))
 	}
-	return cluster.MakeAggregateStateKey(pod, containerID.ContainerName)
+	return cluster.makeConcreteAggregateStateKey(pod, containerID.ContainerName)
 }
 
 // findOrCreateAggregateContainerState returns (possibly newly created) AggregateContainerState
 // that should be used to aggregate usage samples from container with a given ID.
 // The pod with the corresponding PodID must already be present in the clusterState.
 func (cluster *clusterState) findOrCreateAggregateContainerState(containerID ContainerID) *AggregateContainerState {
-	aggregateStateKey := cluster.aggregateStateKeyForContainerID(containerID)
-	aggregateContainerState, aggregateStateExists := cluster.aggregateStateMap[aggregateStateKey]
+	pod, podExists := cluster.pods[containerID.PodID]
+	if !podExists {
+		panic(fmt.Sprintf("Pod not present in the ClusterState: %s/%s", containerID.Namespace, containerID.PodName))
+	}
+	key := cluster.makeConcreteAggregateStateKey(pod, containerID.ContainerName)
+	aggregateContainerState, aggregateStateExists := cluster.aggregateStateMap[key]
 	if !aggregateStateExists {
 		aggregateContainerState = NewAggregateContainerState()
-		cluster.aggregateStateMap[aggregateStateKey] = aggregateContainerState
-		// Link the new aggregation to the existing VPAs.
+		cluster.aggregateStateMap[key] = aggregateContainerState
+		podLabels := cluster.labelSetMap[pod.labelSetKey]
 		for _, vpa := range cluster.vpas {
-			vpa.UseAggregationIfMatching(aggregateStateKey, aggregateContainerState)
+			vpa.useInternalAggregationIfMatching(key, aggregateContainerState, podLabels)
 		}
 	}
 	return aggregateContainerState
 }
 
 // garbageCollectAggregateCollectionStates removes obsolete AggregateCollectionStates from the clusterState.
-// AggregateCollectionState is obsolete in following situations:
-// 1) It has no samples and there are no more contributive pods - a pod is contributive in any of following situations:
-//
-//	a) It is in an active state - i.e. not PodSucceeded nor PodFailed.
-//	b) Its associated controller (e.g. Deployment) still exists.
-//
-// 2) The last sample is too old to give meaningful recommendation (>8 days),
-// 3) There are no samples and the aggregate state was created >8 days ago.
 func (cluster *clusterState) garbageCollectAggregateCollectionStates(ctx context.Context, now time.Time, controllerFetcher controllerfetcher.ControllerFetcher) {
 	klog.V(1).InfoS("Garbage collection of AggregateCollectionStates triggered")
-	keysToDelete := make([]AggregateStateKey, 0)
+	var keysToDelete []aggregateStateKey
 	contributiveKeys := cluster.getContributiveAggregateStateKeys(ctx, controllerFetcher)
-	referencedLabelSetMaps := sets.New[labelSetKey]()
+	referencedLabelSetMaps := make(sets.Set[labelSetKey], len(cluster.labelSetMap))
 	for key, aggregateContainerState := range cluster.aggregateStateMap {
-		isKeyContributive := contributiveKeys[key]
+		_, isKeyContributive := contributiveKeys[key]
 		if !isKeyContributive && aggregateContainerState.isEmpty() {
 			keysToDelete = append(keysToDelete, key)
 			klog.V(1).InfoS("Removing empty and not contributive AggregateCollectionState", "key", key)
@@ -449,16 +448,13 @@ func (cluster *clusterState) garbageCollectAggregateCollectionStates(ctx context
 			klog.V(1).InfoS("Removing expired AggregateCollectionState", "key", key)
 			continue
 		}
-
-		if stateKey, ok := key.(aggregateStateKey); ok {
-			referencedLabelSetMaps.Insert(stateKey.labelSetKey)
-		}
+		referencedLabelSetMaps.Insert(key.labelSetKey)
 	}
 
 	for _, key := range keysToDelete {
 		delete(cluster.aggregateStateMap, key)
 		for _, vpa := range cluster.vpas {
-			vpa.DeleteAggregation(key)
+			vpa.deleteInternalAggregation(key)
 		}
 	}
 
@@ -481,15 +477,6 @@ func (cluster *clusterState) garbageCollectLabelSetMaps(referencedLabelSetMaps s
 }
 
 // RateLimitedGarbageCollectAggregateCollectionStates removes obsolete AggregateCollectionStates from the clusterState.
-// It performs clean up only if more than `gcInterval` passed since the last time it performed a cleanup.
-// AggregateCollectionState is obsolete in following situations:
-// 1) It has no samples and there are no more contributive pods - a pod is contributive in any of following situations:
-//
-//	a) It is in an active state - i.e. not PodSucceeded nor PodFailed.
-//	b) Its associated controller (e.g. Deployment) still exists.
-//
-// 2) The last sample is too old to give meaningful recommendation (>8 days),
-// 3) There are no samples and the aggregate state was created >8 days ago.
 func (cluster *clusterState) RateLimitedGarbageCollectAggregateCollectionStates(ctx context.Context, now time.Time, controllerFetcher controllerfetcher.ControllerFetcher) {
 	if now.Sub(cluster.lastAggregateContainerStateGC) < cluster.gcInterval {
 		return
@@ -498,43 +485,262 @@ func (cluster *clusterState) RateLimitedGarbageCollectAggregateCollectionStates(
 	cluster.lastAggregateContainerStateGC = now
 }
 
-func (cluster *clusterState) getContributiveAggregateStateKeys(ctx context.Context, controllerFetcher controllerfetcher.ControllerFetcher) map[AggregateStateKey]bool {
-	contributiveKeys := map[AggregateStateKey]bool{}
+type nsLabelSetKey struct {
+	namespace   string
+	labelSetKey labelSetKey
+}
+
+func (cluster *clusterState) getContributiveAggregateStateKeys(ctx context.Context, controllerFetcher controllerfetcher.ControllerFetcher) map[aggregateStateKey]struct{} {
+	contributiveKeys := make(map[aggregateStateKey]struct{}, len(cluster.aggregateStateMap))
+	var controllerAliveCache map[nsLabelSetKey]bool
 	for _, pod := range cluster.pods {
-		// Pod is considered contributive in any of following situations:
-		// 1) It is in active state - i.e. not PodSucceeded nor PodFailed.
-		// 2) Its associated controller (e.g. Deployment) still exists.
 		podActive := pod.Phase != corev1.PodSucceeded && pod.Phase != corev1.PodFailed
-		if podActive || cluster.GetControllerForPodUnderVPA(ctx, pod, controllerFetcher) != nil {
+		if !podActive {
+			cacheKey := nsLabelSetKey{namespace: pod.ID.Namespace, labelSetKey: pod.labelSetKey}
+			alive, cached := controllerAliveCache[cacheKey]
+			if !cached {
+				alive = cluster.GetControllerForPodUnderVPA(ctx, pod, controllerFetcher) != nil
+				if controllerAliveCache == nil {
+					controllerAliveCache = make(map[nsLabelSetKey]bool)
+				}
+				controllerAliveCache[cacheKey] = alive
+			}
+			podActive = alive
+		}
+		if podActive {
 			for container := range pod.Containers {
-				contributiveKeys[cluster.MakeAggregateStateKey(pod, container)] = true
+				contributiveKeys[cluster.makeConcreteAggregateStateKey(pod, container)] = struct{}{}
 			}
 		}
 	}
 	return contributiveKeys
 }
 
+type checkpointActiveNode struct {
+	container *ContainerState
+	next      int32
+}
+
+// CheckpointPodIndex is a read-only transient index of containers whose memory
+// aggregation window has not ended, built once per StoreCheckpoints pass using
+// pointer-keyed flat-slab linked lists.
+type CheckpointPodIndex struct {
+	labelSetMap *labelSetMap
+	heads       map[*AggregateContainerState]int32
+	nodes       []checkpointActiveNode
+}
+
+// Reset clears pointer references held by idx while retaining map and slice
+// capacity for reuse on subsequent StoreCheckpoints passes.
+func (idx *CheckpointPodIndex) Reset() {
+	if idx == nil {
+		return
+	}
+	if idx.heads != nil {
+		clear(idx.heads)
+	}
+	if len(idx.nodes) > 0 {
+		clear(idx.nodes)
+		idx.nodes = idx.nodes[:0]
+	}
+	idx.labelSetMap = nil
+}
+
+// CheckpointPodIndexer is an optional interface implemented by *clusterState
+// to accelerate checkpoint peak subtraction without modifying ClusterState.
+type CheckpointPodIndexer interface {
+	BuildCheckpointPodIndex(now time.Time) *CheckpointPodIndex
+	ForEachMatchingActiveContainerForVPA(vpa *Vpa, now time.Time, stateMap ContainerNameToAggregateStateMap, fn func(*AggregateContainerState, *ContainerState))
+}
+
+// CheckpointPodIndexerInto is an optional interface implemented by *clusterState
+// to reuse caller-owned CheckpointPodIndex backing storage across rounds.
+type CheckpointPodIndexerInto interface {
+	BuildCheckpointPodIndexInto(now time.Time, dst *CheckpointPodIndex) *CheckpointPodIndex
+}
+
+// BuildCheckpointPodIndex builds a transient read-only index of active containers
+// (now.Before(container.WindowEnd)) keyed by live *AggregateContainerState pointer.
+func (cluster *clusterState) BuildCheckpointPodIndex(now time.Time) *CheckpointPodIndex {
+	return cluster.BuildCheckpointPodIndexInto(now, nil)
+}
+
+// BuildCheckpointPodIndexInto populates dst (if non-nil) or allocates a new
+// CheckpointPodIndex, clearing and reusing dst's existing map and slice capacity.
+func (cluster *clusterState) BuildCheckpointPodIndexInto(now time.Time, dst *CheckpointPodIndex) *CheckpointPodIndex {
+	var heads map[*AggregateContainerState]int32
+	var nodes []checkpointActiveNode
+	if dst != nil {
+		if dst.heads != nil {
+			clear(dst.heads)
+			heads = dst.heads
+		}
+		if len(dst.nodes) > 0 {
+			clear(dst.nodes)
+		}
+		nodes = dst.nodes[:0]
+	}
+
+	for _, pod := range cluster.pods {
+		for containerName, container := range pod.Containers {
+			if !now.Before(container.WindowEnd) {
+				continue
+			}
+			liveAgg := cluster.aggregateStateMap[cluster.makeConcreteAggregateStateKey(pod, containerName)]
+			if liveAgg == nil {
+				continue
+			}
+			if heads == nil {
+				headsHint := cluster.lastCheckpointHeads
+				if headsHint <= 0 || headsHint > len(cluster.aggregateStateMap) {
+					headsHint = len(cluster.aggregateStateMap)
+				}
+				heads = make(map[*AggregateContainerState]int32, headsHint)
+				if cap(nodes) == 0 {
+					nodesHint := cluster.lastCheckpointNodes
+					if nodesHint <= 0 {
+						nodesHint = len(cluster.pods)
+					}
+					nodes = make([]checkpointActiveNode, 0, nodesHint)
+				}
+			}
+			head, exists := heads[liveAgg]
+			if !exists {
+				head = -1
+			}
+			idx := int32(len(nodes))
+			nodes = append(nodes, checkpointActiveNode{container: container, next: head})
+			heads[liveAgg] = idx
+		}
+	}
+	cluster.lastCheckpointHeads = len(heads)
+	cluster.lastCheckpointNodes = len(nodes)
+	if dst == nil {
+		return &CheckpointPodIndex{
+			labelSetMap: &cluster.labelSetMap,
+			heads:       heads,
+			nodes:       nodes,
+		}
+	}
+	dst.labelSetMap = &cluster.labelSetMap
+	dst.heads = heads
+	dst.nodes = nodes
+	return dst
+}
+
+// ForEachMatchingActiveContainer invokes fn for each indexed active container whose
+// aggregation key belongs to vpa and appears in stateMap.
+func (idx *CheckpointPodIndex) ForEachMatchingActiveContainer(vpa *Vpa, stateMap ContainerNameToAggregateStateMap, fn func(*AggregateContainerState, *ContainerState)) {
+	if idx == nil || len(idx.heads) == 0 || vpa.aggregationCount() == 0 || len(stateMap) == 0 {
+		return
+	}
+	visit := func(containerName string, liveAgg *AggregateContainerState) {
+		if liveAgg == nil {
+			return
+		}
+		state, exists := stateMap[containerName]
+		if !exists {
+			return
+		}
+		head, found := idx.heads[liveAgg]
+		if !found {
+			return
+		}
+		for nodeIdx := head; nodeIdx >= 0; nodeIdx = idx.nodes[nodeIdx].next {
+			fn(state, idx.nodes[nodeIdx].container)
+		}
+	}
+	for i := range vpa.internalAggEntries {
+		e := &vpa.internalAggEntries[i]
+		visit(e.key.containerName, e.state)
+	}
+	for aggKey, liveAgg := range vpa.aggregateContainerStates {
+		k, ok := aggKey.(aggregateStateKey)
+		if !ok || k.labelSetMap != idx.labelSetMap {
+			continue
+		}
+		visit(k.containerName, liveAgg)
+	}
+}
+
+// ForEachMatchingActiveContainerForVPA scans cluster pods once for a single VPA
+// without boxing AggregateStateKey values.
+func (cluster *clusterState) ForEachMatchingActiveContainerForVPA(vpa *Vpa, now time.Time, stateMap ContainerNameToAggregateStateMap, fn func(*AggregateContainerState, *ContainerState)) {
+	aggCount := vpa.aggregationCount()
+	if aggCount == 0 || len(stateMap) == 0 {
+		return
+	}
+	expectedAggs := make(map[*AggregateContainerState]*AggregateContainerState, aggCount)
+	for i := range vpa.internalAggEntries {
+		e := &vpa.internalAggEntries[i]
+		if e.state == nil {
+			continue
+		}
+		if state, exists := stateMap[e.key.containerName]; exists {
+			expectedAggs[e.state] = state
+		}
+	}
+	for aggKey, liveAgg := range vpa.aggregateContainerStates {
+		if liveAgg == nil {
+			continue
+		}
+		k, ok := aggKey.(aggregateStateKey)
+		if !ok || k.labelSetMap != &cluster.labelSetMap {
+			continue
+		}
+		if state, exists := stateMap[k.containerName]; exists {
+			expectedAggs[liveAgg] = state
+		}
+	}
+	if len(expectedAggs) == 0 {
+		return
+	}
+	for _, pod := range cluster.pods {
+		if pod.ID.Namespace != vpa.ID.Namespace {
+			continue
+		}
+		for containerName, container := range pod.Containers {
+			if !now.Before(container.WindowEnd) {
+				continue
+			}
+			liveAgg := cluster.aggregateStateMap[cluster.makeConcreteAggregateStateKey(pod, containerName)]
+			if state, ok := expectedAggs[liveAgg]; ok {
+				fn(state, container)
+			}
+		}
+	}
+}
+
 // RecordRecommendation marks the state of recommendation in the cluster. We
 // keep track of empty recommendations and log information about them
 // periodically.
 func (cluster *clusterState) RecordRecommendation(vpa *Vpa, now time.Time) error {
-	cluster.mutex.Lock()
-	defer cluster.mutex.Unlock()
-	// TODO(jkyros): Today the VPA critical sections don't try to grab the cluster mutex, but
-	// if anyone ever changes it so they do we'd deadlock. This makes me a little nervous, but
-	// if I don't fix this one, we'll fail the race tests
-	if vpa.HasRecommendation() {
-		delete(cluster.emptyVPAs, vpa.ID)
+	return cluster.RecordRecommendationForID(vpa.ID, vpa.HasRecommendation(), now)
+}
+
+// RecordRecommendationForID updates empty-recommendation tracking for vpaID
+// using a pre-computed hasRecommendation flag without re-locking vpa.mutex.
+func (cluster *clusterState) RecordRecommendationForID(vpaID VpaID, hasRecommendation bool, now time.Time) error {
+	if hasRecommendation {
+		cluster.mutex.RLock()
+		_, wasEmpty := cluster.emptyVPAs[vpaID]
+		cluster.mutex.RUnlock()
+		if !wasEmpty {
+			return nil
+		}
+		cluster.mutex.Lock()
+		delete(cluster.emptyVPAs, vpaID)
+		cluster.mutex.Unlock()
 		return nil
 	}
-	lastLogged, ok := cluster.emptyVPAs[vpa.ID]
+	cluster.mutex.Lock()
+	defer cluster.mutex.Unlock()
+	lastLogged, ok := cluster.emptyVPAs[vpaID]
 	if !ok {
-		cluster.emptyVPAs[vpa.ID] = now
-	} else {
-		if lastLogged.Add(RecommendationMissingMaxDuration).Before(now) {
-			cluster.emptyVPAs[vpa.ID] = now
-			return fmt.Errorf("VPA %s/%s is missing recommendation for more than %v", vpa.ID.Namespace, vpa.ID.VpaName, RecommendationMissingMaxDuration)
-		}
+		cluster.emptyVPAs[vpaID] = now
+	} else if lastLogged.Add(RecommendationMissingMaxDuration).Before(now) {
+		cluster.emptyVPAs[vpaID] = now
+		return fmt.Errorf("VPA %s/%s is missing recommendation for more than %v", vpaID.Namespace, vpaID.VpaName, RecommendationMissingMaxDuration)
 	}
 	return nil
 }

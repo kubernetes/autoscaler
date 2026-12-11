@@ -1785,3 +1785,138 @@ func TestCapPodMemoryWithUnderByteSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyVPAPolicyInPlaceWithPrevImmutabilityAndReuse(t *testing.T) {
+	sharedUncapped := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("500m"),
+		corev1.ResourceMemory: resource.MustParse("2Gi"),
+	}
+	prevCappedTarget := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("200m"),
+		corev1.ResourceMemory: resource.MustParse("1Gi"),
+	}
+	prevRec := &vpa_types.RecommendedPodResources{
+		ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+			{
+				ContainerName:  "app",
+				Target:         prevCappedTarget,
+				LowerBound:     prevCappedTarget,
+				UpperBound:     prevCappedTarget,
+				UncappedTarget: sharedUncapped,
+			},
+		},
+	}
+
+	// Alias Target/LowerBound/UpperBound to sharedUncapped (as DirectPodResourceRecommender does).
+	curRec := &vpa_types.RecommendedPodResources{
+		ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+			{
+				ContainerName:  "app",
+				Target:         sharedUncapped,
+				LowerBound:     sharedUncapped,
+				UpperBound:     sharedUncapped,
+				UncappedTarget: sharedUncapped,
+			},
+		},
+	}
+	policy := &vpa_types.PodResourcePolicy{
+		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+			{
+				ContainerName: "app",
+				MaxAllowed: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("200m"),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+		},
+	}
+
+	got, err := ApplyVPAPolicyInPlaceWithPrev(curRec, policy, nil, prevRec, false)
+	assert.NoError(t, err)
+
+	// UncappedTarget must remain completely untouched (COW, never mutated in place).
+	assert.Equal(t, resource.MustParse("500m"), sharedUncapped[corev1.ResourceCPU])
+	assert.Equal(t, resource.MustParse("2Gi"), sharedUncapped[corev1.ResourceMemory])
+
+	// Capped values must match policy MaxAllowed.
+	gotCPU := got.ContainerRecommendations[0].Target[corev1.ResourceCPU]
+	gotMem := got.ContainerRecommendations[0].Target[corev1.ResourceMemory]
+	assert.Equal(t, 0, gotCPU.Cmp(resource.MustParse("200m")))
+	assert.Equal(t, 0, gotMem.Cmp(resource.MustParse("1Gi")))
+
+	// ReuseUnchangedRecommendation returns prevRec pointer when all fields match.
+	reused := ReuseUnchangedRecommendation(got, prevRec, false)
+	assert.Same(t, prevRec, reused)
+
+	// Passing curRec == prevRec with a stricter cap must not mutate prevRec.
+	stricterPolicy := &vpa_types.PodResourcePolicy{
+		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+			{
+				ContainerName: "app",
+				MaxAllowed: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("100m"),
+				},
+			},
+		},
+	}
+	stricter, err := ApplyVPAPolicyInPlaceWithPrev(prevRec, stricterPolicy, nil, prevRec, false)
+	assert.NoError(t, err)
+	assert.NotSame(t, prevRec, stricter)
+	prevCPU := prevRec.ContainerRecommendations[0].Target[corev1.ResourceCPU]
+	stricterCPU := stricter.ContainerRecommendations[0].Target[corev1.ResourceCPU]
+	assert.Equal(t, 0, prevCPU.Cmp(resource.MustParse("200m")))
+	assert.Equal(t, 0, stricterCPU.Cmp(resource.MustParse("100m")))
+}
+
+func TestCapQuantityWithPolicyAndContainerPolicyIndex(t *testing.T) {
+	minAllowed := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("200m"),
+		corev1.ResourceMemory: resource.MustParse("128Mi"),
+	}
+	policyMax := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("1"),
+		corev1.ResourceMemory: resource.MustParse("0"), // explicit zero overrides globalMax
+	}
+	globalMax := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("4"),
+		corev1.ResourceMemory: resource.MustParse("1Gi"),
+	}
+
+	assert.Equal(t, resource.MustParse("200m"), CapQuantityWithPolicy(*resource.NewScaledQuantity(100, -3), corev1.ResourceCPU, minAllowed, policyMax, globalMax))
+	assert.Equal(t, *resource.NewScaledQuantity(500, -3), CapQuantityWithPolicy(*resource.NewScaledQuantity(500, -3), corev1.ResourceCPU, minAllowed, policyMax, globalMax))
+	assert.Equal(t, resource.MustParse("1"), CapQuantityWithPolicy(*resource.NewScaledQuantity(2000, -3), corev1.ResourceCPU, minAllowed, policyMax, globalMax))
+	assert.Equal(t, *resource.NewQuantity(2<<30, resource.BinarySI), CapQuantityWithPolicy(*resource.NewQuantity(2<<30, resource.BinarySI), corev1.ResourceMemory, minAllowed, policyMax, globalMax))
+	assert.Equal(t, resource.MustParse("1Gi"), CapQuantityWithPolicy(*resource.NewQuantity(2<<30, resource.BinarySI), corev1.ResourceMemory, minAllowed, nil, globalMax))
+
+	policy := &vpa_types.PodResourcePolicy{
+		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
+			{ContainerName: "c1", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}},
+			{ContainerName: "*", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")}},
+			{ContainerName: "c1", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("300m")}},
+			{ContainerName: "c2", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m")}},
+			{ContainerName: "*", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
+			{ContainerName: "c3", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("600m")}},
+		},
+	}
+	idx := NewContainerPolicyIndex(policy)
+	for _, name := range []string{"c1", "c2", "c3", "other", "*"} {
+		assert.Same(t, GetContainerResourcePolicy(name, policy), idx.Lookup(name), "container=%s", name)
+	}
+}
+
+func TestInternResourceListFromQuantities(t *testing.T) {
+	cpu := *resource.NewScaledQuantity(250, resource.Milli)
+	mem := *resource.NewQuantity(262144000, resource.BinarySI)
+	rl1 := InternResourceListFromQuantities(true, cpu, true, mem)
+	rl2 := InternResourceListFromQuantities(true, cpu, true, mem)
+	assert.Equal(t, rl1, rl2)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		_ = InternResourceListFromQuantities(true, cpu, true, mem)
+	})
+	assert.Equal(t, float64(0), allocs)
+
+	empty := InternResourceListFromQuantities(false, resource.Quantity{}, false, resource.Quantity{})
+	assert.NotNil(t, empty)
+	assert.Empty(t, empty)
+}
