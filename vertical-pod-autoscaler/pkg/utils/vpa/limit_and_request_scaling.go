@@ -135,6 +135,13 @@ const (
 	divisionByZero
 )
 
+// ScaleCPUByPercentage multiplies a CPU quantity by percentage / 100,
+// discarding fractional millicores and capping the result at MaxInt64 millicores.
+func ScaleCPUByPercentage(cpu resource.Quantity, percentage int32) *resource.Quantity {
+	result, _ := scaleQuantityProportionallyCPU(&cpu, resource.NewMilliQuantity(100, resource.DecimalSI), resource.NewMilliQuantity(int64(percentage), resource.DecimalSI), roundDownToFullUnit)
+	return result
+}
+
 // scaleQuantityProportionallyCPU returns two values:
 //  1. The first return value is in milliunits and has the same proportion to
 //     scaledQuantity as scaleResult has to scaleBase.

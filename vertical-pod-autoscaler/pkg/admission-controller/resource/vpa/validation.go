@@ -317,8 +317,18 @@ func validateVPASpecStartupBoost(startupBoost *vpa_types.StartupBoost, fldPath *
 	cpuPath := fldPath.Child("cpu")
 	boostType := cpuBoost.Type
 	if boostType == "" {
-		allErrs = append(allErrs, field.Required(cpuPath.Child("type"), fmt.Sprintf("must be either %s or %s", vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType)))
+		allErrs = append(allErrs, field.Required(cpuPath.Child("type"), fmt.Sprintf("must be %s, %s or %s", vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType, vpa_types.PercentageStartupBoostType)))
 		return allErrs
+	}
+
+	if cpuBoost.Factor != nil && boostType != vpa_types.FactorStartupBoostType {
+		allErrs = append(allErrs, field.Forbidden(cpuPath.Child("factor"), "allowed only when type is Factor"))
+	}
+	if cpuBoost.Quantity != nil && boostType != vpa_types.QuantityStartupBoostType {
+		allErrs = append(allErrs, field.Forbidden(cpuPath.Child("quantity"), "allowed only when type is Quantity"))
+	}
+	if cpuBoost.Percentage != nil && boostType != vpa_types.PercentageStartupBoostType {
+		allErrs = append(allErrs, field.Forbidden(cpuPath.Child("percentage"), "allowed only when type is Percentage"))
 	}
 
 	switch boostType {
@@ -334,8 +344,15 @@ func validateVPASpecStartupBoost(startupBoost *vpa_types.StartupBoost, fldPath *
 		} else {
 			allErrs = append(allErrs, validateCPUResolution(*cpuBoost.Quantity, cpuPath.Child("quantity"))...)
 		}
+	case vpa_types.PercentageStartupBoostType:
+		percentagePath := cpuPath.Child("percentage")
+		if cpuBoost.Percentage == nil {
+			allErrs = append(allErrs, field.Required(percentagePath, "required when type is Percentage"))
+		} else if percentage := *cpuBoost.Percentage; percentage < vpa_types.MinStartupBoostPercentage || percentage > vpa_types.MaxStartupBoostPercentage {
+			allErrs = append(allErrs, field.Invalid(percentagePath, percentage, fmt.Sprintf("must be between %d and %d", vpa_types.MinStartupBoostPercentage, vpa_types.MaxStartupBoostPercentage)))
+		}
 	default:
-		allErrs = append(allErrs, field.NotSupported(cpuPath.Child("type"), boostType, []string{string(vpa_types.FactorStartupBoostType), string(vpa_types.QuantityStartupBoostType)}))
+		allErrs = append(allErrs, field.NotSupported(cpuPath.Child("type"), boostType, []vpa_types.StartupBoostType{vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType, vpa_types.PercentageStartupBoostType}))
 	}
 	return allErrs
 }

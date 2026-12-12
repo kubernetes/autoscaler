@@ -123,9 +123,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `type` _[StartupBoostType](#startupboosttype)_ | type specifies the kind of boost to apply.<br />Supported values are: "Factor", "Quantity".<br />No startupboost will be applied for unrecognized values. |  | Enum: [Factor Quantity] <br />Required: \{\} <br /> |
+| `type` _[StartupBoostType](#startupboosttype)_ | type specifies the kind of boost to apply.<br />Supported values are: "Factor", "Quantity", "Percentage".<br />No startupboost will be applied for unrecognized values. |  | Enum: [Factor Quantity Percentage] <br />Required: \{\} <br /> |
 | `factor` _integer_ | factor specifies the factor to apply to the resource request.<br />This field is required when Type is "Factor". |  | Optional: \{\} <br /> |
 | `quantity` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | quantity specifies the absolute resource quantity to be used as the<br />resource request and limit during the boost phase.<br />This field is required when Type is "Quantity". |  | Optional: \{\} <br /> |
+| `percentage` _integer_ | percentage specifies the multiplier as a whole percentage of the base CPU<br />request. For example, 150 means 1.5 times the base request.<br />This field is required when Type is "Percentage". |  | Maximum: 10000 <br />Minimum: 100 <br />Optional: \{\} <br /> |
 | `durationSeconds` _integer_ | durationSeconds indicates for how long to keep the pod boosted after it goes to Ready.<br />Defaults to 0. |  | Optional: \{\} <br /> |
 
 
@@ -250,7 +251,7 @@ _Underlying type:_ _string_
 StartupBoostType is the type of startup boost.
 
 _Validation:_
-- Enum: [Factor Quantity]
+- Enum: [Factor Quantity Percentage]
 
 _Appears in:_
 - [GenericStartupBoost](#genericstartupboost)
@@ -259,6 +260,7 @@ _Appears in:_
 | --- | --- |
 | `Factor` | FactorStartupBoostType applies a factor to the resource.<br /> |
 | `Quantity` | QuantityStartupBoostType applies a fixed quantity to the resource.<br /> |
+| `Percentage` | PercentageStartupBoostType scales the resource by a whole percentage.<br /> |
 
 
 #### UpdateMode
