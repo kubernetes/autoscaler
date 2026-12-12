@@ -819,8 +819,8 @@ func TestScaleControllerRefreshesStaleUID(t *testing.T) {
 		{name: "recreated resource", uid: "new-uid", liveUID: "new-uid", wantGets: 1},
 		{name: "matching cache", uid: "old-uid"},
 		{name: "target reference without UID"},
-		{name: "live UID mismatch", uid: "new-uid", liveUID: "other-uid", wantError: "has UID", wantGets: 1},
-		{name: "deleted resource", uid: "new-uid", apiErr: apierrors.NewNotFound(gr, "owner"), wantError: "not found", wantGets: 1},
+		{name: "live UID mismatch", uid: "new-uid", liveUID: "other-uid", wantError: "has UID", wantGets: 2},
+		{name: "deleted resource", uid: "new-uid", apiErr: apierrors.NewNotFound(gr, "owner"), wantGets: 1},
 		{name: "forbidden", uid: "new-uid", apiErr: apierrors.NewForbidden(gr, "owner", errors.New("denied")), wantError: "forbidden", wantGets: 1},
 		{name: "canceled", uid: "new-uid", apiErr: context.Canceled, wantError: "canceled", wantGets: 1},
 	} {
@@ -840,19 +840,22 @@ func TestScaleControllerRefreshesStaleUID(t *testing.T) {
 				}
 				return true, &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: tc.liveUID}}, nil
 			})
-			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
-			if tc.wantError != "" {
-				require.ErrorContains(t, err, tc.wantError)
-				require.Nil(t, parent)
-				if tc.apiErr != nil {
-					require.ErrorIs(t, err, tc.apiErr)
+			for range 2 {
+				parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+				if tc.wantError != "" {
+					require.ErrorContains(t, err, tc.wantError)
+					require.Nil(t, parent)
+					if tc.apiErr != nil {
+						require.ErrorIs(t, err, tc.apiErr)
+					}
+					continue
 				}
-			} else {
 				require.NoError(t, err)
-				require.Equal(t, key, parent)
-				parent, err = f.FindTopMostWellKnownOrScalable(context.Background(), key)
-				require.NoError(t, err)
-				require.Equal(t, key, parent)
+				if apierrors.IsNotFound(tc.apiErr) {
+					require.Nil(t, parent)
+				} else {
+					require.Equal(t, key, parent)
+				}
 			}
 			require.Len(t, scaleClient.Actions(), tc.wantGets)
 			if tc.wantGets > 0 {

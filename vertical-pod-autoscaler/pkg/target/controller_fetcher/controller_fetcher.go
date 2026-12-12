@@ -365,16 +365,13 @@ func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupK
 	for _, mapping := range mappings {
 		groupResource := mapping.Resource.GroupResource()
 		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
+		if err == nil && key.UID != "" && scale.UID != key.UID {
+			// A same-name resource may have been recreated since the last
+			// periodic refresh. Refresh once now, then validate the live UID.
+			scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
+			f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
+		}
 		if err == nil {
-			if key.UID != "" && scale.UID != key.UID {
-				// A same-name resource may have been recreated since the last
-				// periodic refresh. Refresh once now, then validate the live UID.
-				scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
-				f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
-				if err != nil {
-					return nil, err
-				}
-			}
 			return getOwnerControllerForObject(scale, key)
 		}
 		lastError = err
@@ -394,11 +391,6 @@ func (f *controllerFetcher) FindTopMostWellKnownOrScalable(ctx context.Context, 
 
 	var topMostWellKnownOrScalable *ControllerKeyWithAPIVersion
 
-	wellKnownOrScalable := f.isWellKnownOrScalable(ctx, key)
-	if wellKnownOrScalable {
-		topMostWellKnownOrScalable = key
-	}
-
 	visited := make(map[ControllerKeyWithAPIVersion]bool)
 	visited[*key] = true
 	for {
@@ -407,13 +399,12 @@ func (f *controllerFetcher) FindTopMostWellKnownOrScalable(ctx context.Context, 
 			return nil, err
 		}
 
+		// Resolving the owner may refresh a stale scale and reveal a deletion.
+		if f.isWellKnownOrScalable(ctx, key) {
+			topMostWellKnownOrScalable = key
+		}
 		if owner == nil {
 			return topMostWellKnownOrScalable, nil
-		}
-
-		wellKnownOrScalable = f.isWellKnownOrScalable(ctx, owner)
-		if wellKnownOrScalable {
-			topMostWellKnownOrScalable = owner
 		}
 
 		_, alreadyVisited := visited[*owner]
