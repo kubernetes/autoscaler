@@ -446,6 +446,15 @@ spec:
                                     This field is required when Type is "Factor".
                                   format: int32
                                   type: integer
+                                percentage:
+                                  description: |-
+                                    percentage specifies the multiplier as a whole percentage of the base CPU
+                                    request. For example, 150 means 1.5 times the base request.
+                                    This field is required when Type is "Percentage".
+                                  format: int32
+                                  maximum: 10000
+                                  minimum: 100
+                                  type: integer
                                 quantity:
                                   anyOf:
                                   - type: integer
@@ -459,11 +468,12 @@ spec:
                                 type:
                                   description: |-
                                     type specifies the kind of boost to apply.
-                                    Supported values are: "Factor", "Quantity".
+                                    Supported values are: "Factor", "Quantity", "Percentage".
                                     No startupboost will be applied for unrecognized values.
                                   enum:
                                   - Factor
                                   - Quantity
+                                  - Percentage
                                   type: string
                               required:
                               - type
@@ -475,6 +485,9 @@ spec:
                               - message: quantity is required when type is Quantity
                                   and forbidden otherwise
                                 rule: (self.type == 'Quantity') == has(self.quantity)
+                              - message: percentage is required when type is Percentage
+                                  and forbidden otherwise
+                                rule: (self.type == 'Percentage') == has(self.percentage)
                           type: object
                       type: object
                     type: array
@@ -500,6 +513,15 @@ spec:
                           This field is required when Type is "Factor".
                         format: int32
                         type: integer
+                      percentage:
+                        description: |-
+                          percentage specifies the multiplier as a whole percentage of the base CPU
+                          request. For example, 150 means 1.5 times the base request.
+                          This field is required when Type is "Percentage".
+                        format: int32
+                        maximum: 10000
+                        minimum: 100
+                        type: integer
                       quantity:
                         anyOf:
                         - type: integer
@@ -513,11 +535,12 @@ spec:
                       type:
                         description: |-
                           type specifies the kind of boost to apply.
-                          Supported values are: "Factor", "Quantity".
+                          Supported values are: "Factor", "Quantity", "Percentage".
                           No startupboost will be applied for unrecognized values.
                         enum:
                         - Factor
                         - Quantity
+                        - Percentage
                         type: string
                     required:
                     - type
@@ -529,6 +552,9 @@ spec:
                     - message: quantity is required when type is Quantity and forbidden
                         otherwise
                       rule: (self.type == 'Quantity') == has(self.quantity)
+                    - message: percentage is required when type is Percentage and
+                        forbidden otherwise
+                      rule: (self.type == 'Percentage') == has(self.percentage)
                 type: object
               targetRef:
                 description: |-

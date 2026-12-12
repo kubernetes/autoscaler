@@ -317,8 +317,9 @@ Enable the feature by setting the `CPUStartupBoost` feature gate in the VPA admi
 ```
 
 The `startupBoost` field contains a `cpu` field with the following sub-fields:
-*   `type`: (Required) The type of boost. Can be `Factor` to multiply the CPU, or `Quantity` to add a specific CPU value.
+*   `type`: (Required) The type of boost: `Factor`, `Percentage`, or `Quantity`.
 *   `factor`: (Optional) The multiplier to apply if `type` is `Factor` (e.g., 2 for 2x CPU). Required if `type` is `Factor`.
+*   `percentage`: (Optional) Multiplies the base CPU request by `percentage / 100` (e.g., `150` for 1.5x CPU). Required if `type` is `Percentage` and forbidden otherwise. The value must be a whole number from `100` to `10000`.
 *   `quantity`: (Optional) The amount of CPU to add if `type` is `Quantity` (e.g., "500m"). Required if `type` is `Quantity`.
 *   `durationSeconds`: (Optional) How long to keep the boost active *after* the pod becomes `Ready`. Defaults to `0`.
 

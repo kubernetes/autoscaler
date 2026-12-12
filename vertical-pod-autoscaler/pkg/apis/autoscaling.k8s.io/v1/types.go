@@ -128,9 +128,10 @@ type StartupBoost struct {
 // +union
 // +kubebuilder:validation:XValidation:rule="(self.type == 'Factor') == has(self.factor)",message="factor is required when type is Factor and forbidden otherwise"
 // +kubebuilder:validation:XValidation:rule="(self.type == 'Quantity') == has(self.quantity)",message="quantity is required when type is Quantity and forbidden otherwise"
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Percentage') == has(self.percentage)",message="percentage is required when type is Percentage and forbidden otherwise"
 type GenericStartupBoost struct {
 	// type specifies the kind of boost to apply.
-	// Supported values are: "Factor", "Quantity".
+	// Supported values are: "Factor", "Quantity", "Percentage".
 	// No startupboost will be applied for unrecognized values.
 	// +unionDiscriminator
 	// +required
@@ -148,6 +149,15 @@ type GenericStartupBoost struct {
 	// +optional
 	Quantity *resource.Quantity `json:"quantity,omitempty"`
 
+	// percentage specifies the multiplier as a whole percentage of the base CPU
+	// request. For example, 150 means 1.5 times the base request.
+	// This field is required when Type is "Percentage".
+	// +unionMember=Percentage
+	// +optional
+	// +kubebuilder:validation:Minimum=100
+	// +kubebuilder:validation:Maximum=10000
+	Percentage *int32 `json:"percentage,omitempty"`
+
 	// durationSeconds indicates for how long to keep the pod boosted after it goes to Ready.
 	// Defaults to 0.
 	// +optional
@@ -155,7 +165,7 @@ type GenericStartupBoost struct {
 }
 
 // StartupBoostType is the type of startup boost.
-// +kubebuilder:validation:Enum=Factor;Quantity
+// +kubebuilder:validation:Enum=Factor;Quantity;Percentage
 type StartupBoostType string
 
 const (
@@ -163,6 +173,15 @@ const (
 	FactorStartupBoostType StartupBoostType = "Factor"
 	// QuantityStartupBoostType applies a fixed quantity to the resource.
 	QuantityStartupBoostType StartupBoostType = "Quantity"
+	// PercentageStartupBoostType scales the resource by a whole percentage.
+	PercentageStartupBoostType StartupBoostType = "Percentage"
+)
+
+const (
+	// MinStartupBoostPercentage is the smallest allowed percentage (1x).
+	MinStartupBoostPercentage = 100
+	// MaxStartupBoostPercentage is the largest allowed percentage (100x).
+	MaxStartupBoostPercentage = 10000
 )
 
 // EvictionChangeRequirement refers to the relationship between the new target recommendation for a Pod and its current requests, what kind of change is necessary for the Pod to be evicted
