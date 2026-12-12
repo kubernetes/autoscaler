@@ -27,11 +27,17 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -1054,6 +1060,202 @@ func TestNodeGroupMachineSetDeleteNodesWithMismatchedNodes(t *testing.T) {
 			WithAnnotations(annotations).
 			BuildMultiple(1)
 		test(t, 2, append(testConfig0, testConfig1...))
+	})
+}
+
+// Repeating the deletion of one machine before the API server stamps a
+// deletion timestamp must not lower the target size twice. The autoscaler
+// retries an unregistered node on every pass, and the delete-machine
+// annotation is not treated as "already handled" by DeleteNodes.
+func TestNodeGroupDeleteNodesRepeatedBeforeDeletionTimestamp(t *testing.T) {
+	test := func(t *testing.T, testConfig *TestConfig) {
+		// A machine without a node reference is reported as pending and is the
+		// population the autoscaler retries on every pass.
+		pending := testConfig.machines[len(testConfig.machines)-1]
+		unstructured.RemoveNestedField(pending.Object, "status", "nodeRef")
+
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+		controller.AddTestConfigs(testConfig)
+
+		nodegroups, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if l := len(nodegroups); l != 1 {
+			t.Fatalf("expected 1 nodegroup, got %d", l)
+		}
+
+		ng := nodegroups[0].(*nodegroup)
+
+		providerIDs, err := ng.Nodes(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var node *corev1.Node
+		for _, id := range providerIDs {
+			if strings.HasPrefix(id.Id, pendingMachinePrefix) {
+				node = &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: id.Id},
+					Spec:       corev1.NodeSpec{ProviderID: id.Id},
+				}
+			}
+		}
+		if node == nil {
+			t.Fatalf("expected one pending machine, got %d provider IDs", len(providerIDs))
+		}
+
+		currentTarget := func() (int, error) {
+			ngs, err := controller.nodeGroups()
+			if err != nil {
+				return 0, err
+			}
+			return ngs[0].TargetSize(context.Background())
+		}
+
+		if err := ng.DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+			target, err := currentTarget()
+			return target == 9, err
+		}); err != nil {
+			target, _ := currentTarget()
+			t.Fatalf("after first deletion: expected target 9, got %d", target)
+		}
+
+		ngs, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := ngs[0].DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error on repeat: %v", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		target, err := currentTarget()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target != 9 {
+			t.Errorf("repeating the deletion of an already-annotated machine lowered the target: expected 9, got %d", target)
+		}
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+
+	t.Run("MachineSet", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineSet().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+
+	t.Run("MachineDeployment", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineDeployment().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+}
+
+// A machine reported as pending can register a node before the autoscaler acts
+// on the instance list that still shows it as pending.
+func TestNodeGroupDeleteNodesSkipsMachineThatRegisteredSincePending(t *testing.T) {
+	test := func(t *testing.T, testConfig *TestConfig) {
+		registered := testConfig.machines[0]
+		// Removing status.nodeRef makes the provider report this machine as
+		// pending, which lets the autoscaler ask to delete a machine that already
+		// has a Node.
+		unstructured.RemoveNestedField(registered.Object, "status", "nodeRef")
+
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+		controller.AddTestConfigs(testConfig)
+
+		nodegroups, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if l := len(nodegroups); l != 1 {
+			t.Fatalf("expected 1 nodegroup, got %d", l)
+		}
+		ng := nodegroups[0].(*nodegroup)
+
+		instances, err := ng.Nodes(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		pendingProviderID := ""
+		for _, instance := range instances {
+			if strings.HasPrefix(instance.Id, pendingMachinePrefix) {
+				pendingProviderID = instance.Id
+			}
+		}
+		if pendingProviderID == "" {
+			t.Fatalf("expected one pending machine, got %d instances", len(instances))
+		}
+
+		if err := unstructured.SetNestedField(registered.Object, map[string]interface{}{
+			"kind": "Node",
+			"name": fmt.Sprintf("%s-node", registered.GetName()),
+		}, "status", "nodeRef"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, registered); err != nil {
+			t.Fatalf("unexpected error registering the machine: %v", err)
+		}
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: pendingProviderID},
+			Spec:       corev1.NodeSpec{ProviderID: pendingProviderID},
+		}
+		if err := ng.DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		machine, err := controller.machineInformer.Lister().ByNamespace(registered.GetNamespace()).Get(registered.GetName())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, annotated := machine.(*unstructured.Unstructured).GetAnnotations()[machineDeleteAnnotationKey]; annotated {
+			t.Errorf("machine %q registered a node and must not be marked for deletion", registered.GetName())
+		}
+
+		replicas, err := ng.scalableResource.Replicas()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if replicas != 10 {
+			t.Errorf("machine %q registered a node and must not lower the target size: expected 10, got %d", registered.GetName(), replicas)
+		}
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+
+	t.Run("MachineSet", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineSet().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+
+	t.Run("MachineDeployment", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineDeployment().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
 	})
 }
 
@@ -2483,5 +2685,80 @@ func validateCSIDrivers(t *testing.T, expectedDrivers []storagev1.CSINodeDriver,
 		if !foundDriver {
 			t.Fatalf("Expected CSI driver %s not found in got drivers", gotDriver.Name)
 		}
+	}
+}
+
+// TestNodeGroupTemplateNodeInfoWithoutInfrastructureAccess verifies that
+// nodeGroups discovery and TemplateNodeInfo succeed using capacity annotations
+// when the autoscaler lacks RBAC access to infrastructure machine templates.
+func TestNodeGroupTemplateNodeInfoWithoutInfrastructureAccess(t *testing.T) {
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "0",
+		nodeGroupMaxSizeAnnotationKey: "5",
+		cpuKey:                        "2",
+		memoryKey:                     "4Gi",
+	}
+
+	for _, scalableType := range []string{"MachineSet", "MachineDeployment"} {
+		t.Run(scalableType, func(t *testing.T) {
+			builder := NewTestConfigBuilder()
+			if scalableType == "MachineSet" {
+				builder = builder.ForMachineSet()
+			} else {
+				builder = builder.ForMachineDeployment()
+			}
+			testConfig := builder.
+				WithNodeCount(0).
+				WithAnnotations(annotations).
+				Build()
+
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+			if err := controller.AddTestConfigs(testConfig); err != nil {
+				t.Fatal(err)
+			}
+
+			controller.dynamicClientset.PrependReactor("list", "machinetemplates", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(
+					schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "machinetemplates"},
+					"",
+					fmt.Errorf("machinetemplates is forbidden"),
+				)
+			})
+			controller.managementClientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				createAction, ok := action.(clientgotesting.CreateAction)
+				if !ok {
+					return false, nil, nil
+				}
+				sar, ok := createAction.GetObject().(*authv1.SelfSubjectAccessReview)
+				if !ok {
+					return false, nil, nil
+				}
+				sar = sar.DeepCopy()
+				sar.Status.Allowed = false
+				return true, sar, nil
+			})
+
+			nodegroups, err := controller.nodeGroups()
+			if err != nil {
+				t.Fatalf("unexpected error listing nodegroups: %v", err)
+			}
+			if len(nodegroups) != 1 {
+				t.Fatalf("expected 1 nodegroup, got %d", len(nodegroups))
+			}
+
+			nodeInfo, err := nodegroups[0].TemplateNodeInfo(context.Background())
+			if err != nil {
+				t.Fatalf("unexpected error building TemplateNodeInfo: %v", err)
+			}
+			expectedCPU := resource.MustParse("2")
+			expectedMem := resource.MustParse("4Gi")
+			if gotCPU := nodeInfo.Node().Status.Capacity[corev1.ResourceCPU]; expectedCPU.Cmp(gotCPU) != 0 {
+				t.Errorf("expected CPU capacity %v, got %v", expectedCPU, gotCPU)
+			}
+			if gotMem := nodeInfo.Node().Status.Capacity[corev1.ResourceMemory]; expectedMem.Cmp(gotMem) != 0 {
+				t.Errorf("expected memory capacity %v, got %v", expectedMem, gotMem)
+			}
+		})
 	}
 }

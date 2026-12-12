@@ -1,0 +1,325 @@
+# NOTE: This workflow and the script it runs, vertical-pod-autoscaler/hack/trivy-report.py,
+# were generated with AI. They are not intended for production use.
+name: Vertical Pod Autoscaler Vulnerability Scan
+
+on:
+  schedule:
+    # Daily, after Renovate's window (see .github/renovate.json).
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: >-
+          Space-separated list of what to scan: "master" and VPA minor versions, e.g. "master 1.8".
+          Defaults to master and the release branches listed in .github/renovate.json.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer run of the same scan replaces the one in progress. Scans of hand-picked versions
+  # get their own group, so that they cannot cancel the scan that updates the tracking issue.
+  group: ${{ github.workflow }}-${{ inputs.versions }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Selects "bash -eo pipefail"; the implicit default has no pipefail.
+    shell: bash
+
+env:
+  COMPONENTS: recommender updater admission-controller
+  RELEASE_REGISTRY: registry.k8s.io/autoscaling
+  # Where the image of every merge to master and the release branches is pushed, see
+  # "Build and stage images" in vertical-pod-autoscaler/RELEASE.md.
+  STAGING_REGISTRY: us-central1-docker.pkg.dev/k8s-staging-images/autoscaling
+
+jobs:
+  versions:
+    name: Find latest releases
+    # Forks rarely have up to date release branches and tags.
+    if: github.event_name != 'schedule' || github.repository == 'kubernetes/autoscaler'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/renovate.json
+          sparse-checkout-cone-mode: false
+          # Not needed: this job only reads the repo and never pushes.
+          persist-credentials: false
+
+      - name: Find the latest patch release of each supported version
+        id: versions
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [[ -z "${VERSIONS}" ]]; then
+            # Renovate keeps the supported release branches up to date, see
+            # "Post release steps" in vertical-pod-autoscaler/RELEASE.md.
+            VERSIONS="master $(jq -r '.baseBranchPatterns[] | select(startswith("vpa-release-")) | ltrimstr("vpa-release-")' .github/renovate.json)"
+          fi
+
+          matrix='[]'
+          for version in ${VERSIONS}; do
+            if [[ "${version}" == master ]]; then
+              # Nothing is released from master, so only its latest build is scanned.
+              matrix=$(jq -c '. + [{branch: "master", release: ""}]' <<< "${matrix}")
+              continue
+            fi
+            if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid VPA minor version '${version}'"
+              exit 1
+            fi
+            release=$(git ls-remote --tags --refs "${REPOSITORY_URL}" "refs/tags/vertical-pod-autoscaler-${version}.*" \
+              | sed -n -E 's|.*refs/tags/vertical-pod-autoscaler-([0-9]+\.[0-9]+\.[0-9]+)$|\1|p' \
+              | sort -V | tail -n 1)
+            if [[ -z "${release}" ]]; then
+              echo "::warning::No release found for VPA ${version}, skipping"
+              continue
+            fi
+            echo "VPA ${version}: latest release is ${release}"
+            matrix=$(jq -c --arg branch "vpa-release-${version}" --arg release "${release}" \
+              '. + [{branch: $branch, release: $release}]' <<< "${matrix}")
+          done
+
+          if [[ "${matrix}" == '[]' ]]; then
+            echo "::error::Nothing to scan"
+            exit 1
+          fi
+          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+
+  scan:
+    name: Scan ${{ matrix.branch }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      RELEASE: ${{ matrix.release }}
+      BRANCH: ${{ matrix.branch }}
+    steps:
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.76.2
+
+      # Both scans use the same database, so that they only differ by image.
+      - name: Download the vulnerability database
+        run: trivy image --download-db-only
+
+      - name: Scan the latest release
+        if: matrix.release != ''
+        run: |
+          mkdir -p trivy-results/release
+          for component in ${COMPONENTS}; do
+            trivy image --skip-db-update --scanners vuln --format json \
+              --image-src remote --platform linux/amd64 \
+              --output "trivy-results/release/${component}.json" \
+              "${RELEASE_REGISTRY}/vpa-${component}:${RELEASE}"
+          done
+
+      - name: Find the latest build of ${{ matrix.branch }}
+        id: build
+        run: |
+          for component in ${COMPONENTS}; do
+            curl -fsSL --retry 3 --output "tags-${component}.json" \
+              "https://${STAGING_REGISTRY%%/*}/v2/${STAGING_REGISTRY#*/}/vpa-${component}/tags/list"
+          done
+
+          # Builds are tagged v<date>-<git describe>. On a release branch that is
+          # v<date>-vertical-pod-autoscalerv<latest release>-<commits since that release>-g<commit>,
+          # so its latest build is the one with the most commits since the highest release.
+          # Builds of master are named after whichever tag is closest, so all other builds are
+          # taken to be of master and the latest one is the one that was uploaded last.
+          # Only tags that every component has are considered, to skip builds that failed halfway.
+          tag=$(jq -r -s --arg branch "${BRANCH}" '
+            (map(.tags) | reduce .[1:][] as $tags (.[0]; . - (. - $tags))) as $complete
+            | [.[0].manifest[] | (.timeUploadedMs | tonumber) as $uploaded | .tag[]
+                | select(IN($complete[]) and test("^v[0-9]{8}-.+-[0-9]+-g[0-9a-f]+$"))
+                | . as $tag
+                | (capture("^v[0-9]{8}-vertical-pod-autoscaler-?v?(?<minor>[0-9]+\\.[0-9]+)\\.(?<patch>[0-9]+)-(?<commits>[0-9]+)-g[0-9a-f]+$")
+                    | {branch: "vpa-release-\(.minor)", order: [(.patch | tonumber), (.commits | tonumber)]})
+                  // {branch: "master", order: []}
+                | select(.branch == $branch)
+                | [.order, $uploaded, $tag]]
+            | sort | last | .[2] // empty' tags-*.json)
+
+          if [[ -z "${tag}" ]]; then
+            # The staging registry only keeps builds for about a month.
+            echo "::warning::No build of ${BRANCH} found in ${STAGING_REGISTRY}"
+          else
+            echo "Latest build of ${BRANCH}: ${tag}"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Scan the latest build of ${{ matrix.branch }}
+        if: steps.build.outputs.tag != ''
+        env:
+          BUILD: ${{ steps.build.outputs.tag }}
+        run: |
+          mkdir -p trivy-results/branch
+          for component in ${COMPONENTS}; do
+            trivy image --skip-db-update --scanners vuln --format json \
+              --image-src remote --platform linux/amd64 \
+              --output "trivy-results/branch/${component}.json" \
+              "${STAGING_REGISTRY}/vpa-${component}:${BUILD}"
+          done
+
+      - name: Record what was scanned
+        env:
+          BUILD: ${{ steps.build.outputs.tag }}
+        run: |
+          mkdir -p trivy-results
+          jq -n --arg branch "${BRANCH}" --arg release "${RELEASE}" --arg build "${BUILD}" \
+            '$ARGS.named' > trivy-results/metadata.json
+
+      # The steps below find out which of the vulnerabilities in the release are in code that
+      # VPA calls. They come last so that the scans are still reported if they fail.
+      - name: Checkout the latest release
+        if: matrix.release != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/vertical-pod-autoscaler-${{ matrix.release }}
+          path: source
+          sparse-checkout: vertical-pod-autoscaler
+          # Not needed: this job only reads the repo and never pushes.
+          persist-credentials: false
+
+      - name: Find the Go version of the latest release
+        id: go
+        if: matrix.release != ''
+        working-directory: source/vertical-pod-autoscaler
+        run: |
+          # Which vulnerabilities the standard library has depends on the Go version of the images.
+          version=$(sed -n -E 's/^FROM .*golang:([0-9]+(\.[0-9]+)+).*/\1/p' pkg/*/Dockerfile | sort -u)
+          if [[ ! "${version}" =~ ^[0-9.]+$ ]]; then
+            echo "::error::Expected the Dockerfiles to use one Go version, found '${version//$'\n'/ }'"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go
+        if: matrix.release != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache-dependency-path: source/vertical-pod-autoscaler/go.sum
+
+      - name: Find the vulnerabilities that the latest release calls
+        if: matrix.release != ''
+        working-directory: source/vertical-pod-autoscaler
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          packages=()
+          for component in ${COMPONENTS}; do
+            packages+=("./pkg/${component}")
+          done
+          # Written in two steps so that the report never reads the output of a failed run.
+          GOOS=linux GOARCH=amd64 "$(go env GOPATH)/bin/govulncheck" -format json "${packages[@]}" \
+            > "${RUNNER_TEMP}/govulncheck.json"
+          mv "${RUNNER_TEMP}/govulncheck.json" "${GITHUB_WORKSPACE}/trivy-results/govulncheck.json"
+
+      - name: Upload scan results
+        # Also if only the steps after the scans failed.
+        if: ${{ !cancelled() && hashFiles('trivy-results/metadata.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-results-${{ matrix.branch }}
+          path: trivy-results/
+          if-no-files-found: error
+
+  report:
+    name: Report
+    needs: [versions, scan]
+    # Report on the branches that were scanned even if scanning another one failed.
+    if: ${{ !cancelled() && needs.versions.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write  # To create and update the tracking issue.
+    concurrency:
+      # Two runs must not both find no tracking issue and create one each.
+      group: vpa-vulnerability-report
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: vertical-pod-autoscaler/hack/trivy-report.py
+          sparse-checkout-cone-mode: false
+          # Not needed: this job only reads the repo and never pushes.
+          persist-credentials: false
+
+      - name: Download scan results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: trivy-results-*
+          path: trivy-results
+
+      - name: Generate report
+        run: |
+          vertical-pod-autoscaler/hack/trivy-report.py trivy-results > vpa-vulnerability-report.md
+          cat vpa-vulnerability-report.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpa-vulnerability-report
+          path: vpa-vulnerability-report.md
+          if-no-files-found: error
+
+      - name: Update the tracking issue
+        # A scan of hand-picked versions must not replace the report on master and the supported ones.
+        if: inputs.versions == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: Vertical Pod Autoscaler vulnerability report
+          ISSUE_LABEL: area/vertical-pod-autoscaler
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN_RESULT: ${{ needs.scan.result }}
+        run: |
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues)" != 'true' ]]; then
+            echo "::notice::Issues are disabled in ${GITHUB_REPOSITORY}, not updating the tracking issue"
+            exit 0
+          fi
+
+          {
+            echo "_This issue is kept up to date by the [${GITHUB_WORKFLOW}](${RUN_URL}) workflow," \
+              "last run on $(date -u +%Y-%m-%d). Edits to this description are overwritten, comments are kept._"
+            echo
+            if [[ "${SCAN_RESULT}" != 'success' ]]; then
+              echo '> [!WARNING]'
+              echo "> Not everything could be scanned, see the [workflow run](${RUN_URL})."
+              echo
+            fi
+            # GitHub limits issue bodies to 65536 characters. If the report is cut inside a
+            # collapsed section, that section is closed to keep what follows out of it.
+            awk '{ size += length($0) + 1 }
+              size > 60000 { if (open) print "\n</details>"; exit 1 }
+              $0 == "<details>" { open = 1 } $0 == "</details>" { open = 0 }
+              { print }' vpa-vulnerability-report.md \
+              || printf '\n_The report is too long for an issue, the full report is attached to the [workflow run](%s)._\n' "${RUN_URL}"
+          } > issue.md
+
+          # Only issues created by GitHub Actions are considered, so that nobody else's issue is overwritten.
+          number=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .title == env.ISSUE_TITLE) | .number' | sort -n | sed -n 1p)
+
+          if [[ -z "${number}" ]]; then
+            url=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="${ISSUE_TITLE}" -F body=@issue.md -f "labels[]=${ISSUE_LABEL}" --jq .html_url)
+            echo "::notice::Created ${url}"
+          else
+            # state=open reopens the issue if it was closed.
+            url=$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/${number}" \
+              -F body=@issue.md -f state=open --jq .html_url)
+            echo "::notice::Updated ${url}"
+          fi

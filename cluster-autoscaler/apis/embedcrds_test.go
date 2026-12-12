@@ -20,7 +20,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/yaml"
 )
 
 func TestEmbeddedCRDs(t *testing.T) {
@@ -94,5 +98,52 @@ func TestEmbeddedCRDs(t *testing.T) {
 		if !found {
 			t.Errorf("AllCRDs does not contain the CRD defined in %q", name)
 		}
+	}
+}
+
+func TestCRDs(t *testing.T) {
+	crds := CRDs()
+	if len(crds) != len(AllCRDs) {
+		t.Fatalf("CRDs() returned %d CRDs, want %d", len(crds), len(AllCRDs))
+	}
+
+	for i, raw := range AllCRDs {
+		var want apiextensionsv1.CustomResourceDefinition
+		if err := yaml.UnmarshalStrict(raw, &want); err != nil {
+			t.Fatalf("failed to unmarshal AllCRDs[%d]: %v", i, err)
+		}
+
+		got := crds[i]
+		if got == nil {
+			t.Fatalf("CRDs()[%d] is nil", i)
+		}
+		if got.Kind != "CustomResourceDefinition" {
+			t.Errorf("CRDs()[%d].Kind = %q, want %q", i, got.Kind, "CustomResourceDefinition")
+		}
+		if got.APIVersion != apiextensionsv1.SchemeGroupVersion.String() {
+			t.Errorf("CRDs()[%d].APIVersion = %q, want %q", i, got.APIVersion, apiextensionsv1.SchemeGroupVersion.String())
+		}
+		if got.Name == "" {
+			t.Errorf("CRDs()[%d].Name is empty", i)
+		}
+		if !reflect.DeepEqual(got, &want) {
+			t.Errorf("CRDs()[%d] (%q) does not match unmarshaled YAML", i, want.Name)
+		}
+	}
+
+	// Mutating returned objects must not affect subsequent calls.
+	origName := crds[0].Name
+	crds[0].Name = "mutated"
+	if crds[0].Labels == nil {
+		crds[0].Labels = map[string]string{}
+	}
+	crds[0].Labels["test-mutation"] = "true"
+
+	fresh := CRDs()
+	if fresh[0].Name != origName {
+		t.Errorf("mutating CRDs()[0].Name leaked to subsequent call: got %q, want %q", fresh[0].Name, origName)
+	}
+	if _, mutated := fresh[0].Labels["test-mutation"]; mutated {
+		t.Errorf("mutating CRDs()[0].Labels leaked to subsequent call")
 	}
 }

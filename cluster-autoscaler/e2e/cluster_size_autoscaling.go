@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -169,6 +170,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("shouldn't increase cluster size if pending pod is too large", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -462,6 +464,7 @@ var _ = SIGDescribe("Cluster size autoscaling", framework.WithSlow(), framework.
 			}
 			setupAutoscalingTest(ctx)
 			ginkgo.DeferCleanup(cleanupAutoscalingTest)
+			ginkgo.DeferCleanup(dumpClusterAutoscalerStateOnFailure, f.ClientSet)
 		})
 
 		f.It("should scale up when pods request DRA resources", feature.ClusterSizeAutoscalingScaleUp, func(ctx context.Context) {
@@ -1034,6 +1037,29 @@ func increaseClusterSize(ctx context.Context, f *framework.Framework, c clientse
 	return increaseClusterSizeWithTimeout(ctx, f, c, targetNodeCount, scaleUpTimeout)
 }
 
+// dumpClusterAutoscalerStateOnFailure logs CA state to help debug test failures.
+func dumpClusterAutoscalerStateOnFailure(ctx context.Context, c clientset.Interface) {
+	if !ginkgo.CurrentSpecReport().Failed() {
+		return
+	}
+	configMap, err := c.CoreV1().ConfigMaps("kube-system").Get(ctx, "cluster-autoscaler-status", metav1.GetOptions{})
+	if err != nil {
+		klog.Infof("Failed to get cluster-autoscaler-status ConfigMap: %v", err)
+	} else {
+		klog.Infof("cluster-autoscaler-status:\n%s", configMap.Data["status"])
+	}
+	events, err := c.CoreV1().Events("kube-system").List(ctx, metav1.ListOptions{
+		FieldSelector: "involvedObject.name=cluster-autoscaler-status",
+	})
+	if err != nil {
+		klog.Infof("Failed to list Cluster Autoscaler events: %v", err)
+		return
+	}
+	for _, e := range events.Items {
+		klog.Infof("Cluster Autoscaler event at %v: %s %s (x%d): %s", e.LastTimestamp, e.Type, e.Reason, e.Count, e.Message)
+	}
+}
+
 type scaleUpStatus struct {
 	status    string
 	ready     int
@@ -1161,9 +1187,22 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 		{label: "event-exporter", minAvailable: 0},
 		{label: "cloud-controller-manager", minAvailable: 0},
 	}
+	existingPdbs, err := f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
 	for _, pdbData := range pdbsToAdd {
-		ginkgo.By(fmt.Sprintf("Create PodDisruptionBudget for %v", pdbData.label))
 		labelMap := map[string]string{"k8s-app": pdbData.label}
+		// Eviction fails for pods covered by more than one PDB, so keep a PDB the cluster already provides (e.g. AKS coredns-pdb).
+		existingPdbName, err := existingPdbCoveringPods(ctx, f.ClientSet, "kube-system", existingPdbs.Items, labelMap)
+		if err != nil {
+			return err
+		}
+		if existingPdbName != "" {
+			ginkgo.By(fmt.Sprintf("Skip PodDisruptionBudget for %v, pods are already covered by %v", pdbData.label, existingPdbName))
+			continue
+		}
+		ginkgo.By(fmt.Sprintf("Create PodDisruptionBudget for %v", pdbData.label))
 		pdbName := fmt.Sprintf("test-pdb-for-%v", pdbData.label)
 		minAvailable := intstr.FromInt32(int32(pdbData.minAvailable))
 		pdb := &policyv1.PodDisruptionBudget{
@@ -1176,7 +1215,7 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 				MinAvailable: &minAvailable,
 			},
 		}
-		_, err := f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").Create(ctx, pdb, metav1.CreateOptions{})
+		_, err = f.ClientSet.PolicyV1().PodDisruptionBudgets("kube-system").Create(ctx, pdb, metav1.CreateOptions{})
 		newPdbs = append(newPdbs, pdbName)
 
 		if err != nil {
@@ -1184,6 +1223,31 @@ func addKubeSystemPdbs(ctx context.Context, f *framework.Framework) error {
 		}
 	}
 	return nil
+}
+
+// existingPdbCoveringPods returns the name of a PodDisruptionBudget in pdbs that selects
+// any pod in namespace with podLabels, or "" if there is none. A PDB only selects pods in
+// its own namespace, so pdbs should come from namespace.
+func existingPdbCoveringPods(ctx context.Context, c clientset.Interface, namespace string, pdbs []policyv1.PodDisruptionBudget, podLabels map[string]string) (string, error) {
+	if len(pdbs) == 0 {
+		return "", nil
+	}
+	pods, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(podLabels).String()})
+	if err != nil {
+		return "", err
+	}
+	for _, pdb := range pdbs {
+		selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+		if err != nil {
+			continue
+		}
+		for _, pod := range pods.Items {
+			if selector.Matches(labels.Set(pod.Labels)) {
+				return pdb.Name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func createPriorityClasses(ctx context.Context, f *framework.Framework) {

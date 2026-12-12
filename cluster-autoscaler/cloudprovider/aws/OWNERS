@@ -1,11 +1,14 @@
 approvers:
-- gjtempleton
+- DerekFrank
+- jmdeal
 emeritus_approvers:
 - Jeffwan
 - jaypipes
 - drmorr0
-reviewers:
 - gjtempleton
+reviewers:
+- DerekFrank
+- jmdeal
 
 labels:
 - area/provider/aws

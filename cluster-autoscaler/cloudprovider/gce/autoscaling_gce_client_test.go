@@ -156,6 +156,27 @@ func TestWaitForOpContextTimeout(t *testing.T) {
 	mock.AssertExpectationsForObjects(t, server)
 }
 
+func BenchmarkGetErrorInfo(b *testing.B) {
+	for _, bc := range []struct {
+		name, code, message, expectedErrorCode string
+	}{
+		{"Unmatched", "CONDITION_NOT_MET", "Instance 'myinst' creation failed: something unexpected happened.", ErrorCodeOther},
+		{"ReservationNotFound", "CONDITION_NOT_MET", "Specified reservation 'rsv-name' does not exist.", ErrorReservationNotFound},
+		{"ReservationCapacityExceeded", "CONDITION_NOT_MET", "Specified reservation 'rsv-name' does not have available resources for the request.", ErrorReservationCapacityExceeded},
+		{"VmExternalIpAccess", "CONDITION_NOT_MET", "Instance 'myinst' creation failed: Constraint constraints/compute.vmExternalIpAccess violated for project 1234567890.", ErrorCodeVmExternalIpAccessPolicyConstraint},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			if got := GetErrorInfo(bc.code, bc.message, "", nil); got.ErrorCode != bc.expectedErrorCode {
+				b.Fatalf("GetErrorInfo() ErrorCode = %q, want %q", got.ErrorCode, bc.expectedErrorCode)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				GetErrorInfo(bc.code, bc.message, "", nil)
+			}
+		})
+	}
+}
+
 func TestErrors(t *testing.T) {
 	const instanceUrl = "https://content.googleapis.com/compute/v1/projects/myprojid/zones/myzone/instances/myinst"
 	server := test_util.NewHttpServerMock()
@@ -165,6 +186,7 @@ func TestErrors(t *testing.T) {
 	testCases := []struct {
 		errorCodes         []string
 		errorMessage       string
+		errorDetails       []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails
 		expectedErrorCode  string
 		expectedErrorClass cloudprovider.InstanceErrorClass
 	}{
@@ -176,6 +198,142 @@ func TestErrors(t *testing.T) {
 		{
 			errorCodes:         []string{"RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
 			expectedErrorCode:  "RESOURCE_POOL_EXHAUSTED",
+			expectedErrorClass: cloudprovider.OutOfResourcesErrorClass,
+		},
+		{
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "stockout",
+						Metadatas: map[string]string{
+							"vmType": "c3-standard-4",
+							"zone":   "us-central1-a",
+						},
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeResourcePoolExhausted,
+			expectedErrorClass: cloudprovider.OutOfResourcesErrorClass,
+		},
+		{
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "configuration_availability",
+						Metadatas: map[string]string{
+							"attachment":     "",
+							"vmType":         "c3-highcpu-4",
+							"zone":           "us-central1-a",
+							"zonesAvailable": "",
+						},
+					},
+				},
+				{
+					LocalizedMessage: &gce_api.LocalizedMessage{
+						Locale:  "en-US",
+						Message: "A c3-highcpu-4 VM instance is not supported in the us-central1-a zone with your configuration. Retry your request in a zone that supports the machine type and configuration you require.",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeConfigurationAvailability,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					LocalizedMessage: &gce_api.LocalizedMessage{
+						Locale:  "en-US",
+						Message: "A c3-highcpu-4 VM instance is not supported in the us-central1-a zone with your configuration.",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "configuration_availability",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeConfigurationAvailability,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The configuration reason follows a detail with a different reason.
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "stockout",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "configuration_availability",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeConfigurationAvailability,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The configuration reason is part of a comma-separated list.
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "gpu_availability,configuration_availability",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeConfigurationAvailability,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The comma-separated list has spaces after the commas.
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "gpu_availability, configuration_availability",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeConfigurationAvailability,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// Several reasons, none of them the configuration one.
+			errorCodes:   []string{"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The zone 'projects/myprojid/zones/myzone' does not have enough resources available to fulfill the request. '(resource type:compute)'.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "gpu_availability,local_ssd_availability",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "stockout",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeResourcePoolExhausted,
 			expectedErrorClass: cloudprovider.OutOfResourcesErrorClass,
 		},
 		{
@@ -235,6 +393,101 @@ func TestErrors(t *testing.T) {
 			expectedErrorClass: cloudprovider.OtherErrorClass,
 		},
 		{
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The system can't create the instance because there aren't enough resources in the my-reservation reservation. Create fewer instances or use a reservation with available resources. (Category: MACHINE_UNAVAILABLE_IN_RESERVATION)",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "MACHINE_UNAVAILABLE_IN_RESERVATION",
+						Metadatas: map[string]string{
+							"reservation": "my-reservation",
+						},
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The reservation reason follows details with another reason and a localized message.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed: The system can't create the instance because there aren't enough resources in the my-reservation reservation.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					LocalizedMessage: &gce_api.LocalizedMessage{
+						Locale:  "en-US",
+						Message: "Not enough resources in reservation.",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The reservation reason is part of a comma-separated list.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON,MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// The comma-separated list has spaces after the commas.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON, MACHINE_UNAVAILABLE_IN_RESERVATION",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorReservationCapacityExceeded,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
+			// UNAVAILABLE_WITH_DETAILS with non-matching reasons falls through to OTHER.
+			errorCodes:   []string{"UNAVAILABLE_WITH_DETAILS"},
+			errorMessage: "Instance 'myinst' creation failed.",
+			errorDetails: []*gce_api.ManagedInstanceLastAttemptErrorsErrorsErrorDetails{
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "OTHER_REASON,ANOTHER_REASON",
+					},
+				},
+				{
+					ErrorInfo: &gce_api.ErrorInfo{
+						Domain: "compute.googleapis.com",
+						Reason: "UNRELATED_REASON",
+					},
+				},
+			},
+			expectedErrorCode:  ErrorCodeOther,
+			expectedErrorClass: cloudprovider.OtherErrorClass,
+		},
+		{
 			errorCodes:         []string{"CONDITION_NOT_MET"},
 			errorMessage:       "No available resources in specified reservations 'rsv-name'",
 			expectedErrorCode:  "RESERVATION_INCOMPATIBLE",
@@ -276,8 +529,9 @@ func TestErrors(t *testing.T) {
 							Errors: &gce_api.ManagedInstanceLastAttemptErrors{
 								Errors: []*gce_api.ManagedInstanceLastAttemptErrorsErrors{
 									{
-										Code:    errorCode,
-										Message: tc.errorMessage,
+										Code:         errorCode,
+										Message:      tc.errorMessage,
+										ErrorDetails: tc.errorDetails,
 									},
 								},
 							},

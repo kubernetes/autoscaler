@@ -1,16 +1,19 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Renovate covers vertical-pod-autoscaler only; the rest of the repository uses Dependabot. Restrictions are expressed via matchUpdateTypes rather than `enabled: false`, because dep-level disables are applied before version lookup and cannot be re-enabled per update type.",
+  "description": "Renovate covers vertical-pod-autoscaler only; the rest of the repository uses Dependabot. Restrictions are expressed via matchUpdateTypes rather than `enabled: false`, because dep-level disables are applied before version lookup and cannot be re-enabled per update type. The weekly schedule is Monday 00:00-08:00 UTC rather than the schedule:weekly preset's 4-hour window, which the hosted app's roughly 4-hourly runs only just hit. The daily rules use the same 00:00-08:00 UTC window every day rather than the schedule:daily preset, for the same reason. prHourlyLimit is off: it acts as a per-run cap here, and the default of 2 meant two PRs per week, starving the release branches; with no cap a single run opens everything in one burst. prConcurrentLimit remains as a guard against runaway PR creation.",
   "extends": [
-    "config:recommended",
-    "schedule:weekly"
+    "config:recommended"
   ],
+  "schedule": ["* 0-7 * * 1"],
   "timezone": "Etc/UTC",
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 10,
   "commitMessagePrefix": "[VPA]",
   "commitMessageAction": "Bump",
   "enabledManagers": [
     "dockerfile",
-    "gomod"
+    "gomod",
+    "custom.regex"
   ],
   "includePaths": [
     "vertical-pod-autoscaler/**"
@@ -38,7 +41,71 @@
       "vertical-pod-autoscaler/pkg/**"
     ]
   },
+  "customManagers": [
+    {
+      "description": "Track the golangci-lint and kube-api-linter pins of the custom kube-api-linter build without adding their dependencies to hack/tools/go.mod.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^vertical-pod-autoscaler/hack/verify-kube-api-linter\\.sh$/",
+        "/^vertical-pod-autoscaler/hack/tools/kube-api-linter/\\.custom-gcl\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>go) depName=(?<depName>\\S+)\\r?\\n\\s*(?:GOLANGCI_LINT_VERSION=|version: )(?<currentValue>v\\S+)\\s"
+      ]
+    },
+    {
+      "description": "Track the golangci-lint version used by the golangci-lint GitHub Action (version-file input). The file holds nothing but the version, so depName and datasource are templated.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^vertical-pod-autoscaler/\\.golangci-lint-version$/"
+      ],
+      "matchStrings": [
+        "^(?<currentValue>v\\d+\\.\\d+\\.\\d+)\\s*$"
+      ],
+      "depNameTemplate": "github.com/golangci/golangci-lint/v2",
+      "datasourceTemplate": "go"
+    },
+    {
+      "description": "Helm charts installed by hack scripts. Annotate the line before the `helm` command with `# renovate: datasource=helm depName=<chart> registryUrl=<repo>` and Renovate updates its `--version` flag.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^vertical-pod-autoscaler/hack/.*\\.sh$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>helm) depName=(?<depName>\\S+) registryUrl=(?<registryUrl>\\S+)\\r?\\n.*--version (?<currentValue>\\S+)"
+      ]
+    }
+  ],
   "packageRules": [
+    {
+      "description": "The custom kube-api-linter build is updated as one unit: both golangci-lint pins and the kube-api-linter plugin, which must be compatible with each other.",
+      "matchManagers": ["custom.regex"],
+      "groupName": "kube-api-linter"
+    },
+    {
+      "description": "The CI golangci-lint pin (.golangci-lint-version) is independent of the custom kube-api-linter build and gets its own PR. Must come after the kube-api-linter grouping rule to override its groupName.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["vertical-pod-autoscaler/.golangci-lint-version"],
+      "groupName": "golangci-lint"
+    },
+    {
+      "description": "Helm charts installed by hack scripts are unrelated to the linters and get their own PR; one group keeps the same chart in sync across scripts. Must come after the kube-api-linter grouping rule to override its groupName.",
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["helm"],
+      "groupName": "helm charts"
+    },
+    {
+      "description": "golangci-lint major upgrades require changing the /v2 module path manually.",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["github.com/golangci/golangci-lint/v2"],
+      "allowedVersions": "<3.0.0"
+    },
+    {
+      "description": "Release branches: the custom kube-api-linter build is only updated on master. kube-api-linter is untagged, so its pseudo-version tracks default-branch commits and is never patch-level.",
+      "matchBaseBranches": ["/^vpa-release-/"],
+      "matchManagers": ["custom.regex"],
+      "enabled": false
+    },
     {
       "description": "Docker images: patch updates only, on every branch. Go minor bumps are done manually.",
       "matchManagers": ["dockerfile"],
@@ -46,10 +113,11 @@
       "enabled": false
     },
     {
-      "description": "Docker images: one PR per branch, checked daily.",
+      "description": "Docker images: one PR per branch, checked daily. separateMinorPatch makes Renovate offer the highest patch of the current Go minor on release branches even though the minor bump is blocked.",
       "matchManagers": ["dockerfile"],
       "groupName": "docker images",
-      "extends": ["schedule:daily"]
+      "separateMinorPatch": true,
+      "schedule": ["* 0-7 * * *"]
     },
     {
       "description": "Go modules: only propose versions whose go.mod `go` directive is satisfied by ours, so dependency bumps never force a Go minor bump.",
@@ -102,12 +170,38 @@
       "enabled": false
     },
     {
-      "description": "Kubernetes modules: one PR per branch, checked daily. separateMinorPatch makes Renovate offer the highest patch even though the minor is blocked.",
+      "description": "Kubernetes modules: one PR per branch, checked daily. separateMinorPatch makes Renovate offer the highest patch even though the minor is blocked. Besides codegen and CRDs, docs/flags.md is regenerated because k8s.io/component-base contributes flags to the components' --help output. postUpgradeTasks is replaced, not merged, between matching rules, so the flags command is listed here as well as in the rule for the other product dependencies.",
       "matchManagers": ["gomod"],
       "matchPackageNames": ["k8s.io/**"],
       "separateMinorPatch": true,
       "groupName": "kubernetes go deps",
-      "extends": ["schedule:daily"]
+      "postUpgradeTasks": {
+        "commands": [
+          "vertical-pod-autoscaler/hack/update-codegen.sh",
+          "vertical-pod-autoscaler/hack/generate-crd-yaml.sh",
+          "vertical-pod-autoscaler/hack/generate-flags.sh"
+        ],
+        "executionMode": "branch",
+        "installTools": {
+          "golang": {}
+        }
+      },
+      "schedule": ["* 0-7 * * *"]
+    },
+    {
+      "description": "Other product dependencies (vertical-pod-autoscaler/go.mod only, not hack/tools) can change the components' --help output too, e.g. pflag's formatting of bool flags, so docs/flags.md is regenerated to keep verify-vpa-flags.sh green.",
+      "matchManagers": ["gomod"],
+      "matchFileNames": ["vertical-pod-autoscaler/go.mod"],
+      "matchPackageNames": ["!k8s.io/**"],
+      "postUpgradeTasks": {
+        "commands": [
+          "vertical-pod-autoscaler/hack/generate-flags.sh"
+        ],
+        "executionMode": "branch",
+        "installTools": {
+          "golang": {}
+        }
+      }
     },
     {
       "description": "Everything that is not a Kubernetes module goes into one PR per branch, checked weekly (the repository default). On master this means latest versions; the release-branch rules below narrow it down.",
@@ -142,7 +236,14 @@
       "matchManagers": ["gomod"],
       "matchPackageNames": ["!golang.org/x/**"],
       "separateMinorPatch": true
+    },
+    {
+      "description": "Release branches: separateMinorPatch (above) puts patch updates in a separate '-patch-' branch/PR, apart from the golang.org/x/* minor updates. Compute the branch name from the group name alone so everything lands in one PR per group. Kubernetes modules keep their own PR.",
+      "matchBaseBranches": ["/^vpa-release-/"],
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["!k8s.io/**"],
+      "matchUpdateTypes": ["patch"],
+      "group": { "branchTopic": "{{{replace ' ' '-' groupName}}}" }
     }
   ]
 }
-

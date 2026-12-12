@@ -24,7 +24,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// CapacityBuffers returns a CapacityBufferInformer.
+	// CapacityBuffers returns a TypedCapacityBufferInformer.
 	CapacityBuffers() TypedCapacityBufferInformer
 }
 

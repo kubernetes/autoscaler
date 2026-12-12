@@ -153,10 +153,11 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If X is set, replicas or limits must also be set
+            - message: If podTemplateRef is set, replicas or limits must also be set
               rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
-            - message: You must define both PodTemplateRef and ScalableRef
-              rule: '!(has(self.podTemplateRef) && has(self.scalableRef))'
+            - message: You must define either PodTemplateRef or ScalableRef, but not
+                both
+              rule: has(self.podTemplateRef) != has(self.scalableRef)
           status:
             description: Status represents the current state of the buffer and its
               readiness for autoprovisioning.
@@ -178,6 +179,7 @@ spec:
                       format: date-time
                       type: string
                     message:
+                      default: ""
                       description: |-
                         message is a human readable message indicating details about the transition.
                         This may be an empty string.
@@ -216,7 +218,6 @@ spec:
                       type: string
                   required:
                   - lastTransitionTime
-                  - message
                   - reason
                   - status
                   - type
@@ -398,11 +399,11 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If X is set, replicas or limits must also be set
+            - message: If podTemplateRef is set, replicas or limits must also be set
               rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
             - message: You must define either PodTemplateRef or ScalableRef, but not
                 both
-              rule: '!(has(self.podTemplateRef) && has(self.scalableRef))'
+              rule: has(self.podTemplateRef) != has(self.scalableRef)
           status:
             description: Status represents the current state of the buffer and its
               readiness for autoprovisioning.
@@ -424,6 +425,7 @@ spec:
                       format: date-time
                       type: string
                     message:
+                      default: ""
                       description: |-
                         message is a human readable message indicating details about the transition.
                         This may be an empty string.
@@ -462,7 +464,6 @@ spec:
                       type: string
                   required:
                   - lastTransitionTime
-                  - message
                   - reason
                   - status
                   - type

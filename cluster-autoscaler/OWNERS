@@ -1,14 +1,15 @@
 approvers:
 - aleksandra-malinowska
 - BigDarkClown
+- norbertcyran
 - towca
 - x13n
 reviewers:
 - aleksandra-malinowska
 - BigDarkClown
+- damikag
 - x13n
 - elmiko
 - mtrqq
-- norbertcyran
 labels:
 - area/cluster-autoscaler

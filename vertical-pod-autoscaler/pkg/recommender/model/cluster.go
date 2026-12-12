@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -155,6 +157,13 @@ type ContainerUsageSampleWithKey struct {
 // and the aggregations.
 func (cluster *clusterState) AddOrUpdatePod(podID PodID, newLabels labels.Set, phase corev1.PodPhase) {
 	pod, podExists := cluster.pods[podID]
+
+	// if new labels and old labels are the same we can exit early since updating does not make a difference.
+	if podExists && maps.Equal(newLabels, cluster.labelSetMap[pod.labelSetKey]) {
+		pod.Phase = phase
+		return
+	}
+
 	if !podExists {
 		pod = newPod(podID)
 		cluster.pods[podID] = pod
@@ -427,6 +436,7 @@ func (cluster *clusterState) garbageCollectAggregateCollectionStates(ctx context
 	klog.V(1).InfoS("Garbage collection of AggregateCollectionStates triggered")
 	keysToDelete := make([]AggregateStateKey, 0)
 	contributiveKeys := cluster.getContributiveAggregateStateKeys(ctx, controllerFetcher)
+	referencedLabelSetMaps := sets.New[labelSetKey]()
 	for key, aggregateContainerState := range cluster.aggregateStateMap {
 		isKeyContributive := contributiveKeys[key]
 		if !isKeyContributive && aggregateContainerState.isEmpty() {
@@ -437,12 +447,35 @@ func (cluster *clusterState) garbageCollectAggregateCollectionStates(ctx context
 		if aggregateContainerState.isExpired(now) {
 			keysToDelete = append(keysToDelete, key)
 			klog.V(1).InfoS("Removing expired AggregateCollectionState", "key", key)
+			continue
+		}
+
+		if stateKey, ok := key.(aggregateStateKey); ok {
+			referencedLabelSetMaps.Insert(stateKey.labelSetKey)
 		}
 	}
+
 	for _, key := range keysToDelete {
 		delete(cluster.aggregateStateMap, key)
 		for _, vpa := range cluster.vpas {
 			vpa.DeleteAggregation(key)
+		}
+	}
+
+	for _, pod := range cluster.pods {
+		referencedLabelSetMaps.Insert(pod.labelSetKey)
+	}
+
+	cluster.garbageCollectLabelSetMaps(referencedLabelSetMaps)
+}
+
+// garbageCollectLabelSetMaps removes labelSetMap entries that are no longer
+// referenced by any tracked pod or surviving aggregates after GC.
+func (cluster *clusterState) garbageCollectLabelSetMaps(referencedLabelSetMaps sets.Set[labelSetKey]) {
+	for key := range cluster.labelSetMap {
+		if !referencedLabelSetMaps.Has(key) {
+			klog.V(1).InfoS("Removing label set map.", "key", key)
+			delete(cluster.labelSetMap, key)
 		}
 	}
 }
@@ -471,9 +504,8 @@ func (cluster *clusterState) getContributiveAggregateStateKeys(ctx context.Conte
 		// Pod is considered contributive in any of following situations:
 		// 1) It is in active state - i.e. not PodSucceeded nor PodFailed.
 		// 2) Its associated controller (e.g. Deployment) still exists.
-		podControllerExists := cluster.GetControllerForPodUnderVPA(ctx, pod, controllerFetcher) != nil
 		podActive := pod.Phase != corev1.PodSucceeded && pod.Phase != corev1.PodFailed
-		if podActive || podControllerExists {
+		if podActive || cluster.GetControllerForPodUnderVPA(ctx, pod, controllerFetcher) != nil {
 			for container := range pod.Containers {
 				contributiveKeys[cluster.MakeAggregateStateKey(pod, container)] = true
 			}
