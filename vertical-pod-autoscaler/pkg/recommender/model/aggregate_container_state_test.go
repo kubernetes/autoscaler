@@ -413,3 +413,55 @@ func TestAggregateContainerStateIsExpiredWithCustomIntervalCount(t *testing.T) {
 	assert.False(t, csEmpty.isExpired(testTimestamp.Add(windowLength-time.Hour)))
 	assert.True(t, csEmpty.isExpired(testTimestamp.Add(windowLength)))
 }
+
+// Verifies that merged aggregations get the smallest amount of extra node
+// allocatable resources among those with running containers.
+func TestMergeContainerStateMinExtraNodeAllocatable(t *testing.T) {
+	fourCores := Resources{ResourceCPU: CPUAmountFromCores(4)}
+	eightCores := Resources{ResourceCPU: CPUAmountFromCores(8)}
+	testCases := []struct {
+		name string
+		// The extra node allocatable resources of each aggregation of the
+		// container. Nil means that it has no running containers.
+		aggregations []Resources
+		expected     Resources
+	}{
+		{
+			name:         "no aggregation has running containers",
+			aggregations: []Resources{nil, nil},
+			expected:     nil,
+		},
+		{
+			name:         "smallest amount among the aggregations",
+			aggregations: []Resources{fourCores, eightCores},
+			expected:     fourCores,
+		},
+		{
+			name:         "aggregation without running containers is ignored",
+			aggregations: []Resources{fourCores, nil},
+			expected:     fourCores,
+		},
+		{
+			name:         "running containers of one aggregation have no extra resources",
+			aggregations: []Resources{fourCores, {}},
+			expected:     Resources{},
+		},
+		{
+			name:         "resource that only one of the aggregations has",
+			aggregations: []Resources{eightCores, {ResourceCPU: CPUAmountFromCores(4), ResourceMemory: MemoryAmountFromBytes(4e9)}},
+			expected:     fourCores,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := NewAggregateContainerState()
+			for _, extra := range tc.aggregations {
+				aggregation := NewAggregateContainerState()
+				aggregation.MinExtraNodeAllocatable = extra
+				merged.MergeContainerState(aggregation)
+			}
+
+			assert.Equal(t, tc.expected, merged.MinExtraNodeAllocatable)
+		})
+	}
+}

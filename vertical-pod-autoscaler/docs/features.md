@@ -33,6 +33,11 @@
   - [Behavior](#behavior-3)
   - [Requirements](#requirements-3)
   - [Monitoring](#monitoring-2)
+- [DRA Node Allocatable Resources](#dra-node-allocatable-resources)
+  - [Behavior](#behavior-3)
+  - [Requirements](#requirements-3)
+  - [Configuration](#configuration-1)
+  - [Limitations](#limitations-2)
 <!-- /toc -->
 
 ## Limits control
@@ -367,3 +372,47 @@ The admission-controller and updater enforce the window, and the recommender rep
 
 * The `InitialDelayActive` condition on the VPA is `True` while the window is active and `False` after it ends. It's set by the recommender, so it can lag the end of the window by up to one recommender loop (1 minute by default).
 * The updater exports `vpa_updater_vpas_in_initial_delay_total{vpa_size_log2, update_mode}`, the number of VPAs in their initial delay window.
+
+## DRA Node Allocatable Resources
+
+> [!WARNING]
+> FEATURE STATE: VPA v1.9.0 [alpha]
+
+With [KEP-5517](https://github.com/kubernetes/enhancements/issues/5517), a pod can get CPU and memory from the devices of its [Dynamic Resource Allocation](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/) claims. The node reserves the resources allocated through claims, listed in `pod.status.extraNodeAllocatableResources`, on top of the requests in the pod spec. VPA recommends requests that cover all the usage of a container, so the usage that a claim already covers is reserved twice.
+
+With the `ExtraNodeAllocatableResources` feature gate enabled, VPA recommends only what a container has to request on top of the resources allocated through its claims.
+
+### Behavior
+
+1.  The recommender computes how much CPU and memory a container needs from its usage, with the usual safety margin, and then subtracts the resources allocated through claims. This applies to the target and to the lower and upper bound.
+2.  The resources allocated to a container through claims are those of the devices it uses. A device that several containers of a pod share is divided among them, because the node reserves it only once.
+3.  VPA has one recommendation for all pods of a workload, and it sets the requests of a new pod before the scheduler allocates its devices. The recommender therefore subtracts the amount allocated through claims.
+
+As an example, take a container that requests 2 CPUs in its spec, gets 4 CPUs through a claim and uses 6 CPUs. With the safety margin it needs about 6.9 CPUs:
+
+|                       | Request in the spec | Allocated through the claim | Reserved on the node |
+|-----------------------|---------------------|-----------------------------|----------------------|
+| Without VPA           | 2                   | 4                           | 6                    |
+| VPA, feature disabled | about 6.9           | 4                           | about 10.9           |
+| VPA, feature enabled  | about 2.9           | 4                           | about 6.9            |
+
+### Requirements
+
+*   Kubernetes 1.38+ with the `DRANodeAllocatableResources` feature gate enabled.
+*   VPA version 1.9.0+ with the `ExtraNodeAllocatableResources` feature gate enabled.
+
+VPA needs no additional permissions. Workloads without resources allocated through claims are not affected.
+
+### Configuration
+
+Enable the feature by setting the `ExtraNodeAllocatableResources` feature gate in the VPA recommender:
+
+```bash
+--feature-gates=ExtraNodeAllocatableResources=true
+```
+
+### Limitations
+
+*   The recommender subtracts one amount for all pods of a workload: the smallest amount that a running pod gets through its claims. The pods normally get the same amount. If they do not, for example because their nodes have different devices, the pods with more than the smallest amount request more than they need. With one pod that gets 4 CPUs and another that gets 2, the recommender subtracts 2 CPUs for both, and the first pod requests 2 CPUs more than it needs. A new pod that gets less than every running pod starts with too little; the recommendation is corrected once that pod is running.
+*   While no pod of a workload is running, nothing is subtracted. Pods that are created then, for example by a CronJob or when scaling up from zero, get the full recommendation.
+*   In-place updates can raise the limits of a container more than intended, with or without this feature gate, because the kubelet reports its current limits with the resources allocated through claims included.
