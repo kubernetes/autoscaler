@@ -557,3 +557,29 @@ func TestUpdateConfigInvalidCondition(t *testing.T) {
 		assert.False(t, found)
 	})
 }
+
+func TestPolicyTargetPercentileReachesRecommendation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.PerVPAConfig, true)
+	selector, err := labels.Parse("app=test")
+	assert.NoError(t, err)
+	now := time.Unix(1700000000, 0)
+	cpuTarget := func(policy *vpaautoscalingv1.PodResourcePolicy) model.ResourceAmount {
+		vpa := model.NewVpa(model.VpaID{Namespace: "default", VpaName: "vpa"}, selector, now)
+		vpa.SetResourcePolicy(policy)
+		state := model.NewAggregateContainerState()
+		for i := 1; i <= 100; i++ {
+			state.AddSample(&model.ContainerUsageSample{MeasureStart: now, Usage: model.CPUAmountFromCores(float64(i) / 10), Resource: model.ResourceCPU})
+		}
+		vpa.UseAggregationIfMatching(mockAggregateStateKey{namespace: "default", containerName: "app", labels: "app=test"}, state)
+		recommender := logic.CreatePodResourceRecommender(logic.RecommendationConfig{
+			TargetCPUPercentile: 0.5, LowerBoundCPUPercentile: 0.5, UpperBoundCPUPercentile: 0.95,
+			TargetMemoryPercentile: 0.5, LowerBoundMemoryPercentile: 0.5, UpperBoundMemoryPercentile: 0.95,
+			ConfidenceIntervalCPU: 24 * time.Hour, ConfidenceIntervalMemory: 24 * time.Hour,
+		})
+		return recommender.GetRecommendedPodResources(GetContainerNameToAggregateStateMap(vpa))["app"].Target[model.ResourceCPU]
+	}
+	global := cpuTarget(nil)
+	named := cpuTarget(percentilePolicy("app", 90, 0))
+	assert.Greater(t, named, global)
+	assert.Equal(t, named, cpuTarget(percentilePolicy("*", 90, 0)))
+}
