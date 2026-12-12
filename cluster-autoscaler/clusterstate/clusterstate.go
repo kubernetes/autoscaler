@@ -100,7 +100,9 @@ type IncorrectNodeGroupSize struct {
 	ExpectedSize int
 	// CurrentSize is the size of the node group measured on the kubernetes side.
 	CurrentSize int
-	// FirstObserved is the time when the given difference occurred.
+	// FirstObserved is the time when the given difference occurred, or the time of the last failed
+	// attempt to fix it (see ResetIncorrectNodeGroupSizeObservation). The size is only fixed once
+	// the node group's max node provision time has elapsed since this time.
 	FirstObserved time.Time
 }
 
@@ -1096,6 +1098,21 @@ func (csr *ClusterStateRegistry) GetIncorrectNodeGroupSize(nodeGroupName string)
 		return nil
 	}
 	return &result
+}
+
+// ResetIncorrectNodeGroupSizeObservation sets the time the incorrect size of the given node group was
+// first observed to the given time. It makes a failed attempt to fix the size wait for the node group's
+// max node provision time again before the next attempt. The new time is kept for as long as the sizes
+// stay the same.
+func (csr *ClusterStateRegistry) ResetIncorrectNodeGroupSizeObservation(nodeGroupName string, currentTime time.Time) {
+	csr.Lock()
+	defer csr.Unlock()
+	incorrect, found := csr.incorrectNodeGroupSizes[nodeGroupName]
+	if !found {
+		return
+	}
+	incorrect.FirstObserved = currentTime
+	csr.incorrectNodeGroupSizes[nodeGroupName] = incorrect
 }
 
 // GetUpcomingNodes returns how many new nodes will be added shortly to the node groups or should become ready soon.
