@@ -123,7 +123,13 @@ type AggregateContainerState struct {
 	OOMMinBumpUp                      float64
 	MemoryAggregationIntervalDuration time.Duration
 	MemoryAggregationIntervalCount    int64
-	ControlledResources               *[]ResourceName
+	// Per-container target percentile override, as a (0, 1] fraction.
+	// Zero means unset, in which case the global target flag is used.
+	TargetCPUPercentile float64
+	// Per-container target percentile override, as a (0, 1] fraction.
+	// Zero means unset, in which case the global target flag is used.
+	TargetMemoryPercentile float64
+	ControlledResources    *[]ResourceName
 
 	mutex sync.RWMutex
 }
@@ -321,6 +327,18 @@ func (*AggregateContainerState) convertQuantityToFloat64(quantity *resource.Quan
 	return float64(quantity.MilliValue()) / 1000.0
 }
 
+// percentileToFraction converts an integer percentile [1, 100] to the (0, 1]
+// fraction the estimators use.
+func percentileToFraction(percentile int32) float64 {
+	return float64(percentile) / 100.0
+}
+
+// hasPercentileOverride reports whether the policy sets any per-VPA recommendation percentile.
+func hasPercentileOverride(p *vpa_types.ContainerResourcePolicy) bool {
+	return p.RecommendationPercentiles != nil &&
+		(p.RecommendationPercentiles.CPU != nil || p.RecommendationPercentiles.Memory != nil)
+}
+
 // getMemoryAggregationWindowLength returns the total length of the memory usage history aggregated by VPA.
 func (a *AggregateContainerState) getMemoryAggregationWindowLength() time.Duration {
 	return a.MemoryAggregationIntervalDuration * time.Duration(a.MemoryAggregationIntervalCount)
@@ -339,6 +357,11 @@ func (a *AggregateContainerState) UpdateFromPolicy(resourcePolicy *vpa_types.Con
 	if resourcePolicy != nil && resourcePolicy.ControlledResources != nil {
 		a.ControlledResources = ResourceNamesApiToModel(*resourcePolicy.ControlledResources)
 	}
+
+	// Reset per-VPA target percentiles so that removing an override falls back
+	// to the global flag (0 means "unset" for these fields).
+	a.TargetCPUPercentile = 0
+	a.TargetMemoryPercentile = 0
 
 	// Per VPA components - feature flag "PerVPAConfig" must be enabled
 	if resourcePolicy != nil {
@@ -371,6 +394,22 @@ func (a *AggregateContainerState) UpdateFromPolicy(resourcePolicy *vpa_types.Con
 				a.MemoryAggregationIntervalCount = *resourcePolicy.MemoryAggregationIntervalCount
 			} else {
 				klog.InfoS("memoryAggregationIntervalCount is set but %s feature gate is disabled, falling back to default value", features.PerVPAConfig)
+			}
+		}
+
+		// Per-VPA target percentiles. Each is an integer [1, 100] on the API;
+		// convert to the (0, 1] fraction the estimators use. A resource is
+		// overridden only when its entry is set.
+		if hasPercentileOverride(resourcePolicy) {
+			if features.Enabled(features.PerVPAConfig) {
+				if cpu := resourcePolicy.RecommendationPercentiles.CPU; cpu != nil {
+					a.TargetCPUPercentile = percentileToFraction(cpu.Target)
+				}
+				if memory := resourcePolicy.RecommendationPercentiles.Memory; memory != nil {
+					a.TargetMemoryPercentile = percentileToFraction(memory.Target)
+				}
+			} else {
+				klog.InfoS("per-VPA target percentiles are set but PerVPAConfig feature gate is disabled, falling back to global flags")
 			}
 		}
 	}

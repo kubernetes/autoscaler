@@ -371,6 +371,43 @@ func TestRunOnce_InitialDelay(t *testing.T) {
 	}
 }
 
+func TestRunOnce_ConfigInvalid(t *testing.T) {
+	tests := []struct {
+		name                  string
+		conditionStatus       corev1.ConditionStatus
+		expectedEvictionCount int
+	}{
+		{
+			name:                  "with ConfigInvalid true",
+			conditionStatus:       corev1.ConditionTrue,
+			expectedEvictionCount: 0,
+		},
+		{
+			name:                  "with ConfigInvalid false",
+			conditionStatus:       corev1.ConditionFalse,
+			expectedEvictionCount: 5,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testRunOnceBase(
+				t,
+				vpa_types.UpdateModeRecreate,
+				false,
+				newFakeValidator(true),
+				true,
+				tc.expectedEvictionCount,
+				0,
+				utils.InPlaceApproved,
+				false,
+				func(vpa *vpa_types.VerticalPodAutoscaler) {
+					vpa.Status.Conditions = []vpa_types.VerticalPodAutoscalerCondition{{Type: vpa_types.ConfigInvalid, Status: tc.conditionStatus}}
+				},
+			)
+		})
+	}
+}
+
 func testRunOnceBase(
 	t *testing.T,
 	updateMode vpa_types.UpdateMode,
