@@ -362,6 +362,31 @@ func TestGetPatches_TwoReplacementResources(t *testing.T) {
 	}
 }
 
+func TestCalculateBoostedCPUPercentage(t *testing.T) {
+	for _, tc := range []struct {
+		name, recommended, original, cap string
+		percentage                       int32
+		want                             string
+	}{
+		{"fractional multiplier", "101m", "50m", "0", 150, "151m"},
+		{"no-op", "100m", "50m", "0", 100, "100m"},
+		{"fallback to original", "0", "100m", "0", 125, "125m"},
+		{"capped", "100m", "50m", "120m", 150, "120m"},
+		{"large base with cap", "100000000000000000m", "50m", "120m", 10000, "120m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calculator := resourcesUpdatesPatchCalculator{maxAllowedCPUBoost: resource.MustParse(tc.cap)}
+			policy := &vpa_types.StartupBoost{CPU: &vpa_types.GenericStartupBoost{
+				Type: vpa_types.PercentageStartupBoostType, Percentage: &tc.percentage,
+			}}
+			got, err := calculator.calculateBoostedCPU(resource.MustParse(tc.recommended), resource.MustParse(tc.original), policy)
+			if assert.NoError(t, err) && assert.NotNil(t, got) {
+				assert.Zero(t, got.Cmp(resource.MustParse(tc.want)), "got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCalculatePatches_StartupBoost(t *testing.T) {
 	factor2 := int32(2)
 	factor3 := int32(3)
