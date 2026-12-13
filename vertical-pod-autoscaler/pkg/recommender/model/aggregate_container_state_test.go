@@ -260,8 +260,28 @@ func TestAggregateContainerStateIsExpiredMemoryOnly(t *testing.T) {
 		Usage:        MemoryAmountFromBytes(64 * 1024 * 1024),
 		Resource:     ResourceMemory,
 	})
-	assert.False(t, cs.isExpired(testTimestamp.Add(7*24*time.Hour)))
-	assert.True(t, cs.isExpired(testTimestamp.Add(8*24*time.Hour)))
+
+	testCases := []struct {
+		name    string
+		now     time.Time
+		expired bool
+	}{
+		{
+			name:    "within the GC period after the last memory sample",
+			now:     testTimestamp.Add(7 * 24 * time.Hour),
+			expired: false,
+		},
+		{
+			name:    "past the GC period after the last memory sample",
+			now:     testTimestamp.Add(8 * 24 * time.Hour),
+			expired: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expired, cs.isExpired(tc.now))
+		})
+	}
 }
 
 func TestUpdateFromPolicyScalingMode(t *testing.T) {
