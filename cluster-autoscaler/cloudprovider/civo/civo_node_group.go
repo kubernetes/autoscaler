@@ -160,10 +160,34 @@ func (n *NodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
 		return fmt.Errorf("delta must be negative, have: %d", delta)
 	}
 
+	// This node group can be a snapshot from an earlier refresh, e.g. when the
+	// core reverts a timed-out scale-up, so read the current node pool.
+	pools, err := n.client.ListKubernetesClusterPools(n.clusterID)
+	if err != nil {
+		return fmt.Errorf("couldn't list Kubernetes cluster pools: %s", err)
+	}
+	var nodePool *civocloud.KubernetesPool
+	for i := range pools {
+		if pools[i].ID == n.id {
+			nodePool = &pools[i]
+			break
+		}
+	}
+	if nodePool == nil {
+		return fmt.Errorf("node pool %q not found", n.id)
+	}
+	n.nodePool = nodePool
+
 	targetSize := n.nodePool.Count + delta
 	if targetSize < n.MinSize(context.TODO()) {
 		return fmt.Errorf("size decrease is too small. current: %d desired: %d min: %d",
 			n.nodePool.Count, targetSize, n.MinSize(context.TODO()))
+	}
+
+	existingNodes := len(n.nodePool.Instances)
+	if targetSize < existingNodes {
+		return fmt.Errorf("attempt to delete existing nodes. current: %d desired: %d existing: %d",
+			n.nodePool.Count, targetSize, existingNodes)
 	}
 
 	req := &civocloud.KubernetesClusterPoolUpdateConfig{
