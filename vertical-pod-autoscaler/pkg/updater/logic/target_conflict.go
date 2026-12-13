@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -42,8 +43,13 @@ const (
 // when other writers keep changing the VPA's conditions.
 const targetConflictPatchAttempts = 3
 
+// warnedSet holds the VPAs the updater has already emitted a TargetConflict
+// Warning for. It lives in memory so that another component rewriting the VPA
+// status and dropping the condition does not make the updater warn again.
+type warnedSet = sets.Set[types.NamespacedName]
+
 // reconcileTargetConflicts groups the given VPAs by their targetRef. Within
-// each group of active VPAs (update mode other than "Off", or "Off" with a
+// each group of active VPAs (update mode Auto or Recreate, or Off/Initial with a
 // startupBoost) it picks the controlling VPA with vpa_api_util.Stronger, the
 // same logic the admission controller and updater use to choose a VPA for a
 // pod. Every other VPA in the group gets the TargetConflict condition set to
@@ -51,6 +57,7 @@ const targetConflictPatchAttempts = 3
 // VPAs that are not in conflict, or are no longer eligible, have a previously
 // set TargetConflict condition cleared.
 func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutoscaler) {
+	next := sets.New[types.NamespacedName]()
 	vpaGroups := make(map[string][]*vpa_types.VerticalPodAutoscaler, len(vpaList))
 	var ineligible []*vpa_types.VerticalPodAutoscaler
 	for _, vpa := range vpaList {
@@ -61,8 +68,11 @@ func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutos
 			ineligible = append(ineligible, vpa)
 			continue
 		}
-		// "Off" VPAs without a startupBoost don't act on pods, so they can't conflict.
-		if vpa_api_util.GetUpdateMode(vpa) == vpa_types.UpdateModeOff && !vpa_api_util.HasStartupBoost(vpa) {
+		// Off and Initial VPAs never evict or resize running pods, so they can't
+		// conflict from the updater's point of view (unless a startupBoost makes them act).
+		mode := vpa_api_util.GetUpdateMode(vpa)
+		if (mode == vpa_types.UpdateModeOff || mode == vpa_types.UpdateModeInitial) &&
+			!vpa_api_util.HasStartupBoost(vpa) {
 			ineligible = append(ineligible, vpa)
 			continue
 		}
@@ -80,10 +90,10 @@ func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutos
 		for _, vpa := range group {
 			if vpa == controlling {
 				// The controlling VPA (or the only VPA) is never in conflict.
-				u.updateTargetConflictCondition(vpa, "")
+				u.updateTargetConflictCondition(vpa, "", next)
 				continue
 			}
-			u.updateTargetConflictCondition(vpa, controlling.Name)
+			u.updateTargetConflictCondition(vpa, controlling.Name, next)
 		}
 	}
 
@@ -91,8 +101,9 @@ func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutos
 	// targetRef) may still carry a stale TargetConflict=True condition.
 	// updateTargetConflictCondition is a no-op if there never was one.
 	for _, vpa := range ineligible {
-		u.updateTargetConflictCondition(vpa, "")
+		u.updateTargetConflictCondition(vpa, "", next)
 	}
+	u.warnedConflicts = next
 }
 
 // updateTargetConflictCondition patches the TargetConflict condition on a
@@ -100,7 +111,7 @@ func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutos
 // a state transition (conflict appearing or clearing). controllingVpaName is
 // the name of the VPA that controls the target instead of this one; an empty
 // string means this VPA is not in conflict.
-func (u *updater) updateTargetConflictCondition(vpa *vpa_types.VerticalPodAutoscaler, controllingVpaName string) {
+func (u *updater) updateTargetConflictCondition(vpa *vpa_types.VerticalPodAutoscaler, controllingVpaName string, next warnedSet) {
 	conflicting := controllingVpaName != ""
 	wasConflicting := false
 	if c := getVpaCondition(&vpa.Status, vpa_types.TargetConflict); c != nil {
@@ -115,7 +126,15 @@ func (u *updater) updateTargetConflictCondition(vpa *vpa_types.VerticalPodAutosc
 	// conflict persists we still rebuild the condition, because the controlling
 	// VPA (and so the message) can change without a transition; the patch is
 	// skipped when nothing differs.
-	transitioned := conflicting != wasConflicting
+	key := types.NamespacedName{Namespace: vpa.Namespace, Name: vpa.Name}
+	// Reading a nil set is safe, so tests may leave warnedConflicts unset.
+	alreadyWarned := u.warnedConflicts.Has(key)
+	if conflicting && alreadyWarned {
+		next.Insert(key) // keep suppressing repeats on the next loop
+	}
+	warn := conflicting && !wasConflicting && !alreadyWarned
+	cleared := !conflicting && wasConflicting
+	transitioned := warn || cleared
 
 	condStatus := corev1.ConditionFalse
 	reason := noTargetConflictReason
@@ -129,6 +148,11 @@ func (u *updater) updateTargetConflictCondition(vpa *vpa_types.VerticalPodAutosc
 	if err := u.applyTargetConflictCondition(vpa, condStatus, reason, message); err != nil {
 		klog.ErrorS(err, "Failed to update VPA TargetConflict condition", "vpa", klog.KObj(vpa))
 		return
+	}
+	if conflicting {
+		// Only remember the warning once the condition is written, so a failed
+		// patch doesn't suppress the Warning on the next loop.
+		next.Insert(key)
 	}
 
 	// Only emit an event on a state transition, not on message-only updates.
