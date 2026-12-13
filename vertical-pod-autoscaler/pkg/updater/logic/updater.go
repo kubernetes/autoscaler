@@ -87,8 +87,10 @@ type Updater interface {
 
 type updater struct {
 	// vpaIndexer must have the vpa_api_util.TargetRefIndex index registered.
-	vpaIndexer                   cache.Indexer
-	vpaClient                    vpa_clientset.Interface
+	vpaIndexer cache.Indexer
+	vpaClient  vpa_clientset.Interface
+	// warnedConflicts: VPAs already warned about, see warnedSet.
+	warnedConflicts              warnedSet
 	podLister                    listersv1.PodLister
 	eventRecorder                record.EventRecorder
 	restrictionFactory           restriction.PodsRestrictionFactory
