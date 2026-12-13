@@ -19,6 +19,7 @@ package scaleway
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	apiv1 "k8s.io/api/core/v1"
@@ -150,26 +151,49 @@ func (ng *NodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
 		return fmt.Errorf("delta must be strictly negative, have: %d", delta)
 	}
 
-	targetSize := ng.pool.Size + delta
+	// A timed-out scale-up can hold a NodeGroup from before new nodes joined.
+	// Use the current pool and its nodes to avoid removing existing instances.
+	_, pools, err := ng.ListPools(ctx, ng.pool.ClusterID)
+	if err != nil {
+		return fmt.Errorf("failed to list pools for cluster %s: %w", ng.pool.ClusterID, err)
+	}
+	i := slices.IndexFunc(pools, func(p scalewaygo.Pool) bool { return p.ID == ng.pool.ID })
+	if i < 0 {
+		return fmt.Errorf("pool %s not found in cluster %s", ng.pool.ID, ng.pool.ClusterID)
+	}
+	pool := pools[i]
+	if !pool.Autoscaling {
+		return fmt.Errorf("autoscaling is disabled for pool %s", pool.ID)
+	}
 
+	targetSize := pool.Size + delta
 	if targetSize < 0 {
-		return fmt.Errorf("size cannot be negative. current: %d delta: %d", ng.pool.Size, delta)
+		return fmt.Errorf("size cannot be negative. current: %d delta: %d", pool.Size, delta)
+	}
+	if targetSize < pool.MinSize {
+		return fmt.Errorf("size decrease is too large. current: %d desired: %d min: %d", pool.Size, targetSize, pool.MinSize)
 	}
 
-	if targetSize < ng.MinSize(context.TODO()) {
-		return fmt.Errorf("size decrease is too large. current: %d desired: %d min: %d", ng.pool.Size, targetSize, ng.MinSize(context.TODO()))
+	_, nodes, err := ng.ListNodes(ctx, pool.ClusterID)
+	if err != nil {
+		return fmt.Errorf("failed to list nodes for cluster %s: %w", pool.ClusterID, err)
+	}
+	existing := 0
+	for _, node := range nodes {
+		if node.PoolID == pool.ID && node.Status != scalewaygo.NodeStatusDeleted {
+			existing++
+		}
+	}
+	if targetSize < existing {
+		return fmt.Errorf("cannot decrease pool %s to %d with %d existing nodes", pool.ID, targetSize, existing)
 	}
 
-	// The ctx parameter was added to the NodeGroup interface methods, and all in-tree NodeGroup implementations were mechanically adapted as part of that (PR#10164).
-	// This particular method had already been using a Context object internally - its usage was kept as-is, it was just renamed to `emptyCtx`.
-	// This should likely be refactored away, and the method should likely just propagate the `ctx` parameter instead.
-	emptyCtx := context.Background()
-	updatedNode, err := ng.UpdatePool(emptyCtx, ng.pool.ID, targetSize)
+	updatedPool, err := ng.UpdatePool(ctx, pool.ID, targetSize)
 	if err != nil {
 		return err
 	}
 
-	ng.pool.Size = updatedNode.Size
+	ng.pool.Size = updatedPool.Size
 	ng.pool.Status = scalewaygo.PoolStatusScaling
 
 	return nil
