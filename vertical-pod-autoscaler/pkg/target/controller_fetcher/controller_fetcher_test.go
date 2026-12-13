@@ -961,3 +961,78 @@ func TestTargetRefKindOnlyLookup(t *testing.T) {
 		})
 	}
 }
+
+type trackingRESTMapper struct {
+	apimeta.RESTMapper
+	calls          int
+	onRESTMappings func(calls int)
+}
+
+func (m *trackingRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*apimeta.RESTMapping, error) {
+	m.calls++
+	if m.onRESTMappings != nil {
+		m.onRESTMappings(m.calls)
+	}
+	return m.RESTMapper.RESTMappings(gk, versions...)
+}
+
+func TestScaleControllerSingleLookupClassification(t *testing.T) {
+	gr := schema.GroupResource{Group: "Foo", Resource: "iCanScale"}
+
+	t.Run("deleted owner not revived by concurrent refresh", func(t *testing.T) {
+		f := simpleControllerFetcher()
+		key := &ControllerKeyWithAPIVersion{
+			ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "owner"},
+			ApiVersion:    "Foo/Foo",
+			UID:           "deleted-uid",
+		}
+		f.scaleSubresourceCacheStorage.Insert(key.Namespace, gr, key.Name, &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{UID: "old-uid"},
+		}, nil)
+
+		scaleClient := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+		scaleClient.PrependReactor("get", gr.Resource, func(core.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(gr, key.Name)
+		})
+
+		mapper := &trackingRESTMapper{
+			RESTMapper: f.mapper,
+			onRESTMappings: func(calls int) {
+				if calls > 1 {
+					// Simulate an in-flight periodic refresh writing a replacement UID before a second read.
+					f.scaleSubresourceCacheStorage.Refresh(key.Namespace, gr, key.Name, &autoscalingv1.Scale{
+						ObjectMeta: metav1.ObjectMeta{UID: "replacement-uid"},
+					}, nil)
+				}
+			},
+		}
+		f.mapper = mapper
+
+		parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+		require.NoError(t, err)
+		require.Nil(t, parent)
+		require.Equal(t, 1, mapper.calls)
+		require.Len(t, scaleClient.Actions(), 1)
+	})
+
+	t.Run("matching owner classified from single lookup", func(t *testing.T) {
+		f := simpleControllerFetcher()
+		key := &ControllerKeyWithAPIVersion{
+			ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "owner"},
+			ApiVersion:    "Foo/Foo",
+			UID:           "current-uid",
+		}
+		f.scaleSubresourceCacheStorage.Insert(key.Namespace, gr, key.Name, &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{UID: "current-uid"},
+		}, nil)
+
+		mapper := &trackingRESTMapper{RESTMapper: f.mapper}
+		f.mapper = mapper
+
+		parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+		require.NoError(t, err)
+		require.Equal(t, key, parent)
+		require.Equal(t, 1, mapper.calls)
+		require.Empty(t, f.scaleNamespacer.(*scalefake.FakeScaleClient).Actions())
+	})
+}

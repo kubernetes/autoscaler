@@ -242,23 +242,32 @@ func (f *controllerFetcher) getWellKnownController(ctx context.Context, key Cont
 // getParentOfController resolves a well-known controller's owner or reads the scale
 // subresource for other kinds. An absent scale subresource ends that ownership chain.
 func (f *controllerFetcher) getParentOfController(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+	owner, _, err := f.resolveController(ctx, controllerKey)
+	return owner, err
+}
+
+func (f *controllerFetcher) resolveController(ctx context.Context, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, bool, error) {
 	if f.isWellKnown(&controllerKey) {
 		informer := f.informersMap[wellKnownController(controllerKey.Kind)]
-		return f.getParentOfWellKnownController(ctx, informer, controllerKey)
+		owner, err := f.getParentOfWellKnownController(ctx, informer, controllerKey)
+		if err != nil {
+			return nil, false, err
+		}
+		return owner, true, nil
 	}
 
 	groupKind, err := controllerKey.groupKind()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	owner, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey)
+	owner, scalable, err := f.getOwnerForScaleResource(ctx, groupKind, controllerKey)
 	if err != nil {
-		return nil, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
+		return nil, false, fmt.Errorf("unhandled targetRef %s / %s / %s, last error %w",
 			controllerKey.ApiVersion, controllerKey.Kind, controllerKey.Name, err)
 	}
 
-	return owner, nil
+	return owner, scalable, nil
 }
 
 func (c *ControllerKeyWithAPIVersion) groupKind() (schema.GroupKind, error) {
@@ -320,72 +329,45 @@ func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace s
 	return scale, err
 }
 
-func (f *controllerFetcher) isWellKnownOrScalable(ctx context.Context, key *ControllerKeyWithAPIVersion) bool {
-	if f.isWellKnown(key) {
-		return true
-	}
-
-	// if not well known check if it supports scaling
-	groupKind, err := key.groupKind()
-	if err != nil {
-		klog.ErrorS(err, "Could not find groupKind", "object", klog.KRef(key.Namespace, key.Name))
-		return false
-	}
-
-	if wellKnownController(groupKind.Kind) == node {
-		return false
-	}
-
-	mappings, err := f.mapper.RESTMappings(groupKind)
-	if err != nil {
-		klog.ErrorS(err, "Could not find mappings", "groupKind", groupKind, "object", klog.KRef(key.Namespace, key.Name))
-		return false
-	}
-
-	for _, mapping := range mappings {
-		groupResource := mapping.Resource.GroupResource()
-		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
-		if err == nil && scale != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // getOwnerForScaleResource finds a scale subresource through the REST mappings and
-// validates its UID before returning its owner. Nodes cannot be controller owners.
-func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupKind schema.GroupKind, key ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
+// validates its UID before returning its owner and whether the resource is scalable.
+// Nodes cannot be controller owners.
+func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupKind schema.GroupKind, key ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, bool, error) {
 	if wellKnownController(groupKind.Kind) == node {
 		// Some pods specify nodes as their owners. This causes performance problems
 		// in big clusters when VPA tries to get all nodes. We know nodes aren't
 		// valid controllers so we can skip trying to fetch them.
-		return nil, ErrNodeInvalidOwner
+		return nil, false, ErrNodeInvalidOwner
 	}
 	mappings, err := f.mapper.RESTMappings(groupKind)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var lastError error
 	for _, mapping := range mappings {
 		groupResource := mapping.Resource.GroupResource()
 		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
-		if err == nil && key.UID != "" && scale.UID != key.UID {
+		if err == nil && scale != nil && key.UID != "" && scale.UID != key.UID {
 			// A same-name resource may have been recreated since the last
 			// periodic refresh. Refresh once now, then validate the live UID.
 			scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
 			f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
 		}
-		if err == nil {
-			return getOwnerControllerForObject(scale, key)
+		if err == nil && scale != nil {
+			owner, err := getOwnerControllerForObject(scale, key)
+			if err != nil {
+				return nil, false, err
+			}
+			return owner, true, nil
 		}
 		lastError = err
 	}
 
 	// nothing found, apparently the resource doesn't support scale (or we lack RBAC)
 	if apierrors.IsNotFound(lastError) {
-		return nil, nil
+		return nil, false, nil
 	}
-	return nil, lastError
+	return nil, false, lastError
 }
 
 func (f *controllerFetcher) FindTopMostWellKnownOrScalable(ctx context.Context, key *ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
@@ -398,13 +380,14 @@ func (f *controllerFetcher) FindTopMostWellKnownOrScalable(ctx context.Context, 
 	visited := make(map[ControllerKeyWithAPIVersion]bool)
 	visited[*key] = true
 	for {
-		owner, err := f.getParentOfController(ctx, *key)
+		owner, wellKnownOrScalable, err := f.resolveController(ctx, *key)
 		if err != nil {
 			return nil, err
 		}
 
-		// Resolving the owner may refresh a stale scale and reveal a deletion.
-		if f.isWellKnownOrScalable(ctx, key) {
+		// Classify from the same resolution lookup so an intervening cache refresh
+		// cannot promote a deleted or UID-mismatched controller.
+		if wellKnownOrScalable {
 			topMostWellKnownOrScalable = key
 		}
 		if owner == nil {
