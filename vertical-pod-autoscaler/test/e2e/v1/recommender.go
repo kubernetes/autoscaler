@@ -494,7 +494,7 @@ var _ = utils.RecommenderE2eDescribe("VPA CRD object", func() {
 
 		ginkgo.By("Setting up a VPA CRD")
 		targetRef := &autoscaling.CrossVersionObjectReference{
-			APIVersion: "apps/v1",
+			APIVersion: "v1",
 			Kind:       "Deployment",
 			Name:       "hamster",
 		}

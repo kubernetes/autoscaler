@@ -915,3 +915,49 @@ func TestWellKnownControllerNotFoundCache(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetRefKindOnlyLookup(t *testing.T) {
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testDeployment, UID: "deploy-uid"},
+	}
+
+	for _, apiVersion := range []string{"v1", "", "apps/v1", "extensions/v1beta1"} {
+		t.Run("targetRef/"+apiVersion, func(t *testing.T) {
+			f := simpleControllerFetcher()
+			require.NoError(t, f.informersMap[deployment].GetStore().Add(deploy))
+
+			key := &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Deployment", Name: testDeployment},
+				ApiVersion:    apiVersion,
+			}
+			require.True(t, f.isWellKnown(key))
+
+			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+			require.NoError(t, err)
+			require.Equal(t, key, parent)
+			require.Empty(t, f.scaleNamespacer.(*scalefake.FakeScaleClient).Actions())
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		kind       string
+		apiVersion string
+		wantKnown  bool
+	}{
+		{name: "Deployment ownerRef in apps/v1", kind: "Deployment", apiVersion: "apps/v1", wantKnown: true},
+		{name: "Deployment ownerRef in v1", kind: "Deployment", apiVersion: "v1", wantKnown: false},
+		{name: "ReplicationController ownerRef with empty apiVersion", kind: "ReplicationController", apiVersion: "", wantKnown: false},
+		{name: "ReplicationController ownerRef in v1", kind: "ReplicationController", apiVersion: "v1", wantKnown: true},
+	} {
+		t.Run("ownerRef/"+tc.name, func(t *testing.T) {
+			f := simpleControllerFetcher()
+			key := &ControllerKeyWithAPIVersion{
+				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: tc.kind, Name: "owner"},
+				ApiVersion:    tc.apiVersion,
+				UID:           "owner-uid",
+			}
+			require.Equal(t, tc.wantKnown, f.isWellKnown(key))
+		})
+	}
+}

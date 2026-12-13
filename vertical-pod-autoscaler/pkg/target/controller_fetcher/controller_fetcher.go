@@ -282,10 +282,14 @@ func (f *controllerFetcher) isWellKnown(key *ControllerKeyWithAPIVersion) bool {
 	if !exists {
 		return false
 	}
-	// VPA target references may omit apiVersion; preserve their kind-only lookup.
-	// Owner references carry both apiVersion and UID and must identify the group.
+	// VPA target references have no UID; preserve kind-only matching so existing
+	// configs with apiVersion like "v1" for a Deployment still match fetcher.go.
+	if key.UID == "" {
+		return true
+	}
+	// Pod owner references carry apiVersion and UID; require a non-empty built-in group.
 	if key.ApiVersion == "" {
-		return key.UID == ""
+		return false
 	}
 	groupKind, err := key.groupKind()
 	if err != nil {
