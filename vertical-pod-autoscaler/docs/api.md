@@ -53,6 +53,7 @@ _Appears in:_
 | `memoryAggregationIntervalSeconds` _integer_ | memoryAggregationIntervalSeconds is the length of a single interval<br />(in seconds) for which the peak memory usage is computed.<br />Memory usage peaks are aggregated in multiples of this interval.<br />In other words, there is one memory usage sample per interval<br />(the maximum usage over that interval). |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `memoryAggregationIntervalCount` _integer_ | memoryAggregationIntervalCount is the number of consecutive<br />memoryAggregationIntervals which make up the memory aggregation window.<br />The total window length is:<br />MemoryAggregationIntervalSeconds * MemoryAggregationIntervalCount. |  | Minimum: 1 <br />Optional: \{\} <br /> |
 | `startupBoost` _[StartupBoost](#startupboost)_ | startupBoost specifies the startup boost policy for the container.<br />This overrides any pod-level startup boost policy.<br />The startup boost policy takes precedence over the rest of the fields in<br />this struct, except for ContainerName and ControlledValues. |  | Optional: \{\} <br /> |
+| `requestToLimit` _[RequestToLimit](#requesttolimit)_ | RequestToLimit specifies how the resource limit should be derived from<br />the resource request for this container. |  | Optional: \{\} <br /> |
 
 
 #### ContainerScalingMode
@@ -225,6 +226,59 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `containerRecommendations` _[RecommendedContainerResources](#recommendedcontainerresources) array_ | Resources recommended by the autoscaler for each container. |  | Optional: \{\} <br /> |
+
+
+#### RequestToLimit
+
+
+
+RequestToLimit defines the request-to-limit policy.
+
+
+
+_Appears in:_
+- [ContainerResourcePolicy](#containerresourcepolicy)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `cpu` _[RequestToLimitPolicy](#requesttolimitpolicy)_ | CPU specifies the request-to-limit policy for the CPU resource.<br />If this field is not set, the request-to-limit policy for CPU is determined<br />from the Pod spec. |  | Optional: \{\} <br /> |
+| `memory` _[RequestToLimitPolicy](#requesttolimitpolicy)_ | Memory specifies the request-to-limit policy for the memory resource.<br />If this field is not set, the request-to-limit policy for memory is determined<br />from the Pod spec. |  | Optional: \{\} <br /> |
+
+
+#### RequestToLimitPolicy
+
+
+
+RequestToLimitPolicy defines the request-to-limit policy for a resource.
+
+
+
+_Appears in:_
+- [RequestToLimit](#requesttolimit)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _[RequestToLimitType](#requesttolimittype)_ | Type specifies the type of request-to-limit policy to apply.<br />New values may be added in future releases; unrecognized values result in no request-to-limit policy being applied. |  | Enum: [Percentage Quantity] <br />Required: \{\} <br /> |
+| `percentage` _integer_ | Percentage specifies the request-to-limit policy as a percentage-like integer.<br />The value is divided by 100 to determine the multiplier applied to the<br />recommended resource request to calculate the new limit.<br />This field is required when Type is "Percentage". |  | Maximum: 10000 <br />Minimum: 100 <br />Optional: \{\} <br /> |
+| `quantity` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | Quantity specifies the absolute resource quantity<br />to add to the recommended resource request to determine the new limit.<br />This field is required when Type is "Quantity". |  | MaxLength: 30 <br />XIntOrString: \{\} <br />Optional: \{\} <br /> |
+
+
+#### RequestToLimitType
+
+_Underlying type:_ _string_
+
+RequestToLimitType defines the policy type for deriving a limit from a request.
+
+_Validation:_
+- Enum: [Percentage Quantity]
+
+_Appears in:_
+- [RequestToLimitPolicy](#requesttolimitpolicy)
+
+| Field | Description |
+| --- | --- |
+| `Percentage` | PercentageRequestToLimitType specifies that a percentage-like integer is used to determine the limit.<br /> |
+| `Quantity` | QuantityRequestToLimitType specifies that a fixed quantity is added<br />to the request to determine the limit.<br /> |
 
 
 #### StartupBoost
