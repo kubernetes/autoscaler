@@ -1,5 +1,5 @@
 # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
-version: v2.15.0
+version: v2.16.0
 name: golangci-kube-api-linter
 destination: ./bin
 plugins:
