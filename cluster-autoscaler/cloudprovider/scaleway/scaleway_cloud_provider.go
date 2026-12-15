@@ -116,7 +116,7 @@ func newScalewayCloudProvider(configFile io.Reader, defaultUserAgent string, rl 
 
 	client, err := scalewaygo.NewClient(cfg)
 	if err != nil {
-		klog.Fatalf("failed to create scaleway cloud provider: %v", err)
+		return nil, fmt.Errorf("failed to create scaleway client: %w", err)
 	}
 
 	klog.V(4).Infof("Scaleway Cloud Provider built; ClusterId=%s,Region=%s,ApiURL=%s", cfg.ClusterID, client.Region(), client.ApiURL())
@@ -139,28 +139,31 @@ func newScalewayCloudProvider(configFile io.Reader, defaultUserAgent string, rl 
 
 // BuildScaleway returns CloudProvider implementation for Scaleway.
 func BuildScaleway(opts *coreoptions.AutoscalerOptions, do cloudprovider.NodeGroupDiscoveryOptions, rl *cloudprovider.ResourceLimiter) cloudprovider.CloudProvider {
-	var configFile io.Reader
-
-	if opts.CloudConfig != "" {
-		configFile, err := os.Open(opts.CloudConfig)
-
-		if err != nil {
-			klog.Errorf("could not open scaleway configuration %s: %s", opts.CloudConfig, err)
-		} else {
-			defer func() {
-				err = configFile.Close()
-				if err != nil {
-					klog.Errorf("failed to close scaleway config file: %s", err)
-				}
-			}()
-		}
-	}
-
-	provider, err := newScalewayCloudProvider(configFile, opts.UserAgent, rl)
+	provider, err := buildScaleway(opts, rl)
 	if err != nil {
 		klog.Fatalf("Failed to create Scaleway cloud provider: %v", err)
 	}
 	return provider
+}
+
+func buildScaleway(opts *coreoptions.AutoscalerOptions, rl *cloudprovider.ResourceLimiter) (*scalewayCloudProvider, error) {
+	var configFile io.Reader
+
+	if opts.CloudConfig != "" {
+		file, err := os.Open(opts.CloudConfig)
+		if err != nil {
+			klog.Errorf("could not open scaleway configuration %s: %s", opts.CloudConfig, err)
+		} else {
+			defer func() {
+				if err := file.Close(); err != nil {
+					klog.Errorf("failed to close scaleway config file: %s", err)
+				}
+			}()
+			configFile = file
+		}
+	}
+
+	return newScalewayCloudProvider(configFile, opts.UserAgent, rl)
 }
 
 // Name returns name of the cloud provider.

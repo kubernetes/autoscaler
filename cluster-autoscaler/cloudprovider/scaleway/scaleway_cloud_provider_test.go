@@ -18,7 +18,12 @@ package scaleway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider/scaleway/scalewaygo"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	coreoptions "sigs.k8s.io/cluster-autoscaler/pkg/core/options"
 )
 
 // mockClient is a mock implementation of scalewaygo.Client
@@ -615,4 +621,54 @@ func TestScalewayCloudProvider_Cleanup(t *testing.T) {
 
 	err := provider.Cleanup(context.Background())
 	assert.NoError(t, err)
+}
+
+func TestBuildScaleway_CloudConfigFile(t *testing.T) {
+	var seenToken string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get("X-Auth-Token")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		switch r.URL.Path {
+		case "/k8s/v1/regions/fr-par/autoscaler/clusters/cluster-from-file/pools":
+			_ = json.NewEncoder(w).Encode(scalewaygo.ListPoolsResponse{
+				Pools: []scalewaygo.Pool{
+					createTestPool("pool-1", true, 2, 1, 5),
+				},
+				TotalCount: 1,
+			})
+		case "/k8s/v1/regions/fr-par/autoscaler/clusters/cluster-from-file/nodes":
+			_ = json.NewEncoder(w).Encode(scalewaygo.ListNodesResponse{
+				Nodes:      []scalewaygo.Node{},
+				TotalCount: 0,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "scaleway.json")
+	cfgBytes, err := json.Marshal(scalewaygo.Config{
+		ClusterID: "cluster-from-file",
+		SecretKey: "secret-from-file",
+		Region:    "fr-par",
+		ApiUrl:    server.URL,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cfgPath, cfgBytes, 0o600))
+
+	t.Setenv("CLUSTER_ID", "")
+	t.Setenv("SCW_SECRET_KEY", "")
+	t.Setenv("SCW_REGION", "")
+	t.Setenv("SCW_API_URL", "")
+
+	provider, err := buildScaleway(&coreoptions.AutoscalerOptions{
+		CloudConfig: cfgPath,
+		UserAgent:   "test-agent",
+	}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "cluster-from-file", provider.clusterID)
+	assert.Equal(t, "secret-from-file", seenToken)
+	assert.Len(t, provider.NodeGroups(context.Background()), 1)
 }
