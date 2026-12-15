@@ -884,7 +884,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_SampleTimeAhead(t *testing.T) {
 		{name: "30 days ahead", ahead: 30 * 24 * time.Hour, expectInRange: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Run("usage snapshot is skipped when out of range", func(t *testing.T) {
+			t.Run("usage snapshot is recorded at its own time when in range and at now when not", func(t *testing.T) {
 				_, tctx := ktesting.NewTestContext(t)
 				feeder := newFeederWithOneContainer(containerID, nil, baseclocktest.NewFakePassiveClock(now))
 				snapshotTime := now.Add(tc.ahead)
@@ -896,13 +896,13 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_SampleTimeAhead(t *testing.T) {
 
 				containerState := feeder.clusterState.GetContainer(containerID)
 				assert.NotNil(t, containerState)
-				if tc.expectInRange {
-					assert.True(t, containerState.LastCPUSampleStart.Equal(snapshotTime), "the CPU sample should be loaded")
-					assert.Equal(t, model.ResourceAmount(1024), containerState.GetMaxMemoryPeak(), "the memory sample should be loaded")
-				} else {
-					assert.True(t, containerState.LastCPUSampleStart.IsZero(), "the CPU sample should be skipped")
-					assert.Equal(t, model.ResourceAmount(0), containerState.GetMaxMemoryPeak(), "the memory sample should be skipped")
+				recordedAt := snapshotTime
+				if !tc.expectInRange {
+					recordedAt = now
 				}
+				assert.True(t, containerState.LastCPUSampleStart.Equal(recordedAt), "the CPU sample should be recorded at %v, last CPU sample start is %v", recordedAt, containerState.LastCPUSampleStart)
+				assert.Equal(t, model.ResourceAmount(1024), containerState.GetMaxMemoryPeak(), "the memory sample should be loaded")
+				assert.True(t, containerState.WindowEnd.Equal(recordedAt.Add(containerState.GetMemoryAggregationIntervalDuration())), "the memory sample should be recorded at %v, window end is %v", recordedAt, containerState.WindowEnd)
 			})
 
 			t.Run("OOM is recorded at its own time when in range and at now when not", func(t *testing.T) {
@@ -945,14 +945,15 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_SamplesAfterOneFromTheFuture(t *
 	feeder.LoadRealTimeMetrics(tctx)
 
 	// The snapshots that follow have the right time and must still be loaded.
+	nextSnapshotTime := now.Add(time.Minute)
 	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
-		newContainerMetricsSnapshotAt(containerID, now, 200, 2048),
+		newContainerMetricsSnapshotAt(containerID, nextSnapshotTime, 200, 2048),
 	}}
 	feeder.LoadRealTimeMetrics(tctx)
 
 	containerState := feeder.clusterState.GetContainer(containerID)
 	assert.NotNil(t, containerState)
-	assert.True(t, containerState.LastCPUSampleStart.Equal(now), "the CPU sample with the right time should be loaded, last CPU sample start is %v", containerState.LastCPUSampleStart)
+	assert.True(t, containerState.LastCPUSampleStart.Equal(nextSnapshotTime), "the CPU sample with the right time should be loaded, last CPU sample start is %v", containerState.LastCPUSampleStart)
 	assert.Equal(t, model.ResourceAmount(2048), containerState.GetMaxMemoryPeak(), "the memory sample with the right time should be loaded")
 }
 

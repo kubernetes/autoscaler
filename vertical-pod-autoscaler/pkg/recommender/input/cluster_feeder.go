@@ -59,11 +59,10 @@ const (
 	// measured or the container was killed, so it is ahead of the recommender only by the
 	// difference between the two clocks. Once a ContainerState takes a sample it discards the
 	// ones with an earlier timestamp, so a sample from further ahead would keep out the samples
-	// with the right time until the clock catches up with it. Usage samples from further ahead
-	// are skipped: their timestamp is also how a repeated or out-of-order CPU sample is
-	// rejected, so it cannot be replaced. An OOM from further ahead is recorded at the
-	// recommender's current time instead, since it is reported once and no later sample
-	// makes up for it.
+	// with the right time until the clock catches up with it. A sample or OOM from further
+	// ahead is recorded at the recommender's current time instead. A usage snapshot from such
+	// a node that is read twice can then be counted twice, which costs less than losing every
+	// sample from that node, or from every node when the recommender's own clock is behind.
 	maxSampleTimeAhead = 5 * time.Minute
 )
 
@@ -517,9 +516,10 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 			}
 		}
 		if containerMetrics.SnapshotTime.After(maxAllowedSampleTime) {
-			klog.V(0).InfoS("Skipping metric samples with a timestamp in the future", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName, "timestamp", containerMetrics.SnapshotTime)
-			droppedSampleCount += len(containerMetrics.Usage)
-			continue
+			klog.V(0).InfoS("Recording metric samples with a timestamp in the future at the current time", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName, "timestamp", containerMetrics.SnapshotTime)
+			restamped := *containerMetrics
+			restamped.SnapshotTime = now
+			containerMetrics = &restamped
 		}
 		for _, sample := range newContainerUsageSamplesWithKey(containerMetrics) {
 			if err := feeder.clusterState.AddSample(sample); err != nil {
