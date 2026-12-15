@@ -116,7 +116,7 @@ func TestProcessUpdateVPAsConcurrency(t *testing.T) {
 
 				vpa, found := r.clusterState.VPAs()[key]
 				if !found {
-					return
+					continue
 				}
 
 				counter.Add(1)
@@ -472,6 +472,84 @@ func TestUpdateInitialDelayCondition(t *testing.T) {
 			assert.Equal(t, tc.expectStatus, condition.Status == "True")
 			assert.Equal(t, tc.expectReason, condition.Reason)
 			assert.Equal(t, tc.expectMessage, condition.Message)
+		})
+	}
+}
+
+func TestUpdateVPAsContinuesAfterMissingVPA(t *testing.T) {
+	tests := []struct {
+		name              string
+		updateWorkerCount int
+		missingCount      int
+		validCount        int
+	}{
+		{
+			name:              "single worker continues after missing VPA",
+			updateWorkerCount: 1,
+			missingCount:      1,
+			validCount:        3,
+		},
+		{
+			name:              "multiple workers continue when missing VPAs match worker count",
+			updateWorkerCount: 2,
+			missingCount:      2,
+			validCount:        4,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			selector, err := labels.Parse("app=test")
+			assert.NoError(t, err)
+
+			var observedVPAs []*vpaautoscalingv1.VerticalPodAutoscaler
+			var fakeObjects []runtime.Object
+
+			for i := range tc.missingCount {
+				missing := test.VerticalPodAutoscaler().
+					WithName(fmt.Sprintf("missing-vpa-%d", i)).
+					WithNamespace("default").
+					WithContainer("test-container").
+					Get()
+				observedVPAs = append(observedVPAs, missing)
+			}
+
+			var validNames []string
+			for i := range tc.validCount {
+				name := fmt.Sprintf("valid-vpa-%d", i)
+				validNames = append(validNames, name)
+				vpaObj := test.VerticalPodAutoscaler().
+					WithName(name).
+					WithNamespace("default").
+					WithContainer("test-container").
+					Get()
+				observedVPAs = append(observedVPAs, vpaObj)
+				fakeObjects = append(fakeObjects, vpaObj)
+			}
+
+			fakeClient := vpa_fake.NewSimpleClientset(fakeObjects...).AutoscalingV1() //nolint:staticcheck // https://github.com/kubernetes/autoscaler/issues/8954
+			clusterState := model.NewClusterState(time.Minute)
+			for _, obj := range fakeObjects {
+				vpaObj := obj.(*vpaautoscalingv1.VerticalPodAutoscaler)
+				assert.NoError(t, clusterState.AddOrUpdateVpa(vpaObj, selector))
+			}
+			clusterState.SetObservedVPAs(observedVPAs)
+
+			r := &recommender{
+				clusterState:                clusterState,
+				vpaClient:                   fakeClient,
+				podResourceRecommender:      &mockPodResourceRecommender{},
+				recommendationPostProcessor: []RecommendationPostProcessor{},
+				updateWorkerCount:           tc.updateWorkerCount,
+			}
+
+			r.UpdateVPAs()
+
+			for _, name := range validNames {
+				updated, err := fakeClient.VerticalPodAutoscalers("default").Get(context.Background(), name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.NotEmpty(t, updated.Status.Conditions, "expected valid VPA %s status to be updated", name)
+			}
 		})
 	}
 }

@@ -163,7 +163,7 @@ func (r *recommender) UpdateVPAs() {
 
 				vpa, found := r.clusterState.VPAs()[key]
 				if !found {
-					return
+					continue
 				}
 				processVPAUpdate(r, vpa, observedVpa)
 				cnt.Add(vpa)
