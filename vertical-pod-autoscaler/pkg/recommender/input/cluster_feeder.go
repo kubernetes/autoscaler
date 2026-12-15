@@ -33,6 +33,7 @@ import (
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	vpa_api "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/typed/autoscaling.k8s.io/v1"
@@ -58,7 +59,11 @@ const (
 	// measured or the container was killed, so it is ahead of the recommender only by the
 	// difference between the two clocks. Once a ContainerState takes a sample it discards the
 	// ones with an earlier timestamp, so a sample from further ahead would keep out the samples
-	// with the right time until the clock catches up with it.
+	// with the right time until the clock catches up with it. Usage samples from further ahead
+	// are skipped: their timestamp is also how a repeated or out-of-order CPU sample is
+	// rejected, so it cannot be replaced. An OOM from further ahead is recorded at the
+	// recommender's current time instead, since it is reported once and no later sample
+	// makes up for it.
 	maxSampleTimeAhead = 5 * time.Minute
 )
 
@@ -121,6 +126,7 @@ func (m ClusterStateFeederFactory) Make() *clusterStateFeeder {
 		ignoredNamespaces:   m.IgnoredNamespaces,
 		vpaObjectNamespace:  m.VpaObjectNamespace,
 		podsToDelete:        m.podsToDelete,
+		clock:               clock.RealClock{},
 	}
 }
 
@@ -233,6 +239,7 @@ type clusterStateFeeder struct {
 	ignoredNamespaces   []string
 	vpaObjectNamespace  string
 	podsToDelete        []model.PodID
+	clock               clock.PassiveClock
 }
 
 func (feeder *clusterStateFeeder) InitFromHistoryProvider(historyProvider history.HistoryProvider) {
@@ -498,7 +505,8 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 
 	sampleCount := 0
 	droppedSampleCount := 0
-	latestSampleTime := time.Now().Add(maxSampleTimeAhead)
+	now := feeder.clock.Now()
+	maxAllowedSampleTime := now.Add(maxSampleTimeAhead)
 	for _, containerMetrics := range containersMetrics {
 		// Container metrics are fetched for all pods, however, not all pod states are tracked in memory saver mode.
 		if pod, exists := feeder.clusterState.Pods()[containerMetrics.ID.PodID]; exists && pod != nil {
@@ -508,7 +516,7 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 				continue
 			}
 		}
-		if containerMetrics.SnapshotTime.After(latestSampleTime) {
+		if containerMetrics.SnapshotTime.After(maxAllowedSampleTime) {
 			klog.V(0).InfoS("Skipping metric samples with a timestamp in the future", "pod", klog.KRef(containerMetrics.ID.Namespace, containerMetrics.ID.PodName), "container", containerMetrics.ID.ContainerName, "timestamp", containerMetrics.SnapshotTime)
 			droppedSampleCount += len(containerMetrics.Usage)
 			continue
@@ -532,9 +540,9 @@ Loop:
 		select {
 		case oomInfo := <-feeder.oomChan:
 			klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
-			if oomInfo.Timestamp.After(latestSampleTime) {
-				klog.V(0).InfoS("Skipping OOM with a timestamp in the future", "oomInfo", oomInfo)
-				continue
+			if oomInfo.Timestamp.After(maxAllowedSampleTime) {
+				klog.V(0).InfoS("Recording OOM with a timestamp in the future at the current time", "oomInfo", oomInfo)
+				oomInfo.Timestamp = now
 			}
 			if err = feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
 				klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
