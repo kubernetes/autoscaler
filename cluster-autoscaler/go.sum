@@ -370,8 +370,8 @@ github.com/mxk/go-flowrate v0.0.0-20140419014527-cca7078d478f h1:y5//uYreIhSUg3J
 github.com/mxk/go-flowrate v0.0.0-20140419014527-cca7078d478f/go.mod h1:ZdcZmHo+o7JKHSa8/e818NopupXU1YMK5fe1lsApnBw=
 github.com/onsi/ginkgo/v2 v2.35.0 h1:bXLYavpuf1yqS7jK8p2ifQ7D9eN8N0DjQhgD24QPNcE=
 github.com/onsi/ginkgo/v2 v2.35.0/go.mod h1:+aXOY+vzZ5mu2iI2HpTZUPmM//oQfsNFX6gU9kNcA44=
-github.com/onsi/gomega v1.44.0 h1:eAiGl3Pw5jz5GQdDff0BcxYpAX1JxW8xD7mFUuwNfZQ=
-github.com/onsi/gomega v1.44.0/go.mod h1:e/C2HwaZ1DhvjzXXuFhcR7hY7Sh9pl7MmoWKEjzwcdA=
+github.com/onsi/gomega v1.45.0 h1:xpeWdsohlUzRxFUutPre5uxBMq/Nf/P4WjkD652KCsc=
+github.com/onsi/gomega v1.45.0/go.mod h1:vBqSWf+GIMFRzr/kB1YAXm/6xEIPEBSUaxo2FuZUFRo=
 github.com/opencontainers/cgroups v0.0.7 h1:FqhggFhigAMgKKwy39jweWX3h7Ha6VBF/qNR6Sso3oc=
 github.com/opencontainers/cgroups v0.0.7/go.mod h1:hPBRvnBhLZueEN0eJyozMeM3HeFGYlZW9KnO//px6G4=
 github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=
@@ -679,8 +679,8 @@ sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.26.6 h1:OeLJoBpopetyfBdDvlsKyJS
 sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.26.6/go.mod h1:mLftpFXTwup2cfQEqMWBnRb4tIjZgqf+3/6jSFLxb9s=
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.15.3 h1:zyfzyxcHlkdcOOhIB6o/Qpfmp4qbsTwIC+S183lMNxc=
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.15.3/go.mod h1:+mf/RaOlZklcGVczkqNi3qyvVAtT/+wI7BJM90xOpkw=
-sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v1.37.1 h1:h2NUSkiPC4d3Q3IYp7/qBSGPep7jmfoYqJjQtOwUyfc=
-sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v1.37.1/go.mod h1:102s5TsHWjH9gpkDitgjfRa7O8N7odO/USPYs/qi2AQ=
+sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v1.37.0.0.20261215132514-b9187968decb h1:zGKThg33NcDLcCqi08IAiLAHyOsK/NLBq6H7KhLP76M=
+sigs.k8s.io/cluster-autoscaler v0.0.0-k8s.v1.37.0.0.20261215132514-b9187968decb/go.mod h1:rwUK6jlVJ+udEBP2CImie9emER5iERdsaoLm2iOfheM=
 sigs.k8s.io/controller-runtime v0.25.3 h1:b4OcZSY/aKHY8JG+rBlQmQ1xLs574+ZBEjv1dtfLd80=
 sigs.k8s.io/controller-runtime v0.25.3/go.mod h1:4QqLdT6z/L6Olj8JJCtvztid4/fnIiYsfaTFScegctc=
 sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 h1:IpInykpT6ceI+QxKBbEflcR5EXP7sU1kvOlxwZh5txg=
