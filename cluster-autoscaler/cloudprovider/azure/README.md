@@ -287,7 +287,10 @@ The target reuses the CAPZ `scripts/ci-entrypoint.sh` lifecycle and the
 `build-e2e` target, which builds and pushes the Azure image from the PR checkout.
 CAPZ supplies the workload kubeconfig, Azure credentials, registry access,
 workload identity, and cluster cleanup. The target discovers the node resource
-group and autoscaler identity from the CAPZ management cluster, then invokes
+group and autoscaler identity from the CAPZ management cluster and gives that
+identity Contributor on the node resource group with
+[assign-azure-autoscaler-role.sh](../../hack/e2e/assign-azure-autoscaler-role.sh),
+using the Azure CLI login of the CI job. It then invokes
 [run-e2e-azure.sh](../../hack/e2e/run-e2e-azure.sh).
 
 Provision the
