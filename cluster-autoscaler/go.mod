@@ -49,7 +49,6 @@ require (
 	k8s.io/api v0.37.2
 	k8s.io/apimachinery v0.37.2
 	k8s.io/apiserver v0.37.2
-	k8s.io/autoscaler/cluster-autoscaler/apis v0.0.0-20261211051522-ed8ce992f5b2
 	k8s.io/client-go v0.37.2
 	k8s.io/cloud-provider-aws v1.35.1
 	k8s.io/cloud-provider-gcp/providers v0.28.2
@@ -239,6 +238,7 @@ require (
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	k8s.io/apiextensions-apiserver v0.37.0 // indirect
+	k8s.io/autoscaler/cluster-autoscaler/apis v0.0.0-20261211051522-ed8ce992f5b2 // indirect
 	k8s.io/cloud-provider v0.37.2 // indirect
 	k8s.io/code-generator v0.37.1 // indirect
 	k8s.io/component-helpers v0.37.2 // indirect
