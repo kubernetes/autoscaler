@@ -447,3 +447,130 @@ func TestAzureE2ERunnerRejectsInvalidTopology(t *testing.T) {
 		})
 	}
 }
+
+const testPrincipalID = "00000000-0000-0000-0000-00000000abcd"
+
+func azureRoleFixture(t *testing.T) (string, string) {
+	t.Helper()
+	root, script := scriptFixture(t, "assign-azure-autoscaler-role.sh")
+	for key, value := range map[string]string{
+		"AZ":                              filepath.Join(root, "tool bin", "az"),
+		"AZURE_SUBSCRIPTION_ID":           "test-subscription",
+		"AZURE_NODE_RESOURCE_GROUP":       "MC_test-node-resource-group",
+		"CLUSTER_AUTOSCALER_PRINCIPAL_ID": testPrincipalID,
+		"ROLE_ASSIGNMENT_ATTEMPTS":        "3",
+		"ROLE_ASSIGNMENT_RETRY_INTERVAL":  "0",
+		"CALLS_FILE":                      filepath.Join(root, "calls"),
+		"GROUP_WAIT_EXIT":                 "0",
+		"EXISTING_ASSIGNMENTS":            "0",
+		"PRINCIPAL_NOT_FOUND_ATTEMPTS":    "0",
+		"CREATE_ERROR":                    "",
+	} {
+		t.Setenv(key, value)
+	}
+	writeTestFile(t, filepath.Join(root, "tool bin", "az"), `#!/usr/bin/env bash
+set -euo pipefail
+printf 'az %s\n' "$*" >> "$CALLS_FILE"
+case "$1 $2" in
+"group wait")
+  exit "$GROUP_WAIT_EXIT"
+  ;;
+"group show")
+  echo "/subscriptions/test-subscription/resourceGroups/MC_test-node-resource-group"
+  ;;
+"role assignment")
+  if [[ "$3" == list ]]; then
+    echo "$EXISTING_ASSIGNMENTS"
+  elif (( $(grep -c '^az role assignment create ' "$CALLS_FILE") <= PRINCIPAL_NOT_FOUND_ATTEMPTS )); then
+    echo "ERROR: (PrincipalNotFound) Principal does not exist in the directory." >&2
+    exit 1
+  elif [[ -n "$CREATE_ERROR" ]]; then
+    echo "ERROR: ($CREATE_ERROR) request failed" >&2
+    exit 1
+  fi
+  ;;
+*)
+  echo "unexpected az command: $*" >&2
+  exit 99
+  ;;
+esac
+`)
+	return root, script
+}
+
+func azureRoleCreateCalls(t *testing.T, root string) []string {
+	t.Helper()
+	var creates []string
+	for _, line := range strings.Split(readTestFile(t, filepath.Join(root, "calls")), "\n") {
+		if strings.HasPrefix(line, "az role assignment create ") {
+			creates = append(creates, line)
+		}
+	}
+	return creates
+}
+
+func TestAzureRoleAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		env      map[string]string
+		creates  int
+		wantFail string
+	}{
+		{name: "creates the assignment", creates: 1},
+		{name: "retries until the principal replicates", env: map[string]string{"PRINCIPAL_NOT_FOUND_ATTEMPTS": "2"}, creates: 3},
+		{name: "skips an existing assignment", env: map[string]string{"EXISTING_ASSIGNMENTS": "1"}, creates: 0},
+		{name: "accepts a concurrent assignment", env: map[string]string{"CREATE_ERROR": "RoleAssignmentExists"}, creates: 1},
+		{name: "bounds principal retries", env: map[string]string{"PRINCIPAL_NOT_FOUND_ATTEMPTS": "100"}, creates: 3,
+			wantFail: "was still not found after 3 attempts"},
+		{name: "fails on other errors", env: map[string]string{"CREATE_ERROR": "AuthorizationFailed"}, creates: 1,
+			wantFail: "failed to assign Contributor"},
+		{name: "fails when the node resource group never appears", env: map[string]string{"GROUP_WAIT_EXIT": "1"}, creates: 0,
+			wantFail: "node resource group MC_test-node-resource-group does not exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, script := azureRoleFixture(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			output, err := exec.Command("bash", script).CombinedOutput()
+			if tc.wantFail == "" && err != nil {
+				t.Fatalf("role assignment failed: %v\n%s", err, output)
+			}
+			if tc.wantFail != "" && (err == nil || !strings.Contains(string(output), tc.wantFail)) {
+				t.Fatalf("expected failure %q, got %v:\n%s", tc.wantFail, err, output)
+			}
+			creates := azureRoleCreateCalls(t, root)
+			if len(creates) != tc.creates {
+				t.Fatalf("got %d create calls, want %d:\n%s", len(creates), tc.creates, strings.Join(creates, "\n"))
+			}
+			want := "az role assignment create --subscription test-subscription --assignee-object-id " + testPrincipalID +
+				" --assignee-principal-type ServicePrincipal --role Contributor" +
+				" --scope /subscriptions/test-subscription/resourceGroups/MC_test-node-resource-group --output none"
+			for _, create := range creates {
+				if create != want {
+					t.Fatalf("role assignment arguments:\ngot  %s\nwant %s", create, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAzureRoleAssignmentRejectsInvalidConfiguration(t *testing.T) {
+	for _, tc := range []struct{ name, variable, value string }{
+		{"missing node resource group", "AZURE_NODE_RESOURCE_GROUP", ""},
+		{"missing principal", "CLUSTER_AUTOSCALER_PRINCIPAL_ID", ""},
+		{"principal is not a GUID", "CLUSTER_AUTOSCALER_PRINCIPAL_ID", "abc' || true"},
+		{"zero attempts", "ROLE_ASSIGNMENT_ATTEMPTS", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, script := azureRoleFixture(t)
+			t.Setenv(tc.variable, tc.value)
+			if output, err := exec.Command("bash", script).CombinedOutput(); err == nil {
+				t.Fatalf("invalid configuration succeeded:\n%s", output)
+			}
+			if _, err := os.Stat(filepath.Join(root, "calls")); !os.IsNotExist(err) {
+				t.Fatalf("invalid configuration reached az commands: %v", err)
+			}
+		})
+	}
+}
