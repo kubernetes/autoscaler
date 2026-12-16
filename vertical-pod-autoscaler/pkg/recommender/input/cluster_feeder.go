@@ -210,8 +210,22 @@ func newPodClients(kubeClient kube_client.Interface, resourceEventHandler cache.
 func NewPodListerAndOOMObserver(ctx context.Context, kubeClient kube_client.Interface, namespace string, stopCh <-chan struct{}) (listersv1.PodLister, oom.Observer) {
 	oomObserver := oom.NewObserver()
 	podLister := newPodClients(kubeClient, oomObserver, namespace, stopCh)
-	WatchEvictionEventsWithRetries(ctx, kubeClient, oomObserver, namespace)
+	watchEvictionEventsUntil(ctx, stopCh, kubeClient, oomObserver, namespace)
 	return podLister, oomObserver
+}
+
+// watchEvictionEventsUntil runs WatchEvictionEventsWithRetries until ctx ends
+// or stopCh, which stops the pod informer, is closed.
+func watchEvictionEventsUntil(ctx context.Context, stopCh <-chan struct{}, kubeClient kube_client.Interface, observer oom.Observer, namespace string) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		select {
+		case <-stopCh:
+		case <-ctx.Done():
+		}
+	}()
+	WatchEvictionEventsWithRetries(ctx, kubeClient, observer, namespace)
 }
 
 type clusterStateFeeder struct {

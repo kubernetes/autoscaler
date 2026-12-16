@@ -74,6 +74,13 @@ func (e *eventWatches) stopLatest() {
 	e.watches[len(e.watches)-1].Stop()
 }
 
+func (e *eventWatches) latestStopped() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w, ok := e.watches[len(e.watches)-1].(interface{ IsStopped() bool })
+	return ok && w.IsStopped()
+}
+
 // whileDisconnected runs change after the current watch ends and before the
 // next one starts, and makes that next watch fail with "410 Gone".
 func (e *eventWatches) whileDisconnected(change func() error) {
@@ -221,6 +228,15 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 	}
 }
 
+func waitReceived(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 func nextOOM(t *testing.T, ooms <-chan oom.OomInfo) oom.OomInfo {
 	t.Helper()
 	select {
@@ -344,4 +360,38 @@ func TestEvictionEventReplacedUnderSameNameIsObserved(t *testing.T) {
 	require.Len(t, got, 1, "the update must be ignored and the replacement reported once: %v", got)
 	require.Equal(t, "pod-1", got[0].ContainerID.PodName)
 	require.EqualValues(t, 700*1024*1024, got[0].Memory)
+}
+
+// stalledObserver is a consumer that stops reading: OnEvent never returns
+// until the test ends.
+type stalledObserver struct {
+	oom.Observer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stalledObserver) OnEvent(*corev1.Event) {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+}
+
+// The eviction event informer stops on the pod informer's stop channel, also
+// while the consumer of eviction events has stopped reading.
+func TestEvictionWatchStopsWithPodInformerWhileConsumerIsStalled(t *testing.T) {
+	client, watches := newEvictionWatchClient(t)
+	observer := &stalledObserver{Observer: oom.NewObserver(), entered: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(observer.release) })
+	stopCh := make(chan struct{})
+
+	watchEvictionEventsUntil(t.Context(), stopCh, client, observer, "")
+	waitFor(t, 5*time.Second, "the first watch", func() bool { return watches.count() >= 1 })
+	createEvent(t, client, memoryEvictionEvent("pod-1.evicted", "uid-1", "pod-1", "600Mi"))
+	waitReceived(t, observer.entered, "the consumer to receive the event")
+
+	close(stopCh)
+	waitFor(t, 10*time.Second, "the eviction event watch to stop", watches.latestStopped)
+	require.Equal(t, 1, watches.count())
 }
