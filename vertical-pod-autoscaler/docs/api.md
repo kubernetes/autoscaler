@@ -260,7 +260,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `target` _integer_ | target is the usage percentile used for the target recommendation, as an<br />integer in [1, 100] (e.g. 95 for p95). |  | Maximum: 100 <br />Minimum: 1 <br />Required: \{\} <br /> |
+| `targetPercentile` _integer_ | targetPercentile is the usage percentile used for the target<br />recommendation, as an integer in [1, 100] (e.g. 95 for p95). |  | Maximum: 100 <br />Minimum: 1 <br />Required: \{\} <br /> |
 
 
 #### StartupBoost

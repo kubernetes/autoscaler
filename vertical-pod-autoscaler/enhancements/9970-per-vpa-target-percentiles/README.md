@@ -69,12 +69,12 @@ type RecommendationPercentiles struct {
 }
 
 type ResourcePercentiles struct {
-	// target is the usage percentile used for the target recommendation, as an
-	// integer in [1, 100] (e.g. 95 for p95).
+	// targetPercentile is the usage percentile used for the target
+	// recommendation, as an integer in [1, 100] (e.g. 95 for p95).
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
-	Target int32 `json:"target"`
+	TargetPercentile int32 `json:"targetPercentile"`
 }
 ```
 
@@ -129,7 +129,7 @@ The check is based only on percentiles, so it doesn't need to wait for any histo
 
 ### Validation
 
-The API schema enforces the range: `target` is required and must be in `[1, 100]`.
+The API schema enforces the range: `targetPercentile` is required and must be in `[1, 100]`.
 
 The admission webhook (`pkg/admission-controller/resource/vpa/validation.go`) only gates the feature: it rejects `recommendationPercentiles` when `PerVPAConfig` is disabled.
 
@@ -186,7 +186,7 @@ spec:
     - containerName: gateway
       recommendationPercentiles:
         cpu:
-          target: 95
+          targetPercentile: 95
 ```
 
 The `gateway` container's CPU target is read at p95 instead of the cluster default. With the default upper bound percentile of 95 this is valid; a target of 99 would set `ConfigInvalid`.
@@ -208,16 +208,16 @@ spec:
     - containerName: "*"
       recommendationPercentiles:
         cpu:
-          target: 50
+          targetPercentile: 50
         memory:
-          target: 50
+          targetPercentile: 50
 ```
 
 Every container targets the median, trading headroom for density.
 
 ## Future Work
 
-- **Per-VPA lower and upper bounds.** Let a VPA set its own bound percentiles, either as explicit `lowerBound`/`upperBound` fields next to `target` or as a deviation around the target. This would let a workload choose how much drift it tolerates before a resize, and avoid `ConfigInvalid` for targets near the global bounds.
+- **Per-VPA lower and upper bounds.** Let a VPA set its own bound percentiles, either as explicit `lowerBound`/`upperBound` fields next to `targetPercentile` or as a deviation around the target. This would let a workload choose how much drift it tolerates before a resize, and avoid `ConfigInvalid` for targets near the global bounds.
 - **Checking the global flags at startup.** The Recommender could reject flag values where the target is outside the bounds, which would also catch the existing misconfiguration without per-VPA settings.
 
 ## Alternatives Considered

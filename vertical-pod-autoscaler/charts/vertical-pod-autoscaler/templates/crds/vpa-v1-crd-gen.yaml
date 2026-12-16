@@ -435,31 +435,31 @@ spec:
                               description: cpu holds the percentile overrides for
                                 CPU.
                               properties:
-                                target:
+                                targetPercentile:
                                   description: |-
-                                    target is the usage percentile used for the target recommendation, as an
-                                    integer in [1, 100] (e.g. 95 for p95).
+                                    targetPercentile is the usage percentile used for the target
+                                    recommendation, as an integer in [1, 100] (e.g. 95 for p95).
                                   format: int32
                                   maximum: 100
                                   minimum: 1
                                   type: integer
                               required:
-                              - target
+                              - targetPercentile
                               type: object
                             memory:
                               description: memory holds the percentile overrides for
                                 memory.
                               properties:
-                                target:
+                                targetPercentile:
                                   description: |-
-                                    target is the usage percentile used for the target recommendation, as an
-                                    integer in [1, 100] (e.g. 95 for p95).
+                                    targetPercentile is the usage percentile used for the target
+                                    recommendation, as an integer in [1, 100] (e.g. 95 for p95).
                                   format: int32
                                   maximum: 100
                                   minimum: 1
                                   type: integer
                               required:
-                              - target
+                              - targetPercentile
                               type: object
                           type: object
                         startupBoost:

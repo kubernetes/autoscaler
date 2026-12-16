@@ -215,7 +215,7 @@ func TestAllowPerVPAConfig(t *testing.T) {
 							{
 								ContainerName: "app",
 								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-									CPU: &vpa_types.ResourcePercentiles{Target: 95},
+									CPU: &vpa_types.ResourcePercentiles{TargetPercentile: 95},
 								},
 							},
 						},
@@ -1068,8 +1068,8 @@ func TestValidateVPA(t *testing.T) {
 								ContainerName: "*",
 								Mode:          &validScalingMode,
 								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-									CPU:    &vpa_types.ResourcePercentiles{Target: 95},
-									Memory: &vpa_types.ResourcePercentiles{Target: 80},
+									CPU:    &vpa_types.ResourcePercentiles{TargetPercentile: 95},
+									Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 80},
 								},
 							},
 						},
@@ -1095,7 +1095,7 @@ func TestValidateVPA(t *testing.T) {
 								ContainerName: "*",
 								Mode:          &validScalingMode,
 								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-									CPU: &vpa_types.ResourcePercentiles{Target: 0},
+									CPU: &vpa_types.ResourcePercentiles{TargetPercentile: 0},
 								},
 							},
 						},
@@ -1103,7 +1103,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowPerVPAConfig: true},
-			expectError: errors.New("spec.resourcePolicy.containerPolicies[0].recommendationPercentiles.cpu.target: Invalid value: 0: must be greater than or equal to 1"),
+			expectError: errors.New("spec.resourcePolicy.containerPolicies[0].recommendationPercentiles.cpu.targetPercentile: Invalid value: 0: must be greater than or equal to 1"),
 		},
 		{
 			name: "Invalid memory target percentile (above 100)",
@@ -1122,7 +1122,7 @@ func TestValidateVPA(t *testing.T) {
 								ContainerName: "*",
 								Mode:          &validScalingMode,
 								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-									Memory: &vpa_types.ResourcePercentiles{Target: 101},
+									Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 101},
 								},
 							},
 						},
@@ -1130,7 +1130,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowPerVPAConfig: true},
-			expectError: errors.New("spec.resourcePolicy.containerPolicies[0].recommendationPercentiles.memory.target: Invalid value: 101: must be less than or equal to 100"),
+			expectError: errors.New("spec.resourcePolicy.containerPolicies[0].recommendationPercentiles.memory.targetPercentile: Invalid value: 101: must be less than or equal to 100"),
 		},
 		{
 			name: "recommendationPercentiles set but PerVPAConfig disabled",
@@ -1149,7 +1149,7 @@ func TestValidateVPA(t *testing.T) {
 								ContainerName: "*",
 								Mode:          &validScalingMode,
 								RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-									Memory: &vpa_types.ResourcePercentiles{Target: 80},
+									Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 80},
 								},
 							},
 						},

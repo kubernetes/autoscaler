@@ -369,12 +369,12 @@ type RecommendationPercentiles struct {
 
 // ResourcePercentiles holds the percentile overrides for a single resource.
 type ResourcePercentiles struct {
-	// target is the usage percentile used for the target recommendation, as an
-	// integer in [1, 100] (e.g. 95 for p95).
+	// targetPercentile is the usage percentile used for the target
+	// recommendation, as an integer in [1, 100] (e.g. 95 for p95).
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
-	Target int32 `json:"target"`
+	TargetPercentile int32 `json:"targetPercentile"`
 }
 
 // ContainerScalingMode controls whether autoscaler is enabled for a specific

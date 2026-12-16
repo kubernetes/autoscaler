@@ -558,7 +558,7 @@ var _ = utils.RecommenderE2eDescribe("VPA CRD object with recommendationPercenti
 			ContainerPolicies: []vpa_types.ContainerResourcePolicy{{
 				ContainerName: containerName,
 				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-					CPU: &vpa_types.ResourcePercentiles{Target: 99},
+					CPU: &vpa_types.ResourcePercentiles{TargetPercentile: 99},
 				},
 			}},
 		}
@@ -570,7 +570,7 @@ var _ = utils.RecommenderE2eDescribe("VPA CRD object with recommendationPercenti
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		ginkgo.By("Moving the CPU target percentile inside the bounds")
-		patch := []byte(`[{"op":"replace","path":"/spec/resourcePolicy/containerPolicies/0/recommendationPercentiles/cpu/target","value":90}]`)
+		patch := []byte(`[{"op":"replace","path":"/spec/resourcePolicy/containerPolicies/0/recommendationPercentiles/cpu/targetPercentile","value":90}]`)
 		_, err = vpaClientSet.AutoscalingV1().VerticalPodAutoscalers(f.Namespace.Name).Patch(context.TODO(), vpaCRD.Name, types.JSONPatchType, patch, metav1.PatchOptions{})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 

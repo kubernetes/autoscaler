@@ -479,10 +479,10 @@ func TestUpdateInitialDelayCondition(t *testing.T) {
 func percentilePolicy(container string, cpuTarget, memoryTarget int32) *vpaautoscalingv1.PodResourcePolicy {
 	percentiles := &vpaautoscalingv1.RecommendationPercentiles{}
 	if cpuTarget > 0 {
-		percentiles.CPU = &vpaautoscalingv1.ResourcePercentiles{Target: cpuTarget}
+		percentiles.CPU = &vpaautoscalingv1.ResourcePercentiles{TargetPercentile: cpuTarget}
 	}
 	if memoryTarget > 0 {
-		percentiles.Memory = &vpaautoscalingv1.ResourcePercentiles{Target: memoryTarget}
+		percentiles.Memory = &vpaautoscalingv1.ResourcePercentiles{TargetPercentile: memoryTarget}
 	}
 	return &vpaautoscalingv1.PodResourcePolicy{
 		ContainerPolicies: []vpaautoscalingv1.ContainerResourcePolicy{

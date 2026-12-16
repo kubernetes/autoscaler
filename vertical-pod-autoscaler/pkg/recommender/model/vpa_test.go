@@ -402,11 +402,11 @@ func TestUseAggregationIfMatchingTargetPercentiles(t *testing.T) {
 		ContainerPolicies: []vpa_types.ContainerResourcePolicy{
 			{
 				ContainerName:             "*",
-				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{CPU: &vpa_types.ResourcePercentiles{Target: 95}},
+				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{CPU: &vpa_types.ResourcePercentiles{TargetPercentile: 95}},
 			},
 			{
 				ContainerName:             "app",
-				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{Memory: &vpa_types.ResourcePercentiles{Target: 80}},
+				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 80}},
 			},
 		},
 	})

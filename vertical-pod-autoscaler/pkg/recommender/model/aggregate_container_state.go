@@ -403,10 +403,10 @@ func (a *AggregateContainerState) UpdateFromPolicy(resourcePolicy *vpa_types.Con
 		if hasPercentileOverride(resourcePolicy) {
 			if features.Enabled(features.PerVPAConfig) {
 				if cpu := resourcePolicy.RecommendationPercentiles.CPU; cpu != nil {
-					a.TargetCPUPercentile = percentileToFraction(cpu.Target)
+					a.TargetCPUPercentile = percentileToFraction(cpu.TargetPercentile)
 				}
 				if memory := resourcePolicy.RecommendationPercentiles.Memory; memory != nil {
-					a.TargetMemoryPercentile = percentileToFraction(memory.Target)
+					a.TargetMemoryPercentile = percentileToFraction(memory.TargetPercentile)
 				}
 			} else {
 				klog.InfoS("per-VPA target percentiles are set but PerVPAConfig feature gate is disabled, falling back to global flags")

@@ -323,8 +323,8 @@ func validateVPASpecResourcePolicy(resourcePolicy *vpa_types.PodResourcePolicy, 
 		if policy.RecommendationPercentiles != nil {
 			if opts.AllowPerVPAConfig {
 				percentilesPath := policyPath.Child("recommendationPercentiles")
-				allErrs = append(allErrs, validateTargetPercentile(policy.RecommendationPercentiles.CPU, percentilesPath.Child("cpu", "target"))...)
-				allErrs = append(allErrs, validateTargetPercentile(policy.RecommendationPercentiles.Memory, percentilesPath.Child("memory", "target"))...)
+				allErrs = append(allErrs, validateTargetPercentile(policy.RecommendationPercentiles.CPU, percentilesPath.Child("cpu", "targetPercentile"))...)
+				allErrs = append(allErrs, validateTargetPercentile(policy.RecommendationPercentiles.Memory, percentilesPath.Child("memory", "targetPercentile"))...)
 			} else {
 				allErrs = append(allErrs, field.Forbidden(policyPath.Child("recommendationPercentiles"), fmt.Sprintf("not supported when feature flag %s is disabled", features.PerVPAConfig)))
 			}
@@ -342,11 +342,11 @@ func validateTargetPercentile(percentiles *vpa_types.ResourcePercentiles, fldPat
 	if percentiles == nil {
 		return nil
 	}
-	if percentiles.Target < 1 {
-		return field.ErrorList{field.Invalid(fldPath, percentiles.Target, "must be greater than or equal to 1")}
+	if percentiles.TargetPercentile < 1 {
+		return field.ErrorList{field.Invalid(fldPath, percentiles.TargetPercentile, "must be greater than or equal to 1")}
 	}
-	if percentiles.Target > 100 {
-		return field.ErrorList{field.Invalid(fldPath, percentiles.Target, "must be less than or equal to 100")}
+	if percentiles.TargetPercentile > 100 {
+		return field.ErrorList{field.Invalid(fldPath, percentiles.TargetPercentile, "must be less than or equal to 100")}
 	}
 	return nil
 }

@@ -395,8 +395,8 @@ func TestUpdateFromPolicyMemoryAggregationIntervalCount(t *testing.T) {
 func TestUpdateFromPolicyRecommendationPercentiles(t *testing.T) {
 	fullPolicy := &vpa_types.ContainerResourcePolicy{
 		RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-			CPU:    &vpa_types.ResourcePercentiles{Target: 95},
-			Memory: &vpa_types.ResourcePercentiles{Target: 80},
+			CPU:    &vpa_types.ResourcePercentiles{TargetPercentile: 95},
+			Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 80},
 		},
 	}
 	testCases := []struct {
@@ -422,7 +422,7 @@ func TestUpdateFromPolicyRecommendationPercentiles(t *testing.T) {
 			name: "CPU only - memory stays unset (0)",
 			policy: &vpa_types.ContainerResourcePolicy{
 				RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-					CPU: &vpa_types.ResourcePercentiles{Target: 95},
+					CPU: &vpa_types.ResourcePercentiles{TargetPercentile: 95},
 				},
 			},
 			featureEnabled: true,
@@ -466,8 +466,8 @@ func TestUpdateFromPolicyRecommendationPercentilesReset(t *testing.T) {
 
 	cs.UpdateFromPolicy(&vpa_types.ContainerResourcePolicy{
 		RecommendationPercentiles: &vpa_types.RecommendationPercentiles{
-			CPU:    &vpa_types.ResourcePercentiles{Target: 95},
-			Memory: &vpa_types.ResourcePercentiles{Target: 80},
+			CPU:    &vpa_types.ResourcePercentiles{TargetPercentile: 95},
+			Memory: &vpa_types.ResourcePercentiles{TargetPercentile: 80},
 		},
 	})
 	assert.Equal(t, 0.95, cs.TargetCPUPercentile)
