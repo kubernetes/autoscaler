@@ -465,6 +465,7 @@ type testMachineController struct {
 	stopCh           chan struct{}
 	testingTb        testing.TB
 	dynamicClientset *fakedynamic.FakeDynamicClient
+	discoveryClient  *fakediscovery.FakeDiscovery
 }
 
 // NewTestMachineController returns a new machineController wrapped by a test harness and associated with a testing interface.
@@ -497,6 +498,7 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 					APIResources: []metav1.APIResource{
 						{
 							Name: "machinetemplates",
+							Kind: machineTemplateKind,
 						},
 					},
 				},
@@ -674,6 +676,7 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 		stopCh:            stopCh,
 		testingTb:         t,
 		dynamicClientset:  dynamicClientset,
+		discoveryClient:   discoveryClient,
 	}
 }
 
