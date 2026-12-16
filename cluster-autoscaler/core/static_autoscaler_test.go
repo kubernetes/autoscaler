@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -2577,6 +2578,126 @@ func TestRemoveFixNodeTargetSize(t *testing.T) {
 	assert.True(t, removed)
 	change := core_utils.GetStringFromChan(sizeChanges)
 	assert.Equal(t, "ng1/-2", change)
+}
+
+// orderedNodeGroupsProvider returns the node groups sorted by id. The test
+// provider keeps them in a map, so without this the order in which
+// fixNodeGroupSize visits them would change from run to run.
+type orderedNodeGroupsProvider struct {
+	*testprovider.TestCloudProvider
+}
+
+func (p orderedNodeGroupsProvider) NodeGroups() []cloudprovider.NodeGroup {
+	groups := p.TestCloudProvider.NodeGroups()
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Id() < groups[j].Id() })
+	return groups
+}
+
+// fixNodeGroupSizeEnv is a cluster with a node group, "failing", that refuses to
+// decrease its size, optionally next to a second node group that can be fixed.
+type fixNodeGroupSizeEnv struct {
+	autoscalingCtx *context.AutoscalingContext
+	clusterState   *clusterstate.ClusterStateRegistry
+	now            time.Time
+	// failingDeltas are the size changes requested from the failing node group.
+	failingDeltas []int
+	sizeChanges   chan string
+}
+
+func newFixNodeGroupSizeEnv(t *testing.T, failing, fixable string) *fixNodeGroupSizeEnv {
+	env := &fixNodeGroupSizeEnv{now: time.Now(), sizeChanges: make(chan string, 10)}
+
+	failingNode := BuildTestNode("failing-1", 1000, 1000)
+	failingNode.Spec.ProviderID = "failing-1"
+	nodes := []*apiv1.Node{failingNode}
+	testProvider := testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodegroup string, delta int) error {
+		if nodegroup == failing {
+			env.failingDeltas = append(env.failingDeltas, delta)
+			// Mimics a provider that refuses to go below the group's min size.
+			return fmt.Errorf("min size reached")
+		}
+		env.sizeChanges <- fmt.Sprintf("%s/%d", nodegroup, delta)
+		return nil
+	}).Build()
+	testProvider.AddNodeGroup(failing, 3, 3, 3)
+	testProvider.AddNode(failing, failingNode)
+	if fixable != "" {
+		fixableNode := BuildTestNode("fixable-1", 1000, 1000)
+		fixableNode.Spec.ProviderID = "fixable-1"
+		testProvider.AddNodeGroup(fixable, 1, 10, 3)
+		testProvider.AddNode(fixable, fixableNode)
+		nodes = append(nodes, fixableNode)
+	}
+	provider := orderedNodeGroupsProvider{testProvider}
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+	env.autoscalingCtx = &context.AutoscalingContext{
+		AutoscalingOptions: config.AutoscalingOptions{
+			NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+				MaxNodeProvisionTime: 45 * time.Minute,
+			},
+		},
+		CloudProvider: provider,
+	}
+
+	env.clusterState = clusterstate.NewClusterStateRegistry(provider, clusterstate.ClusterStateRegistryConfig{
+		MaxTotalUnreadyPercentage: 10,
+		OkTotalUnreadyCount:       1,
+	}, fakeLogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(env.autoscalingCtx.AutoscalingOptions.NodeGroupDefaults), asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker())
+	assert.NoError(t, env.clusterState.UpdateNodes(nodes, nil, env.now.Add(-time.Hour)))
+	return env
+}
+
+func TestFixNodeGroupSizeContinuesAfterDecreaseFailure(t *testing.T) {
+	// The failing group is visited first in one case and last in the other, so
+	// that stopping at the first failure is caught whatever the order.
+	testCases := map[string]struct {
+		failing string
+		fixable string
+	}{
+		"failing group visited first": {failing: "a-failing", fixable: "b-fixable"},
+		"failing group visited last":  {failing: "b-failing", fixable: "a-fixable"},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			env := newFixNodeGroupSizeEnv(t, tc.failing, tc.fixable)
+
+			// The failing group must not stop the other group from being fixed,
+			// and its error must not be returned to the caller (which would fail
+			// the whole autoscaling iteration).
+			fixed, err := fixNodeGroupSize(env.autoscalingCtx, env.clusterState, env.now)
+			assert.NoError(t, err)
+			assert.True(t, fixed)
+			assert.Equal(t, tc.fixable+"/-2", core_utils.GetStringFromChan(env.sizeChanges))
+			assert.Equal(t, []int{-2}, env.failingDeltas)
+		})
+	}
+
+	// With nothing else to fix, a refused decrease must not count as a fix
+	// either: RunOnce skips the rest of the iteration when something was fixed.
+	t.Run("only the failing group", func(t *testing.T) {
+		env := newFixNodeGroupSizeEnv(t, "failing", "")
+		provisionTime := env.autoscalingCtx.AutoscalingOptions.NodeGroupDefaults.MaxNodeProvisionTime
+
+		fixed, err := fixNodeGroupSize(env.autoscalingCtx, env.clusterState, env.now)
+		assert.NoError(t, err)
+		assert.False(t, fixed)
+		assert.Equal(t, []int{-2}, env.failingDeltas)
+
+		// A failure is not retried on the next loops, only once the max node
+		// provision time has elapsed again.
+		fixed, err = fixNodeGroupSize(env.autoscalingCtx, env.clusterState, env.now.Add(time.Minute))
+		assert.NoError(t, err)
+		assert.False(t, fixed)
+		assert.Equal(t, []int{-2}, env.failingDeltas)
+
+		fixed, err = fixNodeGroupSize(env.autoscalingCtx, env.clusterState, env.now.Add(provisionTime+time.Minute))
+		assert.NoError(t, err)
+		assert.False(t, fixed)
+		assert.Equal(t, []int{-2, -2}, env.failingDeltas)
+	})
 }
 
 func TestRemoveOldUnregisteredNodes(t *testing.T) {
