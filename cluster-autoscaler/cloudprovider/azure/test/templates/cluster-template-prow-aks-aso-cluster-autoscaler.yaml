@@ -89,22 +89,6 @@ spec:
       owner:
         name: ${CLUSTER_NAME}
       subject: system:serviceaccount:${CLUSTER_AUTOSCALER_NAMESPACE:=default}:${CLUSTER_AUTOSCALER_SERVICEACCOUNT_NAME:=cluster-autoscaler}
-  - apiVersion: authorization.azure.com/v1api20220401
-    kind: RoleAssignment
-    metadata:
-      annotations:
-        serviceoperator.azure.com/credential-from: ${ASO_CREDENTIAL_SECRET_NAME}
-      name: ${CLUSTER_NAME}
-      namespace: default
-    spec:
-      owner:
-        armId: /subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/MC_${CLUSTER_NAME}_${CLUSTER_NAME}_${AZURE_LOCATION}
-      principalIdFromConfig:
-        key: principal-id
-        name: ${CLUSTER_NAME}-identity
-      roleDefinitionReference:
-        # Contributor
-        armId: /subscriptions/${AZURE_SUBSCRIPTION_ID}/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
 kind: AzureASOManagedCluster
@@ -286,26 +270,6 @@ metadata:
   labels:
     cluster.x-k8s.io/aggregate-to-capz-manager: "true"
 rules:
-- apiGroups:
-  - authorization.azure.com
-  resources:
-  - roleassignments
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - authorization.azure.com
-  resources:
-  - roleassignments/status
-  verbs:
-  - get
-  - list
-  - watch
 - apiGroups:
   - managedidentity.azure.com
   resources:
