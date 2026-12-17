@@ -559,9 +559,9 @@ spec:
                 properties:
                   evictAfterOOMSeconds:
                     description: |-
-                      evictAfterOOMSeconds specifies the time in seconds to wait after an OOM event before
-                      considering the pod for eviction. Pods that have OOMed in less than this time
-                      since start will be evicted.
+                      evictAfterOOMSeconds specifies a threshold, in seconds, for Pod eviction
+                      or in-place resize after an OOM event. Pods that have OOMed in less than this time
+                      since start will be considered for eviction if the OOM event happened no more than this time ago.
                     format: int32
                     minimum: 1
                     type: integer
