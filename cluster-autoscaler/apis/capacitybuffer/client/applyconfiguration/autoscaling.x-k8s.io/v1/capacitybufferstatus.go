@@ -37,12 +37,17 @@ type CapacityBufferStatusApplyConfiguration struct {
 	// PodTemplateGeneration is the observed generation of the PodTemplate referenced
 	// by `status.podTemplateRef`, used to detect when that PodTemplate changes.
 	PodTemplateGeneration *int64 `json:"podTemplateGeneration,omitempty"`
-	// Conditions provide a standard mechanism for reporting the buffer's state,
-	// including its health and provisioning lifecycle.
+	// Conditions provide a standard mechanism for reporting the buffer's state.
+	// The "Active" condition indicates if the buffer is valid and can be served
+	// as configured. The "Provisioned" condition indicates if all of the capacity
+	// the buffer asks for is ready. Implementations may set other conditions of
+	// their own.
 	Conditions []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// ProvisioningStrategy defines how the buffer should be utilized.
 	ProvisioningStrategy *string `json:"provisioningStrategy,omitempty"`
-	// ReadyReplicas is the number of buffer chunks schedulable on existing nodes.
+	// ReadyReplicas is the number of buffer chunks that fit on ready capacity, as
+	// defined by the buffer's provisioning strategy. For the active-capacity
+	// strategy, that is nodes that are initialized and ready to run pods.
 	ReadyReplicas *int32 `json:"readyReplicas,omitempty"`
 }
 

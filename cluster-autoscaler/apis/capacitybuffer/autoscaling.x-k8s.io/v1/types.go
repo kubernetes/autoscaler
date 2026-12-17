@@ -162,8 +162,11 @@ type CapacityBufferStatus struct {
 	// +optional
 	PodTemplateGeneration *int64 `json:"podTemplateGeneration,omitempty"`
 
-	// Conditions provide a standard mechanism for reporting the buffer's state,
-	// including its health and provisioning lifecycle.
+	// Conditions provide a standard mechanism for reporting the buffer's state.
+	// The "Active" condition indicates if the buffer is valid and can be served
+	// as configured. The "Provisioned" condition indicates if all of the capacity
+	// the buffer asks for is ready. Implementations may set other conditions of
+	// their own.
 	// +optional
 	// +patchMergeKey=type
 	// +patchStrategy=merge
@@ -175,7 +178,9 @@ type CapacityBufferStatus struct {
 	// +optional
 	ProvisioningStrategy *string `json:"provisioningStrategy,omitempty"`
 
-	// ReadyReplicas is the number of buffer chunks schedulable on existing nodes.
+	// ReadyReplicas is the number of buffer chunks that fit on ready capacity, as
+	// defined by the buffer's provisioning strategy. For the active-capacity
+	// strategy, that is nodes that are initialized and ready to run pods.
 	// +optional
 	ReadyReplicas *int32 `json:"readyReplicas,omitempty"`
 }
