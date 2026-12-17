@@ -166,11 +166,19 @@ false
 {{- end -}}
 
 
-{{/*
-Namespace for namespaced resources. namespaceOverride wins over the release namespace.
-*/}}
+{{/* Chart namespace. namespaceOverride wins over the release namespace. */}}
 {{- define "common.names.namespace" -}}
-{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" -}}
+{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimAll "-" -}}
+{{- end -}}
+
+{{/* Recommender Lease namespace. resourceNamespace wins over the chart namespace. */}}
+{{- define "vertical-pod-autoscaler.recommender.leaderElection.namespace" -}}
+{{- default (include "common.names.namespace" .) .Values.recommender.leaderElection.resourceNamespace | trunc 63 | trimAll "-" -}}
+{{- end -}}
+
+{{/* Updater Lease namespace. resourceNamespace wins over the chart namespace. */}}
+{{- define "vertical-pod-autoscaler.updater.leaderElection.namespace" -}}
+{{- default (include "common.names.namespace" .) .Values.updater.leaderElection.resourceNamespace | trunc 63 | trimAll "-" -}}
 {{- end -}}
 
 

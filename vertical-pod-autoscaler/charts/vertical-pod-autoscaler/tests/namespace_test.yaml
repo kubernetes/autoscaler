@@ -1,16 +1,24 @@
 suite: namespace override
 templates:
+  - NOTES.txt
+  - admission-controller-clusterrolebinding.yaml
   - admission-controller-deployment.yaml
+  - admission-controller-pdb.yaml
   - admission-controller-service.yaml
+  - admission-controller-serviceaccount.yaml
   - admission-controller-tls-secret.yaml
   - admission-controller-webhook.yaml
   - recommender-clusterrolebindings.yaml
   - recommender-deployment.yaml
   - recommender-leader-election-rbac.yaml
+  - recommender-pdb.yaml
   - recommender-serviceaccount.yaml
+  - updater-clusterrolebinding.yaml
   - updater-deployment.yaml
+  - updater-pdb.yaml
   - updater-role.yaml
   - updater-rolebinding.yaml
+  - updater-serviceaccount.yaml
 tests:
   - it: uses the release namespace when namespaceOverride is empty
     release:
@@ -23,12 +31,11 @@ tests:
       - equal:
           path: metadata.namespace
           value: vpa
-        template: recommender-serviceaccount.yaml
+        template: updater-role.yaml
       - equal:
           path: subjects[0].namespace
           value: vpa
-        template: recommender-clusterrolebindings.yaml
-        documentIndex: 0
+        template: updater-rolebinding.yaml
       - equal:
           path: webhooks[0].clientConfig.service.namespace
           value: vpa
@@ -37,14 +44,196 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --leader-elect-resource-namespace=vpa
         template: recommender-deployment.yaml
-      - equal:
-          path: metadata.namespace
-          value: vpa
-        template: admission-controller-tls-secret.yaml
+      - matchRegexRaw:
+          pattern: 'Namespace: vpa'
+        template: NOTES.txt
 
-  - it: renders namespaced resources into namespaceOverride when namespaceOverride is set
+  - it: renders every namespaced resource into namespaceOverride
     set:
       namespaceOverride: kube-system
+    release:
+      namespace: vpa
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-pdb.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-service.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-serviceaccount.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-tls-secret.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: recommender-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: recommender-pdb.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: recommender-serviceaccount.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-pdb.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-role.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-serviceaccount.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-rolebinding.yaml
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-rolebinding.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: recommender-leader-election-rbac.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: recommender-leader-election-rbac.yaml
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-leader-election-rbac.yaml
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: admission-controller-clusterrolebinding.yaml
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-clusterrolebindings.yaml
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-clusterrolebindings.yaml
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-clusterrolebindings.yaml
+        documentIndex: 2
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-clusterrolebindings.yaml
+        documentIndex: 3
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: recommender-clusterrolebindings.yaml
+        documentIndex: 4
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-clusterrolebinding.yaml
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-clusterrolebinding.yaml
+        documentIndex: 1
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-clusterrolebinding.yaml
+        documentIndex: 2
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-clusterrolebinding.yaml
+        documentIndex: 3
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-clusterrolebinding.yaml
+        documentIndex: 4
+      - equal:
+          path: webhooks[0].clientConfig.service.namespace
+          value: kube-system
+        template: admission-controller-webhook.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=kube-system
+        template: recommender-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=kube-system
+        template: updater-deployment.yaml
+      - matchRegexRaw:
+          pattern: 'Namespace: kube-system'
+        template: NOTES.txt
+
+  - it: keeps a 63 character namespaceOverride unchanged
+    set:
+      namespaceOverride: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    release:
+      namespace: vpa
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        template: recommender-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        template: updater-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        template: admission-controller-service.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        template: recommender-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        template: updater-deployment.yaml
+      - matchRegexRaw:
+          pattern: 'Namespace: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        template: NOTES.txt
+      - notMatchRegexRaw:
+          pattern: 'exceeds 63 characters'
+        template: NOTES.txt
+
+  - it: puts leader-election RBAC in the Lease namespace
+    set:
+      namespaceOverride: kube-system
+      recommender.leaderElection.resourceNamespace: recommender-leases
+      updater.leaderElection.resourceNamespace: updater-leases
     release:
       namespace: vpa
     asserts:
@@ -58,65 +247,174 @@ tests:
         template: recommender-serviceaccount.yaml
       - equal:
           path: metadata.namespace
-          value: kube-system
-        template: admission-controller-deployment.yaml
-      - equal:
-          path: metadata.namespace
-          value: kube-system
-        template: admission-controller-service.yaml
-      - equal:
-          path: subjects[0].namespace
-          value: kube-system
-        template: recommender-clusterrolebindings.yaml
-        documentIndex: 0
-      - equal:
-          path: metadata.namespace
-          value: kube-system
+          value: recommender-leases
         template: recommender-leader-election-rbac.yaml
         documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: recommender-leases
+        template: recommender-leader-election-rbac.yaml
+        documentIndex: 1
       - equal:
           path: subjects[0].namespace
           value: kube-system
         template: recommender-leader-election-rbac.yaml
         documentIndex: 1
-      - equal:
-          path: metadata.namespace
-          value: kube-system
-        template: updater-role.yaml
-      - equal:
-          path: subjects[0].namespace
-          value: kube-system
-        template: updater-rolebinding.yaml
-      - equal:
-          path: webhooks[0].clientConfig.service.namespace
-          value: kube-system
-        template: admission-controller-webhook.yaml
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --leader-elect-resource-namespace=kube-system
+          content: --leader-elect-resource-namespace=recommender-leases
         template: recommender-deployment.yaml
       - equal:
           path: metadata.namespace
           value: kube-system
-        template: admission-controller-tls-secret.yaml
+        template: updater-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: updater-serviceaccount.yaml
+      - equal:
+          path: metadata.namespace
+          value: updater-leases
+        template: updater-role.yaml
+      - equal:
+          path: metadata.namespace
+          value: updater-leases
+        template: updater-rolebinding.yaml
+      - equal:
+          path: subjects[0].namespace
+          value: kube-system
+        template: updater-rolebinding.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=updater-leases
+        template: updater-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-deployment.yaml
 
-  - it: keeps an explicit leader election namespace
+  - it: truncates namespaceOverride to 63 characters
+    set:
+      namespaceOverride: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc
+        template: recommender-deployment.yaml
+      - equal:
+          path: webhooks[0].clientConfig.service.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc
+        template: admission-controller-webhook.yaml
+      - matchRegexRaw:
+          pattern: 'WARNING: namespaceOverride exceeds 63 characters\. Chart resources use "(abcdefghij){6}abc"'
+        template: NOTES.txt
+
+  - it: removes trailing hyphens after truncating the release namespace
+    release:
+      namespace: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghija--b
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghija
+        template: updater-role.yaml
+      - matchRegexRaw:
+          pattern: 'WARNING: The release namespace exceeds 63 characters\. Chart resources use "(abcdefghij){6}a"'
+        template: NOTES.txt
+
+  - it: truncates Lease namespaces consistently in RBAC and deployment arguments
+    set:
+      recommender.leaderElection.resourceNamespace: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijreco
+      updater.leaderElection.resourceNamespace: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijupda
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijrec
+        template: recommender-leader-election-rbac.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijrec
+        template: recommender-deployment.yaml
+      - equal:
+          path: metadata.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijupd
+        template: updater-role.yaml
+      - equal:
+          path: metadata.namespace
+          value: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijupd
+        template: updater-rolebinding.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --leader-elect-resource-namespace=abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijupd
+        template: updater-deployment.yaml
+      - matchRegexRaw:
+          pattern: 'WARNING: recommender\.leaderElection\.resourceNamespace exceeds 63 characters\. The Lease uses "(abcdefghij){6}rec"'
+        template: NOTES.txt
+      - matchRegexRaw:
+          pattern: 'WARNING: updater\.leaderElection\.resourceNamespace exceeds 63 characters\. The Lease uses "(abcdefghij){6}upd"'
+        template: NOTES.txt
+
+  - it: skips warnings for unused Lease namespaces
+    set:
+      recommender.leaderElection.enabled: false
+      recommender.leaderElection.resourceNamespace: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijreco
+      updater.replicas: 1
+      updater.leaderElection.resourceNamespace: abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijupda
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'exceeds 63 characters'
+        template: NOTES.txt
+
+---
+suite: cert-manager namespace
+templates:
+  - admission-controller-certmanager.yaml
+  - admission-controller-webhook.yaml
+tests:
+  - it: renders cert-manager resources into namespaceOverride
     set:
       namespaceOverride: kube-system
-      recommender.leaderElection.resourceNamespace: leases
-      updater.leaderElection.resourceNamespace: leases
+      admissionController.tls.create: false
+      admissionController.certManager.enabled: true
+      admissionController.certManager.createSelfSignedIssuer.enabled: true
     release:
       namespace: vpa
     asserts:
       - equal:
           path: metadata.namespace
           value: kube-system
-        template: recommender-deployment.yaml
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --leader-elect-resource-namespace=leases
-        template: recommender-deployment.yaml
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --leader-elect-resource-namespace=leases
-        template: updater-deployment.yaml
+        template: admission-controller-certmanager.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-certmanager.yaml
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-certmanager.yaml
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+        template: admission-controller-certmanager.yaml
+        documentIndex: 3
+      - equal:
+          path: spec.dnsNames
+          value:
+            - vpa-webhook
+            - vpa-webhook.kube-system
+            - vpa-webhook.kube-system.svc
+            - vpa-webhook.kube-system.svc.cluster.local
+        template: admission-controller-certmanager.yaml
+        documentSelector:
+          path: metadata.name
+          value: RELEASE-NAME-vertical-pod-autoscaler-webhook-cert
+      - equal:
+          path: webhooks[0].clientConfig.service.namespace
+          value: kube-system
+        template: admission-controller-webhook.yaml
+      - equal:
+          path: metadata.annotations["cert-manager.io/inject-ca-from"]
+          value: kube-system/RELEASE-NAME-vertical-pod-autoscaler-webhook-cert
+        template: admission-controller-webhook.yaml

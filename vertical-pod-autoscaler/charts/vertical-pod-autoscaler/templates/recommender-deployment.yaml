@@ -67,7 +67,7 @@ spec:
             {{- end }}
             {{- if $leaderElectionEnabled }}
             - --leader-elect=true
-            - --leader-elect-resource-namespace={{ .Values.recommender.leaderElection.resourceNamespace | default (include "common.names.namespace" .) }}
+            - --leader-elect-resource-namespace={{ include "vertical-pod-autoscaler.recommender.leaderElection.namespace" . }}
             - --leader-elect-resource-name={{ .Values.recommender.leaderElection.resourceName }}
             - --leader-elect-lease-duration={{ .Values.recommender.leaderElection.leaseDuration }}
             - --leader-elect-renew-deadline={{ .Values.recommender.leaderElection.renewDeadline }}
