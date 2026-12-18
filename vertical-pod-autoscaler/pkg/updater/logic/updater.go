@@ -124,6 +124,7 @@ func NewUpdater(
 	evictionToleranceFraction float64,
 	useAdmissionControllerStatus bool,
 	inPlaceSkipDisruptionBudget bool,
+	inPlaceResizeTimeouts restriction.InPlaceResizeTimeouts,
 	defaultUpdateThreshold float64,
 	podLifetimeUpdateThreshold time.Duration,
 	evictAfterOOMThreshold time.Duration,
@@ -149,6 +150,7 @@ func NewUpdater(
 		evictionToleranceFraction,
 		patchCalculators,
 		inPlaceSkipDisruptionBudget,
+		inPlaceResizeTimeouts,
 	)
 
 	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), namespace)
