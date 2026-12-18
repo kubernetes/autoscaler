@@ -991,6 +991,8 @@ However, CA does not consider "soft" constraints like `preferredDuringScheduling
 
 The following startup parameters are supported for cluster autoscaler:
 
+**Note:** `--force-delete-failed-nodes` and `--force-delete-unregistered-nodes` only take effect on cloud providers that implement forced node deletion. On providers that do not (for example AWS), Cluster Autoscaler falls back to a regular delete, which respects the node group's min size, and the flags have no effect.
+
 | Parameter | Description | Default |
 | --- | --- | --- |
 | `add-dir-header` | If true, adds the file directory to the header of the log messages |  |
