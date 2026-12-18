@@ -64,6 +64,26 @@ var _ = utils.RecommenderE2eDescribe("Flags", func() {
 		testIncludedAndIgnoredNamespaces(f, vpaClientSet, hamsterNamespace, ignoredNamespace.Name)
 	})
 
+	ginkgo.It("starts recommender with --vpa-object-namespace listing two namespaces", func() {
+		defer func() { f.Namespace.Name = hamsterNamespace }()
+		ginkgo.By("Setting up VPA deployment")
+		ignoredNamespace, err := f.CreateNamespace(context.TODO(), "ignored-namespace", nil)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		secondIncludedNamespace, err := f.CreateNamespace(context.TODO(), "second-included-namespace", nil)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		f.Namespace.Name = utils.VpaNamespace
+		vpaDeployment := utils.NewVPAComponentDeployment(f, utils.RecommenderComponentConfig(
+			"--recommender-interval=10s",
+			fmt.Sprintf("--vpa-object-namespace=%s,%s", hamsterNamespace, secondIncludedNamespace.Name),
+		))
+		utils.StartDeploymentPods(f, vpaDeployment)
+
+		ignoredVpaCRD := setUpIgnoredNamespace(f, ignoredNamespace.Name)
+		testIncludedNamespace(f, vpaClientSet, hamsterNamespace, ignoredNamespace.Name, ignoredVpaCRD)
+		testIncludedNamespace(f, vpaClientSet, secondIncludedNamespace.Name, ignoredNamespace.Name, ignoredVpaCRD)
+	})
+
 	ginkgo.It("starts recommender with --ignored-vpa-object-namespaces parameter", func() {
 		ginkgo.By("Setting up VPA deployment")
 		ignoredNamespace, err := f.CreateNamespace(context.TODO(), "ignored-namespace", nil)
@@ -121,6 +141,13 @@ var _ = utils.RecommenderE2eDescribe("Flags", func() {
 // so that by the time included namespace has recommendation generated,
 // we know that ignored namespace has been waiting long enough.
 func testIncludedAndIgnoredNamespaces(f *framework.Framework, vpaClientSet vpa_clientset.Interface, includedNamespace, ignoredNamespace string) {
+	ignoredVpaCRD := setUpIgnoredNamespace(f, ignoredNamespace)
+	testIncludedNamespace(f, vpaClientSet, includedNamespace, ignoredNamespace, ignoredVpaCRD)
+}
+
+// setUpIgnoredNamespace creates the hamster deployment and the VPA in the
+// ignored namespace and returns the VPA.
+func setUpIgnoredNamespace(f *framework.Framework, ignoredNamespace string) *vpa_types.VerticalPodAutoscaler {
 	ginkgo.By("Setting up a hamster deployment in ignored namespace")
 	f.Namespace.Name = ignoredNamespace
 	d := utils.NewNHamstersDeployment(f, 2)
@@ -139,10 +166,19 @@ func testIncludedAndIgnoredNamespaces(f *framework.Framework, vpaClientSet vpa_c
 		Get()
 	f.Namespace.Name = ignoredNamespace
 	utils.InstallVPA(f, ignoredVpaCRD)
+	return ignoredVpaCRD
+}
+
+// testIncludedNamespace creates a VPA and deployment in an included namespace,
+// waits for its recommendation, and checks that the VPA created by
+// setUpIgnoredNamespace has no conditions.
+func testIncludedNamespace(f *framework.Framework, vpaClientSet vpa_clientset.Interface, includedNamespace, ignoredNamespace string, ignoredVpaCRD *vpa_types.VerticalPodAutoscaler) {
+	container1Name := utils.GetHamsterContainerNameByIndex(0)
+	container2Name := utils.GetHamsterContainerNameByIndex(1)
 
 	ginkgo.By("Setting up a hamster deployment in included namespace")
 	f.Namespace.Name = includedNamespace
-	d = utils.NewNHamstersDeployment(f, 2)
+	d := utils.NewNHamstersDeployment(f, 2)
 	_ = utils.StartDeploymentPods(f, d)
 
 	ginkgo.By("Setting up VPA for included namespace")

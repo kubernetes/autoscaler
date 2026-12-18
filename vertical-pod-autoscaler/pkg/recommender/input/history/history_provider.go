@@ -31,6 +31,7 @@ import (
 	prommodel "github.com/prometheus/common/model"
 	"k8s.io/klog/v2"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/common"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	metrics_recommender "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/recommender"
 )
@@ -90,7 +91,7 @@ type PrometheusHistoryProviderConfig struct {
 	PodNamespaceLabel, PodNameLabel                  string
 	CtrNamespaceLabel, CtrPodNameLabel, CtrNameLabel string
 	CadvisorMetricsJobName                           string
-	Namespace                                        string
+	Namespaces                                       []string
 	CPUMetricName, MemoryMetricName                  string
 
 	Authentication PrometheusCredentials
@@ -356,6 +357,19 @@ func (p *prometheusHistoryProvider) readLastLabels(res map[model.PodID]*PodHisto
 	return nil
 }
 
+// namespaceMatcher returns the label matcher, with a leading ", ", that limits a
+// query to namespaces. It returns "" when namespaces selects all namespaces.
+func namespaceMatcher(label string, namespaces []string) string {
+	switch {
+	case common.AllNamespaces(namespaces):
+		return ""
+	case len(namespaces) == 1:
+		return fmt.Sprintf(", %s=\"%s\"", label, namespaces[0])
+	default:
+		return fmt.Sprintf(", %s=~\"%s\"", label, strings.Join(namespaces, "|"))
+	}
+}
+
 func (p *prometheusHistoryProvider) GetClusterHistory() (map[model.PodID]*PodHistory, error) {
 	res := make(map[model.PodID]*PodHistory)
 	var podSelector string
@@ -365,9 +379,7 @@ func (p *prometheusHistoryProvider) GetClusterHistory() (map[model.PodID]*PodHis
 	podSelector = podSelector + fmt.Sprintf("%s=~\".+\", %s!=\"POD\", %s!=\"\"",
 		p.config.CtrPodNameLabel, p.config.CtrNameLabel, p.config.CtrNameLabel)
 
-	if p.config.Namespace != "" {
-		podSelector = fmt.Sprintf("%s, %s=\"%s\"", podSelector, p.config.CtrNamespaceLabel, p.config.Namespace)
-	}
+	podSelector += namespaceMatcher(p.config.CtrNamespaceLabel, p.config.Namespaces)
 	historicalCpuQuery := fmt.Sprintf("rate(%s{%s}[%s])", p.config.CPUMetricName, podSelector, p.config.HistoryResolution)
 	klog.V(4).InfoS("Historical CPU usage query", "query", historicalCpuQuery)
 	err := p.readResourceHistory(res, historicalCpuQuery, model.ResourceCPU)
