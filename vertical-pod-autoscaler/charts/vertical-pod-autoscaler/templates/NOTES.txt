@@ -10,7 +10,19 @@ Components deployed:
    ✓ {{ . }}
 {{- end }}
 
-Namespace: {{ .Release.Namespace }}
+Namespace: {{ include "common.names.namespace" . }}
+{{- if gt (len (default .Release.Namespace .Values.namespaceOverride)) 63 }}
+WARNING: {{ if .Values.namespaceOverride }}namespaceOverride{{ else }}The release namespace{{ end }} exceeds 63 characters. Chart resources use {{ include "common.names.namespace" . | quote }}.
+{{- end }}
+{{- range $component := list "recommender" "updater" }}
+{{- $config := index $.Values $component }}
+{{- $election := $config.leaderElection }}
+{{- if and $config.enabled (gt (len (default "" $election.resourceNamespace)) 63) }}
+{{- if or $election.enabled (and (eq $election.enabled nil) (gt (int $config.replicas) 1)) }}
+WARNING: {{ $component }}.leaderElection.resourceNamespace exceeds 63 characters. The Lease uses {{ include (printf "vertical-pod-autoscaler.%s.leaderElection.namespace" $component) $ | quote }}.
+{{- end }}
+{{- end }}
+{{- end }}
 
 {{- if .Values.admissionController.enabled }}
 
@@ -24,7 +36,7 @@ Webhook Configuration:
    The admission controller will only register the webhook once this secret exists.
    If the secret is created after this install, restart the admission controller:
 
-   kubectl rollout restart deployment/{{ include "vertical-pod-autoscaler.admissionController.fullname" . }} -n {{ .Release.Namespace }}
+   kubectl rollout restart deployment/{{ include "vertical-pod-autoscaler.admissionController.fullname" . }} -n {{ include "common.names.namespace" . }}
 {{- else if .Values.admissionController.tls.create }}
    Mode: Helm-managed (Helm-generated certificate)
    - Webhook registered by: Helm (MutatingWebhookConfiguration)
