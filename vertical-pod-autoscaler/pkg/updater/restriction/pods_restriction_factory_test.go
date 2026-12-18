@@ -780,6 +780,7 @@ func getRestrictionFactory(rc *corev1.ReplicationController, rs *appsv1.ReplicaS
 		lastInPlaceAttemptTimeMap:   lipuatm,
 		patchCalculators:            patchCalculators,
 		inPlaceSkipDisruptionBudget: inPlaceSkipDisruptionBudget,
+		inPlaceResizeTimeouts:       DefaultInPlaceResizeTimeouts(),
 	}, nil
 }
 

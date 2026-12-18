@@ -40,16 +40,32 @@ import (
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
 
-// TODO: Make these configurable by flags
 const (
-	// DeferredResizeUpdateTimeout defines the duration during which an in-place resize request
+	// DefaultInPlaceDeferredResizeTimeout is the default duration during which an in-place resize request
 	// is considered deferred. If the resize is not completed within this time, it falls back to eviction.
-	DeferredResizeUpdateTimeout = 5 * time.Minute
+	DefaultInPlaceDeferredResizeTimeout = 5 * time.Minute
 
-	// InProgressResizeUpdateTimeout defines the duration during which an in-place resize request
+	// DefaultInPlaceResizeTimeout is the default duration during which an in-place resize request
 	// is considered in progress. If the resize is not completed within this time, it falls back to eviction.
-	InProgressResizeUpdateTimeout = 1 * time.Hour
+	DefaultInPlaceResizeTimeout = 1 * time.Hour
 )
+
+// InPlaceResizeTimeouts defines how long an in-place resize request can stay deferred or in progress
+// before the updater falls back to eviction. They only apply to the InPlaceOrRecreate update mode.
+type InPlaceResizeTimeouts struct {
+	// Deferred is the duration during which an in-place resize request is considered deferred.
+	Deferred time.Duration
+	// InProgress is the duration during which an in-place resize request is considered in progress.
+	InProgress time.Duration
+}
+
+// DefaultInPlaceResizeTimeouts returns the default in-place resize timeouts.
+func DefaultInPlaceResizeTimeouts() InPlaceResizeTimeouts {
+	return InPlaceResizeTimeouts{
+		Deferred:   DefaultInPlaceDeferredResizeTimeout,
+		InProgress: DefaultInPlaceResizeTimeout,
+	}
+}
 
 // PodsInPlaceRestriction controls pods in-place updates. It ensures that we will not update too
 // many pods from one replica set. For a replica set, it will allow updating one pod or more if
@@ -83,6 +99,7 @@ type PodsInPlaceRestrictionImpl struct {
 	clock                        clock.Clock
 	lastInPlaceAttemptTimeMap    map[string]time.Time
 	inPlaceSkipDisruptionBudget  bool
+	inPlaceResizeTimeouts        InPlaceResizeTimeouts
 }
 
 // CanInPlaceUpdate checks if pod can be safely updated
@@ -166,7 +183,7 @@ func (ip *PodsInPlaceRestrictionImpl) CanInPlaceUpdate(pod *corev1.Pod, vpa *vpa
 		}
 
 		// For InPlaceOrRecreate mode, check timeout
-		canEvict := CanEvictInPlacingPod(pod, singleGroupStats, ip.lastInPlaceAttemptTimeMap, ip.clock)
+		canEvict := CanEvictInPlacingPod(pod, singleGroupStats, ip.lastInPlaceAttemptTimeMap, ip.clock, ip.inPlaceResizeTimeouts)
 		if canEvict {
 			klog.V(5).InfoS("Evicting Pod because its in-place resize has failed or stalled", "pod", klog.KObj(pod), "resizeStatus", resizeStatus)
 			return utils.InPlaceEvict
@@ -288,7 +305,7 @@ func (ip *PodsInPlaceRestrictionImpl) InPlaceUpdate(podToUpdate *corev1.Pod, vpa
 }
 
 // CanEvictInPlacingPod checks if the pod can be evicted while it is currently in the middle of an in-place update.
-func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, lastInPlaceAttemptTimeMap map[string]time.Time, clock clock.Clock) bool {
+func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, lastInPlaceAttemptTimeMap map[string]time.Time, clock clock.Clock, timeouts InPlaceResizeTimeouts) bool {
 	if !isInPlaceUpdating(pod) {
 		return false
 	}
@@ -302,14 +319,14 @@ func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, la
 	if singleGroupStats.isPodDisruptable() {
 		// if currently inPlaceUpdating, we should only fallback to eviction if the update has failed. i.e: one of the following conditions:
 		// - Infeasible
-		// - Deferred + more than 5 minutes has elapsed since the lastInPlaceUpdateTime
-		// - InProgress + more than 1 hour has elapsed since the lastInPlaceUpdateTime
+		// - Deferred + more than timeouts.Deferred has elapsed since the lastInPlaceUpdateTime
+		// - InProgress + more than timeouts.InProgress has elapsed since the lastInPlaceUpdateTime
 		resizePendingCondition, ok := utils.GetPodCondition(pod, corev1.PodResizePending)
 		if ok {
 			switch resizePendingCondition.Reason {
 			case corev1.PodReasonDeferred:
-				if clock.Since(lastUpdate) > DeferredResizeUpdateTimeout {
-					klog.V(4).InfoS(fmt.Sprintf("In-place update deferred for more than %v, falling back to eviction", DeferredResizeUpdateTimeout), "pod", klog.KObj(pod))
+				if clock.Since(lastUpdate) > timeouts.Deferred {
+					klog.V(4).InfoS(fmt.Sprintf("In-place update deferred for more than %v, falling back to eviction", timeouts.Deferred), "pod", klog.KObj(pod))
 					return true
 				}
 			case corev1.PodReasonInfeasible:
@@ -323,8 +340,8 @@ func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, la
 			resizeInProgressCondition, ok := utils.GetPodCondition(pod, corev1.PodResizeInProgress)
 			if ok {
 				if resizeInProgressCondition.Reason == "" && resizeInProgressCondition.Message == "" {
-					if clock.Since(lastUpdate) > InProgressResizeUpdateTimeout {
-						klog.V(4).InfoS(fmt.Sprintf("In-place update in progress for more than %v, falling back to eviction", InProgressResizeUpdateTimeout), "pod", klog.KObj(pod))
+					if clock.Since(lastUpdate) > timeouts.InProgress {
+						klog.V(4).InfoS(fmt.Sprintf("In-place update in progress for more than %v, falling back to eviction", timeouts.InProgress), "pod", klog.KObj(pod))
 						return true
 					}
 				} else if resizeInProgressCondition.Reason == corev1.PodReasonError {

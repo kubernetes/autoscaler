@@ -173,8 +173,8 @@ Even with this flag enabled, disruption budgets are enforced when:
 VPA will fall back to pod recreation in the following scenarios:
 
 * In-place update is [infeasible](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/1287-in-place-update-pod-resources/README.md#resize-status) (node resources, etc.)
-* Update is [deferred](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/1287-in-place-update-pod-resources/README.md#resize-status) for more than 5 minutes
-* Update is in progress for more than 1 hour
+* Update is [deferred](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/1287-in-place-update-pod-resources/README.md#resize-status) for more than 5 minutes (configurable with the updater `--in-place-deferred-resize-timeout` flag)
+* Update is in progress for more than 1 hour (configurable with the updater `--in-place-resize-timeout` flag)
 * [Pod QoS](https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/) class would change due to the update
 * Memory limit downscaling is required with [PreferNoRestart policy](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/1287-in-place-update-pod-resources/README.md#container-resize-policy)
 
