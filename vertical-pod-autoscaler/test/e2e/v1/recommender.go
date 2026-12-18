@@ -18,6 +18,7 @@ package autoscaling
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
@@ -35,12 +37,15 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
+	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/test/e2e/utils"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	klog "k8s.io/klog/v2"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	podsecurity "k8s.io/pod-security-admission/api"
+	"k8s.io/utils/ptr"
 )
 
 func init() {
@@ -532,6 +537,86 @@ var _ = utils.RecommenderE2eDescribe("VPA CRD object", func() {
 				float64(currentMemory)/float64(oomReplicationControllerRequestLimit),
 				int64(customBumpMemory),
 				oomBumpUpRatio))
+	})
+	f.It("subtracts extra node allocatable resources from the recommendation", framework.WithFeatureGate(features.ExtraNodeAllocatableResources), func(ctx context.Context) {
+		// Between the minimum recommendation and the recommendation for the
+		// usage of a hamster.
+		const milliCPU = 50
+		// The first container gets extra CPU below, the second one does not.
+		withExtra := utils.GetHamsterContainerNameByIndex(0)
+		withoutExtra := utils.GetHamsterContainerNameByIndex(1)
+
+		ginkgo.By("Setting up a hamster deployment")
+		d := utils.NewNHamstersDeployment(f, 2 /*number of containers*/)
+		// One pod, so that only one pod status has to be written.
+		d.Spec.Replicas = ptr.To[int32](1)
+		// Both containers run the same command and use the same CPU.
+		for i := range d.Spec.Template.Spec.Containers {
+			container := &d.Spec.Template.Spec.Containers[i]
+			container.Resources.Requests = apiv1.ResourceList{
+				apiv1.ResourceCPU:    ParseQuantityOrDie("100m"),
+				apiv1.ResourceMemory: ParseQuantityOrDie("100Mi"),
+			}
+			// Uses about 200m CPU, less than the extra CPU below.
+			container.Args = []string{"-c", "while true; do timeout 1 yes >/dev/null; sleep 4; done"}
+		}
+		pods := utils.StartDeploymentPods(f, d)
+
+		ginkgo.By("Giving the first container 1 extra CPU")
+		// In a real cluster the scheduler writes this status for a pod with a
+		// DRA claim that maps to CPU. The test writes it itself, so that it
+		// does not need a DRA driver.
+		extra := apiv1.ResourceList{apiv1.ResourceCPU: ParseQuantityOrDie("1")}
+		bytes, err := json.Marshal([]utils.PatchRecord{{
+			Op:   "add",
+			Path: "/status/extraNodeAllocatableResources",
+			Value: []apiv1.ExtraNodeAllocatableResource{
+				// What the pod is charged on the node.
+				{Requests: extra, Limits: extra},
+				// What the first container can use of it.
+				{ContainerName: withExtra, Limits: extra},
+			},
+		}})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Patch(ctx, pods.Items[0].Name, types.JSONPatchType, bytes, metav1.PatchOptions{}, "status")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		// An API server without DRANodeAllocatableResources drops the field.
+		if len(pod.Status.ExtraNodeAllocatableResources) == 0 {
+			e2eskipper.Skipf("the cluster does not support pod.status.extraNodeAllocatableResources")
+		}
+
+		ginkgo.By("Setting up a VPA CRD")
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithContainer(withExtra).
+			WithContainer(withoutExtra).
+			Get()
+		utils.InstallVPA(f, vpaCRD)
+
+		ginkgo.By("Waiting for the recommendation of the container without extra CPU")
+		// Once it is above milliCPU, the recommender has seen the usage of
+		// both containers.
+		vpa, err := utils.WaitForVPAMatch(vpaClientSet, vpaCRD, func(vpa *vpa_types.VerticalPodAutoscaler) bool {
+			recommendation := vpa_api_util.GetRecommendationForContainer(withoutExtra, vpa.Status.Recommendation)
+			return recommendation != nil && recommendation.Target.Cpu().MilliValue() > milliCPU
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		ginkgo.By("Checking that the extra CPU is subtracted for the container that has it")
+		// Each container uses about 200m CPU. With the 15% safety margin the
+		// recommender wants about 230m for each.
+		//
+		// hamster2 has no extra CPU, so its recommendation is about 230m.
+		//
+		// hamster already has 1000m of extra CPU, which covers the 230m:
+		// 230m - 1000m is below zero. Its recommendation is then the
+		// smallest one the recommender gives, 12m (25m per pod, split
+		// between the two containers).
+		recommendation := vpa_api_util.GetRecommendationForContainer(withExtra, vpa.Status.Recommendation)
+		gomega.Expect(recommendation).NotTo(gomega.BeNil())
+		gomega.Expect(recommendation.Target.Cpu().MilliValue()).To(gomega.BeNumerically("<", milliCPU))
 	})
 })
 

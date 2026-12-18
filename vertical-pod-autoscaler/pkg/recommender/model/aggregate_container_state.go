@@ -110,6 +110,20 @@ type AggregateContainerState struct {
 	TotalSamplesCount int
 	CreationTime      time.Time
 
+	// MinExtraNodeAllocatable is the smallest amount of extra node allocatable
+	// resources among the running containers. Nil if none is running, empty if
+	// one of them has none. Not part of the checkpoint.
+	//
+	// The recommendation is reduced by this amount. There is one recommendation
+	// for all of these containers and for those of new pods, whose own amount is
+	// not known before they are scheduled, so a single amount has to stand for
+	// all of them. With the smallest one no running container gets less than it
+	// needs, whereas an average would leave those with less short. Containers
+	// normally have the same amount, and the result is then exact. Where they
+	// differ, those with more reserve more than they need, and a new container
+	// that gets less than the smallest starts with too little.
+	MinExtraNodeAllocatable Resources
+
 	// Following fields are needed to correctly report quality metrics
 	// for VPA. When we record a new sample in an AggregateContainerState
 	// we want to know if it needs recommendation, if the recommendation
@@ -206,6 +220,26 @@ func (a *AggregateContainerState) MergeContainerState(other *AggregateContainerS
 		a.LastSampleStart = other.LastSampleStart
 	}
 	a.TotalSamplesCount += other.TotalSamplesCount
+	if other.MinExtraNodeAllocatable != nil {
+		a.updateMinExtraNodeAllocatable(other.MinExtraNodeAllocatable)
+	}
+}
+
+// updateMinExtraNodeAllocatable keeps the smaller of a.MinExtraNodeAllocatable
+// and extra for every resource, so that no running container gets less than
+// it needs (see MinExtraNodeAllocatable). A missing resource counts as zero.
+// A nil a.MinExtraNodeAllocatable has no amount yet and takes those of extra.
+func (a *AggregateContainerState) updateMinExtraNodeAllocatable(extra Resources) {
+	smallest := Resources{}
+	for resource, amount := range extra {
+		if a.MinExtraNodeAllocatable != nil {
+			amount = min(amount, a.MinExtraNodeAllocatable[resource])
+		}
+		if amount > 0 {
+			smallest[resource] = amount
+		}
+	}
+	a.MinExtraNodeAllocatable = smallest
 }
 
 // NewAggregateContainerState returns a new, empty AggregateContainerState.

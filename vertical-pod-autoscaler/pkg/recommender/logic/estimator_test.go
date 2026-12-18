@@ -190,3 +190,42 @@ func TestMinResourcesEstimator(t *testing.T) {
 	memoryEstimation := memoryEstimator.GetMemoryEstimation(s)
 	assert.Equal(t, 4e8, model.BytesFromMemoryAmount(memoryEstimation))
 }
+
+// Verifies that the ExtraNodeAllocatableEstimator subtracts the extra node
+// allocatable resources from the estimation, down to zero.
+func TestExtraNodeAllocatableEstimator(t *testing.T) {
+	testCases := []struct {
+		name  string
+		base  model.ResourceAmount
+		extra model.Resources
+		want  model.Resources
+	}{
+		{
+			name: "no extra resources",
+			base: 6900,
+			want: model.Resources{model.ResourceCPU: 6900, model.ResourceMemory: 6900},
+		},
+		{
+			name:  "extra memory above the estimation",
+			base:  6900,
+			extra: model.Resources{model.ResourceCPU: 4000, model.ResourceMemory: 8000},
+			want:  model.Resources{model.ResourceCPU: 2900, model.ResourceMemory: 0},
+		},
+		{
+			name:  "extra CPU above the estimation",
+			base:  6900,
+			extra: model.Resources{model.ResourceCPU: 8000, model.ResourceMemory: 4000},
+			want:  model.Resources{model.ResourceCPU: 0, model.ResourceMemory: 2900},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testedEstimator := NewCombinedEstimator(
+				WithCPUExtraNodeAllocatable(NewConstCPUEstimator(tc.base)),
+				WithMemoryExtraNodeAllocatable(NewConstMemoryEstimator(tc.base)))
+			s := model.NewAggregateContainerState()
+			s.MinExtraNodeAllocatable = tc.extra
+			assert.Equal(t, tc.want, testedEstimator.GetResourceEstimation(s))
+		})
+	}
+}

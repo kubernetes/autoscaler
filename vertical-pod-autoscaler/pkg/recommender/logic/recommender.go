@@ -21,6 +21,7 @@ import (
 	"time"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 )
 
@@ -176,6 +177,19 @@ func CreatePodResourceRecommender(config RecommendationConfig) PodResourceRecomm
 	// 60m history  : *0.95
 	lowerBoundCPU = WithCPUConfidenceMultiplier(0.001, -2.0, lowerBoundCPU, config.ConfidenceIntervalCPU)
 	lowerBoundMemory = WithMemoryConfidenceMultiplier(0.001, -2.0, lowerBoundMemory, config.ConfidenceIntervalMemory)
+
+	if features.Enabled(features.ExtraNodeAllocatableResources) {
+		// Subtract the extra node allocatable resources after the safety margin,
+		// so the margin covers the whole usage, and before the minimum applied
+		// by GetRecommendedPodResources.
+		targetCPU = WithCPUExtraNodeAllocatable(targetCPU)
+		lowerBoundCPU = WithCPUExtraNodeAllocatable(lowerBoundCPU)
+		upperBoundCPU = WithCPUExtraNodeAllocatable(upperBoundCPU)
+
+		targetMemory = WithMemoryExtraNodeAllocatable(targetMemory)
+		lowerBoundMemory = WithMemoryExtraNodeAllocatable(lowerBoundMemory)
+		upperBoundMemory = WithMemoryExtraNodeAllocatable(upperBoundMemory)
+	}
 	return &podResourceRecommender{
 		targetCPU,
 		targetMemory,
