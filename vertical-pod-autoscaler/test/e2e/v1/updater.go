@@ -453,6 +453,54 @@ var _ = UpdaterE2eDescribe("Updater with PerVPAConfig", func() {
 		CheckNoPodsEvictedOOM(f, initialPodSet)
 	})
 
+	// Sets up a lease object updated periodically to signal - requires WithSerial()
+	f.It("does not evict pods when the VPA has ConfigInvalid", framework.WithSerial(), framework.WithFeatureGate(features.PerVPAConfig), func() {
+		ginkgo.By("Setting up the Admission Controller status")
+		stopCh := make(chan struct{})
+		statusUpdater := status.NewUpdater(
+			f.ClientSet,
+			status.AdmissionControllerStatusName,
+			utils.VpaNamespace,
+			statusUpdateInterval,
+			"e2e test",
+		)
+		defer func() {
+			ginkgo.By("Deleting the Admission Controller status")
+			close(stopCh)
+			err := f.ClientSet.CoordinationV1().Leases(utils.VpaNamespace).
+				Delete(context.TODO(), status.AdmissionControllerStatusName, metav1.DeleteOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}()
+		statusUpdater.Run(stopCh)
+
+		ginkgo.By("Setting up a hamster deployment")
+		podList := setupHamsterController(f, utils.HamsterTargetRef.Kind, "100m", "100Mi", utils.DefaultHamsterReplicas)
+
+		// Same upscaling recommendation that gets pods evicted in "evicts pods when
+		// Admission Controller status available", plus ConfigInvalid.
+		ginkgo.By("Setting up a VPA with an upscaling recommendation and ConfigInvalid=True")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithUpdateMode(vpa_types.UpdateModeRecreate).
+			WithContainer(containerName).
+			AppendRecommendation(
+				test.Recommendation().
+					WithContainer(containerName).
+					WithTarget("200m", "200Mi").
+					WithLowerBound("200m", "200Mi").
+					WithUpperBound("200m", "200Mi").
+					GetContainerResources()).
+			AppendCondition(vpa_types.ConfigInvalid, apiv1.ConditionTrue, "TargetPercentileOutOfBounds", "e2e test", time.Now()).
+			Get()
+		utils.InstallVPA(f, vpaCRD)
+
+		ginkgo.By("Waiting to verify pods are not evicted")
+		CheckNoPodsEvicted(f, MakePodSet(podList))
+	})
+
 	f.It("evicts pods when OOM occurs within threshold", framework.WithFeatureGate(features.PerVPAConfig), func() {
 		ginkgo.By("Setting up the Admission Controller status")
 		stopCh := make(chan struct{})

@@ -54,6 +54,16 @@ type percentileMemoryEstimator struct {
 	percentile float64
 }
 
+// targetPercentileCPUEstimator uses the container's CPU target percentile when set.
+type targetPercentileCPUEstimator struct {
+	defaultPercentile float64
+}
+
+// targetPercentileMemoryEstimator uses the container's memory target percentile when set.
+type targetPercentileMemoryEstimator struct {
+	defaultPercentile float64
+}
+
 // margins
 
 type cpuMarginEstimator struct {
@@ -110,6 +120,18 @@ func NewMemoryEstimator(percentile float64) MemoryEstimator {
 	return &percentileMemoryEstimator{percentile}
 }
 
+// NewTargetPercentileCPUEstimator returns a CPU estimator that uses the container's
+// target percentile when set, and the given percentile otherwise.
+func NewTargetPercentileCPUEstimator(percentile float64) CPUEstimator {
+	return &targetPercentileCPUEstimator{defaultPercentile: percentile}
+}
+
+// NewTargetPercentileMemoryEstimator returns a memory estimator that uses the container's
+// target percentile when set, and the given percentile otherwise.
+func NewTargetPercentileMemoryEstimator(percentile float64) MemoryEstimator {
+	return &targetPercentileMemoryEstimator{defaultPercentile: percentile}
+}
+
 // GetCPUEstimation returns the CPU estimation for the given AggregateContainerState.
 func (e *cpuMarginEstimator) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	base := e.baseEstimator.GetCPUEstimation(s)
@@ -160,6 +182,22 @@ func (e *percentileCPUEstimator) GetCPUEstimation(s *model.AggregateContainerSta
 
 func (e *percentileMemoryEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	return model.MemoryAmountFromBytes(s.AggregateMemoryPeaks.Percentile(e.percentile))
+}
+
+func (e *targetPercentileCPUEstimator) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	percentile := e.defaultPercentile
+	if s.TargetCPUPercentile > 0 {
+		percentile = s.TargetCPUPercentile
+	}
+	return model.CPUAmountFromCores(s.AggregateCPUUsage.Percentile(percentile))
+}
+
+func (e *targetPercentileMemoryEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	percentile := e.defaultPercentile
+	if s.TargetMemoryPercentile > 0 {
+		percentile = s.TargetMemoryPercentile
+	}
+	return model.MemoryAmountFromBytes(s.AggregateMemoryPeaks.Percentile(percentile))
 }
 
 // Returns resources computed by the underlying estimators, scaled based on the
