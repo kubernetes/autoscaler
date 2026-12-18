@@ -33,6 +33,11 @@
   - [Behavior](#behavior-3)
   - [Requirements](#requirements-3)
   - [Monitoring](#monitoring-2)
+- [Request-to-Limit Policy](#request-to-limit-policy)
+  - [Usage](#usage-4)
+  - [Behavior](#behavior-4)
+  - [Requirements](#requirements-4)
+  - [Limitations](#limitations-2)
 <!-- /toc -->
 
 ## Limits control
@@ -367,3 +372,72 @@ The admission-controller and updater enforce the window, and the recommender rep
 
 * The `InitialDelayActive` condition on the VPA is `True` while the window is active and `False` after it ends. It's set by the recommender, so it can lag the end of the window by up to one recommender loop (1 minute by default).
 * The updater exports `vpa_updater_vpas_in_initial_delay_total{vpa_size_log2, update_mode}`, the number of VPAs in their initial delay window.
+
+## Request-to-Limit Policy
+
+> [!WARNING]
+> FEATURE STATE: VPA v1.9.0 [alpha]
+
+The Request-to-Limit Policy feature allows VPA to derive a container's resource limit from its request according to a policy configured in the VPA object, instead of preserving the request-to-limit ratio read from the pod spec. For the design, see [AEP-8515](../enhancements/8515-support-custom-request-to-limit-ratio/README.md).
+
+### Usage
+
+The policy is configured per container in `spec.resourcePolicy.containerPolicies[].requestToLimit`, for the `cpu` and `memory` resources independently. The `*` container name applies it to every container that does not have its own policy.
+
+Each resource policy has a required `type`:
+
+*   `Percentage` multiplies the recommended request by `percentage / 100`. The minimum is `100` (the limit equals the request) and the maximum is `10000`.
+*   `Quantity` adds a fixed quantity to the recommended request.
+
+The following example sets the CPU limit to twice the recommended CPU request and the memory limit to the recommended memory request plus `200Mi`:
+
+```yaml
+apiVersion: "autoscaling.k8s.io/v1"
+kind: VerticalPodAutoscaler
+metadata:
+  name: example-vpa
+spec:
+  targetRef:
+    apiVersion: "apps/v1"
+    kind: Deployment
+    name: example
+  updatePolicy:
+    updateMode: "InPlaceOrRecreate"
+  resourcePolicy:
+    containerPolicies:
+      - containerName: "*"
+        controlledValues: RequestsAndLimits
+        controlledResources: ["cpu", "memory"]
+        requestToLimit:
+          cpu:
+            type: "Percentage"
+            percentage: 200
+          memory:
+            type: "Quantity"
+            quantity: 200Mi
+```
+
+### Behavior
+
+* The policy applies at pod creation (admission controller) and when the updater applies a recommendation, as configured by `updateMode`.
+* A policy configured for a resource takes precedence over the request-to-limit ratio in the pod spec. Resources without a policy keep the pod spec ratio.
+* The policy also applies to a startup-boosted request: a container's boosted CPU limit is derived from the boosted request using the policy.
+* A limit is set even if the pod spec has no limit for the resource, but this really depends on the used VPA mode and how the RequestToLimit stanza is set, for more check the [Limitations](#limitations-2) section.
+* The policy is ignored for a resource that is not listed in `controlledResources` (defaults to `["cpu", "memory"]`), and when `controlledValues` is `RequestsOnly`.
+* Unrecognized `type` values result in no policy being applied.
+* When the feature gate is disabled after a VPA using `requestToLimit` was created, the updater and admission controller fall back to the pod spec ratio. Existing VPA objects with the field remain accepted.
+
+
+### Requirements
+
+* VPA version 1.9.0+ with the `RequestToLimitPolicy` feature gate enabled on the admission-controller and updater:
+
+```bash
+--feature-gates=RequestToLimitPolicy=true
+```
+
+* `controlledValues` must be `RequestsAndLimits`, and each resource with a policy must be listed in `controlledResources`. The admission controller rejects VPA objects that violate these rules.
+
+### Limitations
+
+* The policy does not analyze the resulting QoS class. A policy that changes the QoS class is applied by an in-place resize or a pod eviction, depending on `updateMode`. For example, if a pod without limits is already running in the cluster, its QoS class is Burstable. When the user instructs VPA to set a 1:2 request-to-limit ratio, the updater adds the missing limits in place. However, if the user instructs the updater to set a 1:1 ratio, the first in-place update fails, because it changes the QoS class to Guaranteed, which is not allowed by the validation logic in k/k. In that case, the updater falls back to eviction, if the VPA mode allows it.

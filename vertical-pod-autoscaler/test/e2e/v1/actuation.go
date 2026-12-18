@@ -58,6 +58,73 @@ var _ = ActuationSuiteE2eDescribe("Actuation", func() {
 	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
 	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
 
+	ginkgo.It("falls back to evicting pods when the requestToLimit policy would change the pod QoS class", framework.WithFeatureGate(features.RequestToLimitPolicy), func() {
+		// The pod starts Guaranteed (requests equal limits). The percentage: 200
+		// policy would give it a limit twice the request, which changes the QoS
+		// class to Burstable - the API server rejects that for in-place updates,
+		// so in InPlaceOrRecreate mode the updater falls back to eviction and the
+		// admission controller applies the policy to the recreated pod.
+		ginkgo.By("Setting up a Guaranteed hamster deployment")
+		d := NewHamsterDeploymentWithResourcesAndLimits(f,
+			ParseQuantityOrDie("100m"), ParseQuantityOrDie("100Mi"),
+			ParseQuantityOrDie("100m"), ParseQuantityOrDie("100Mi"))
+		initialPodSet := utils.StartDeploymentPods(f, d)
+
+		ginkgo.By("Setting up a VPA CRD with a requestToLimit policy that changes the QoS class")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		percentage := int32(200)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithUpdateMode(vpa_types.UpdateModeInPlaceOrRecreate).
+			WithContainer(containerName).
+			WithControlledValues(containerName, vpa_types.ContainerControlledValuesRequestsAndLimits).
+			WithRequestToLimitPolicy(containerName, &vpa_types.RequestToLimit{
+				CPU: &vpa_types.RequestToLimitPolicy{
+					Type:       vpa_types.PercentageRequestToLimitType,
+					Percentage: &percentage,
+				},
+			}).
+			AppendRecommendation(
+				test.Recommendation().
+					WithContainer(containerName).
+					WithTarget("200m", "200Mi").
+					WithLowerBound("200m", "200Mi").
+					WithUpperBound("200m", "200Mi").
+					GetContainerResources()).
+			Get()
+		vpaCRD.Spec.ResourcePolicy.ContainerPolicies[0].ControlledResources = &[]apiv1.ResourceName{apiv1.ResourceCPU, apiv1.ResourceMemory}
+		utils.InstallVPA(f, vpaCRD)
+
+		ginkgo.By("Waiting for all pods to be evicted")
+		gomega.Eventually(func() bool {
+			currentPodList, err := GetHamsterPods(f)
+			if err != nil {
+				return false
+			}
+			return GetEvictedPodsCount(MakePodSet(currentPodList), MakePodSet(initialPodSet)) == 3
+		}, VpaEvictionTimeout, utils.PollInterval).Should(gomega.BeTrue(), "the updater should evict all pod replicas")
+
+		ginkgo.By("Checking whether a QoS-infeasible resize is recorded")
+		gomega.Eventually(func() bool {
+			return HasPodEvent(f, "InPlaceResizeQoSInfeasible")
+		}, 30*time.Second, utils.PollInterval).Should(gomega.BeTrue(), "the updater should record the QoS-infeasible resize failure")
+
+		ginkgo.By("Checking whether Pods are recreated according to the requestToLimit policy")
+		expectedMemory := ParseQuantityOrDie("200Mi")
+		expectedCPURequest := ParseQuantityOrDie("200m")
+		expectedCPULimit := ParseQuantityOrDie("400m")
+		pods, err := GetHamsterPods(f)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		for _, pod := range pods.Items {
+			gomega.Expect(pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU]).To(gomega.Equal(expectedCPURequest), "recommended CPU request is set incorrectly by the admission controller")
+			gomega.Expect(pod.Spec.Containers[0].Resources.Limits[apiv1.ResourceCPU]).To(gomega.Equal(expectedCPULimit), "recommended CPU limit is set incorrectly by the admission controller")
+			gomega.Expect(pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceMemory]).To(gomega.Equal(expectedMemory), "recommended memory request is set incorrectly by the admission controller")
+			gomega.Expect(pod.Spec.Containers[0].Resources.Limits[apiv1.ResourceMemory]).To(gomega.Equal(expectedMemory), "recommended memory limit is set incorrectly by the admission controller")
+		}
+	})
+
 	ginkgo.It("still applies recommendations on restart when update mode is InPlaceOrRecreate", func() {
 		ginkgo.By("Setting up a hamster deployment")
 		SetupHamsterDeployment(f, "100m", "100Mi", utils.DefaultHamsterReplicas)
@@ -265,7 +332,6 @@ var _ = ActuationSuiteE2eDescribe("Actuation", func() {
 	})
 
 	ginkgo.It("stops when pods get pending", func() {
-
 		ginkgo.By("Setting up a hamster deployment")
 		d := SetupHamsterDeployment(f, "100m", "100Mi", utils.DefaultHamsterReplicas)
 
@@ -290,7 +356,6 @@ var _ = ActuationSuiteE2eDescribe("Actuation", func() {
 		ginkgo.By("Waiting for pods to be restarted and stuck pending")
 		err := assertPodsPendingForDuration(f.ClientSet, d, 1, 2*time.Minute)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 	})
 
 	ginkgo.It("never applies recommendations when update mode is Off", func() {
@@ -438,7 +503,6 @@ var _ = ActuationSuiteE2eDescribe("Actuation", func() {
 	}
 
 	ginkgo.It("observes pod disruption budget", func() {
-
 		ginkgo.By("Setting up a hamster deployment")
 		c := f.ClientSet
 		ns := f.Namespace.Name
@@ -883,7 +947,6 @@ func killPod(f *framework.Framework, podList *apiv1.PodList) {
 
 // assertPodsPendingForDuration checks that at most pendingPodsNum pods are pending for pendingDuration
 func assertPodsPendingForDuration(c clientset.Interface, deployment *appsv1.Deployment, pendingPodsNum int, pendingDuration time.Duration) error {
-
 	pendingPods := make(map[string]time.Time)
 
 	err := wait.PollUntilContextTimeout(context.Background(), utils.PollInterval, utils.PollTimeout, true, func(ctx context.Context) (done bool, err error) {
@@ -932,7 +995,6 @@ func assertPodsPendingForDuration(c clientset.Interface, deployment *appsv1.Depl
 
 		return true, nil
 	})
-
 	if err != nil {
 		return fmt.Errorf("assertion failed for pending pods in %v: %v", deployment.Name, err)
 	}
