@@ -147,8 +147,9 @@ type VerticalPodAutoscalerSpec struct {
 type VerticalPodAutoscalerSelector struct {
     // NodeSelector selects pods by the labels of the node they run on.
     // A pod is selected if its node's labels match the selector.
-    // In this iteration it is only allowed when TargetRef is a DaemonSet.
+    // In this iteration it is only allowed when TargetRef is an apps/v1 DaemonSet.
     // +kubebuilder:validation:MinProperties=1
+    // +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="nodeSelector must specify at least one matchLabels or matchExpressions entry"
     // +optional
     NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 }
@@ -157,16 +158,18 @@ type VerticalPodAutoscalerSelector struct {
 `VerticalPodAutoscalerSelector` is a struct so that a pod label selector (for example
 `podSelector *metav1.LabelSelector`) can be added later without changing the shape of the field.
 
-A new condition type is added, set by the recommender (see
+A new condition type is added, set by the updater in the same way as the `TargetConflict`
+condition ([#10253](https://github.com/kubernetes/autoscaler/pull/10253)) (see
 [Overlapping selectors](#overlapping-selectors)):
 
 ```go
 var (
     // ... existing condition types ...
 
-    // SelectorOverlap indicates that this VPA matched some nodes but lost them
-    // to another VPA through the tie-break (oldest first, then by name), rather
-    // than through a precedence rule.
+    // SelectorOverlap indicates that this VPA and at least one other VPA with
+    // a selector, targeting the same controller, match the same node. It is
+    // set on every VPA involved, whichever of them controls the pod on that
+    // node.
     SelectorOverlap VerticalPodAutoscalerConditionType = "SelectorOverlap"
 )
 ```
@@ -180,7 +183,8 @@ Validation (admission controller webhook and CRD validation):
   [Choosing the controlling VPA for a pod](#choosing-the-controlling-vpa-for-a-pod)), so it is
   rejected.
 - `nodeSelector` must be a valid label selector (checked with `ValidateLabelSelector`).
-- `nodeSelector` is only allowed when `targetRef.kind` is `DaemonSet`.
+- `nodeSelector` is only allowed when `targetRef.apiVersion` is `apps/v1` and `targetRef.kind`
+  is `DaemonSet`.
 - `nodeSelector` is only allowed when the `VPANodeSelector` feature gate is enabled.
 - `selector` cannot be combined with CPU startup boost: `spec.startupBoost` and
   `resourcePolicy.containerPolicies[].startupBoost` must be unset when `selector` is set. This
@@ -227,6 +231,17 @@ When the `VPANodeSelector` feature gate is enabled:
    When the last selector VPA for a DaemonSet is
    deleted, new samples go back to the shared key and the per-node aggregates stay linked to
    the VPA without a selector until they expire, so no history is lost in that direction.
+
+   Memory peaks on transition - A `ContainerState` adds one memory peak per aggregation
+   interval to its aggregate and remembers it in `WindowEnd`, `memoryPeak` and `oomPeak`
+   (`pkg/recommender/model/container.go`). If a running container is re-pointed to a different
+   aggregate in the middle of an interval, that state still describes a peak that was added to
+   the old aggregate. Samples below the old peak would then not reach the new aggregate until
+   the interval ends (up to 24h by default), and a higher sample would call `SubtractSample`
+   for a peak the new aggregate never held. When a DaemonSet switches between the shared key
+   and the node-aware key, in either direction, the recommender therefore resets `WindowEnd`,
+   `memoryPeak` and `oomPeak` on the affected `ContainerState`s, so the next memory sample
+   starts a new interval in the new aggregate.
 
 3. Matching aggregates to VPAs - When the recommender decides whether an aggregate belongs to
    a VPA (`matchesAggregation`), it checks the pod label selector derived from `targetRef` (as
@@ -280,6 +295,13 @@ When the `VPANodeSelector` feature gate is enabled, the updater:
 4. Scopes the disruption budget (`minReplicas` and the eviction tolerance) to the pods the VPA
    selects rather than to the whole DaemonSet. See
    [Disruption budget for selector VPAs](#disruption-budget-for-selector-vpas).
+5. Sets the `SelectorOverlap` condition on selector VPAs whose selectors overlap, and leaves
+   selector VPAs out of `TargetConflict` detection. See
+   [Overlapping selectors](#overlapping-selectors).
+6. Applies the disruption budget of item 4 also when it removes an expired CPU startup boost
+   from a pod. Only a fallback VPA can have startup boost, and today that code counts all pods
+   of the DaemonSet instead of the pods the fallback VPA controls. See
+   [Why startup boost is excluded](#why-startup-boost-is-excluded).
 
 #### Admission Controller
 
@@ -295,12 +317,9 @@ correct resources from the start.
 
 The admission controller may be unable to look up the target node's labels, either because the
 node affinity field is absent or malformed, or because the node is not yet in its node cache.
-
-If a VPA with a selector targets the pod's controller, the admission controller then leaves the
-pod unchanged and logs a warning. It does not fall back to a VPA without a selector, because that
-could apply the wrong recommendation, or update a pod that a selector VPA in `Off` mode should
-control. If no VPA with a selector targets the controller, node labels are not needed and the
-controlling VPA is chosen as today.
+If a VPA with a selector targets the pod's controller, it then cannot tell which VPA controls
+the pod, so it leaves the pod unchanged and logs a warning. If no VPA with a selector targets
+the controller, node labels are not needed and the controlling VPA is chosen as today.
 
 The updater corrects the pod later. Once the node is in its cache, it finds the pod's controlling
 VPA and applies that VPA's `updateMode`, so a recreated pod is admitted with the right
@@ -321,8 +340,10 @@ expected setup, so the rule is extended:
 2. Among the matching VPAs, a VPA with a selector takes precedence over a VPA without one. This
    lets users keep a plain VPA as a fallback for pods on nodes that no selector VPA covers.
 3. If several VPAs remain, the existing tie-break applies (oldest first, then by name). This can
-   happen with hand-written selectors that overlap. The recommender reports it with the
-   `SelectorOverlap` condition, see [Overlapping selectors](#overlapping-selectors).
+   happen with several VPAs without a selector, as today, or with hand-written selectors that
+   overlap. Tie-break is kept only so that the three components agree, and it may change in a later
+   release. The updater reports the overlap with the `SelectorOverlap` condition on every
+   VPA involved, see [Overlapping selectors](#overlapping-selectors).
 
 The recommender, updater, and admission controller all use this same function, so they always
 agree on which VPA controls a pod.
@@ -334,35 +355,68 @@ match that node's labels, and the node runs a pod of the controller. This is che
 nodes' current labels, so selectors with different keys (such as `pool=gpu` and `zone=a`) can
 overlap.
 
-For example, VPA `gpu` selects `pool=gpu` and
-matches nodes 1-3, and VPA `zone-a`, created later, selects `zone=a` and matches nodes 3-5. Node 3
-matches both, so the tie-break (oldest first) gives its pod to `gpu`, because it was created
-first. `zone-a` still controls the pods on nodes
-4 and 5.
+Overlapping selectors are unsupported in alpha. The selector VPAs targeting a DaemonSet are
+expected to select disjoint sets of nodes. When they overlap, the step 3 tie-break (oldest first,
+then by name) still picks one controlling VPA, so that the recommender, updater and admission
+controller agree and no pod is acted on by two VPAs. It is subject to change in a later release,
+and users should not rely on it, for example to layer a narrower VPA over a broader one.
+Whether layering becomes supported, and with which precedence rule, is decided before beta 
+(see [Graduation Criteria](#graduation-criteria)).
 
-The recommender warns about this with the `SelectorOverlap` condition (reason `LostTieBreak`) on
-the losing VPA, here `zone-a`, with a message such as
-`1 of 3 nodes is controlled by VPA default/gpu: node-3`. The condition is removed once the
-overlap is gone. The losing VPA keeps its recommendation, which is applied only to the pods it
-controls.
+The admission controller does not reject a VPA whose selector overlaps with another VPA's,
+because it cannot do so reliably:
 
-The condition is defined by how a VPA lost a node, not by what kind of VPA it is: it is set only
-when the node went to another VPA through the step 3 tie-break. The tie-break is the one place
-where the outcome depends on creation order rather than on the specs, so it is the one worth
-flagging. A VPA that loses a node through step 2 precedence is not reported, because a plain VPA
-yielding to a selector VPA is the intended fallback setup, and a condition that is always set on
-a fallback VPA would carry no information. As a consequence the winning VPA never gets the
-condition, and a VPA without a selector never gets it either, since it can only lose through
-step 2.
+- Overlap depends on node labels, not only on the VPA specs. `pool=gpu` and `zone=a` do not
+  overlap until some node carries both labels, and a node can be added or relabeled after both
+  VPAs were accepted.
+- The VPA webhook is registered with `failurePolicy: Ignore` by default, so a VPA created while
+  the admission controller is unavailable is accepted without validation.
 
-`updateMode: Off` VPAs take part in the choice. Today the updater and the admission controller
-skip Off VPAs before matching pods. With selectors that would let a fallback VPA in `Recreate`
-mode hijack the pods of an Off partition, since the Off VPA is never considered and the fallback
-is the only match left. Both components therefore resolve the controlling VPA over all VPAs
-targeting the controller, including Off ones, and only then check its update mode: if the
-winner is Off, the pod is left alone, even if a weaker VPA would have acted on it. The updater,
-which today iterates per VPA, applies the same rule by dropping from a VPA's pod list any pod
-whose controlling VPA is a different object.
+Overlap is therefore detected by the updater at runtime and reported with a condition.
+
+For example, VPA `gpu` selects `pool=gpu` and matches nodes 1-3, and VPA `zone-a`, created later,
+selects `zone=a` and matches nodes 3-5. Node 3 matches both, so the tie-break gives its pod to
+`gpu`, the older VPA. `zone-a` still controls the pods on nodes 4 and 5.
+
+The updater reports this with the `SelectorOverlap` condition. It is written and cleared in
+the same way as the `TargetConflict` condition
+([#10253](https://github.com/kubernetes/autoscaler/pull/10253)), which reports several active
+VPAs targeting the same object. The reason is `OverlappingSelectorsFound` while the VPA
+overlaps with another selector VPA and `NoOverlappingSelectors` once it no longer does, for
+example after `gpu` is changed to also require `zone NotIn [a]`. The message names the other
+VPA, the shared nodes and the controlling VPA. The node names are sorted and at most five are
+listed, followed by `and N more`, so that the status stays small on large clusters and the
+message does not change between updater loops while the overlap is the same.
+
+Unlike `TargetConflict`, it is set on every selector VPA involved, here both `gpu` and `zone-a`,
+not only on the VPAs that do not control the pod, because fixing an overlap often means editing
+the older VPA.
+
+As for `TargetConflict`, VPAs in `Off` mode are ignored. An overlap is a problem only when the
+updater or the admission controller has to act on the pods, so a selector VPA in `Off` mode
+neither gets the condition nor causes another VPA to get it.
+
+Selector VPAs are left out of `TargetConflict`. Several active VPAs targeting one DaemonSet is
+the expected setup with selectors, so `TargetConflict` is evaluated only among the VPAs without
+a selector that target the same object.
+
+The condition is only ever set on a VPA with `spec.selector`, for a node that another VPA with
+`spec.selector` also matches. A VPA without a selector never gets it:
+
+- Several VPAs without a selector on the same target also reach the step 3 tie-break. That
+  case is reported by `TargetConflict`, not by `SelectorOverlap`.
+- Step 2 precedence is not reported at all. A plain VPA yielding to a selector VPA is the
+  intended fallback setup, and a condition that is always set on a fallback VPA would carry no
+  information. A selector VPA does not get the condition for sharing a node with a plain VPA
+  either.
+
+VPAs in `Off` mode do not take part in the choice, with or without a selector. An Off VPA only
+receives a recommendation and never acts on pods, so the updater and the admission controller
+skip it before choosing the controlling VPA, as today. A fallback VPA in an active mode
+therefore also covers the pods on nodes whose selector VPA is `Off`.
+
+The updater, which today iterates per VPA, applies the rules above by dropping from a VPA's
+pod list any pod whose controlling VPA is a different object.
 
 ### Example
 
@@ -580,11 +634,16 @@ workloads the node is not known at admission time.
 
 #### Why startup boost is excluded
 
-CPU startup boost is a non-goal for selector VPAs in this phase. Without the validation rule
-forbidding the combination, the updater's unboost path would list pods by the `targetRef` label
-selector alone and so size its in-place restrictions over the whole DaemonSet rather than the
-selected pods. Rejecting the combination up front is simpler than teaching the unboost path about
-selectors, and can be revisited once the selector plumbing is stable.
+CPU startup boost is a non-goal for selector VPAs in this phase, so validation rejects the
+combination. Supporting it would mean teaching the updater's boost-removal code about
+selectors, which can be revisited once the selector plumbing is stable.
+
+The rule covers the selector VPA only. A VPA without a selector can still use startup boost on
+a DaemonSet that also has selector VPAs, as a fallback, and validation cannot reject that
+because it involves several objects. For that VPA, the code that removes an expired boost
+(`processNextBoostItem`) counts all pods of the DaemonSet when it checks the disruption budget.
+With the gate enabled it counts only the pods the fallback VPA controls, as the main updater
+loop does (see [Disruption budget for selector VPAs](#disruption-budget-for-selector-vpas)).
 
 #### Per-node aggregates only for DaemonSets with a selector VPA
 
@@ -612,13 +671,21 @@ recommender has not seen, and the recommendation converges as samples arrive.
 
 - **Unit tests**:
   - VPA matching with `selector.nodeSelector`, including precedence of selector VPAs over a VPA
-    without a selector, the tie-break for overlapping selectors, and that an Off selector VPA
-    wins over an active fallback VPA so the pod is not updated.
-  - `SelectorOverlap` condition: set only on a VPA that lost a node through the step 3
-    tie-break, for partial overlap (the loser still controls its other nodes) and full overlap
-    (the loser controls no pods), never set on the winner, never set on a VPA that lost through
-    step 2 precedence (so never on a VPA without a selector), ignoring overlap on nodes that run
-    no pod of the target, and removed when node labels change or the winning VPA is deleted.
+    without a selector, the tie-break for overlapping selectors, and that a VPA in `Off` mode,
+    with or without a selector, is skipped as today, so an active fallback VPA controls the
+    pods on the nodes of an Off selector VPA.
+  - `SelectorOverlap` condition: set on every selector VPA that shares a node with another
+    selector VPA of the same target, on the VPA that controls the node as well as on the ones
+    that lost it through the step 3 tie-break, for partial overlap (the loser still controls its
+    other nodes), full overlap (the loser controls no pods) and three or more VPAs matching one
+    node, ignoring VPAs in `Off` mode, with a message naming the other VPAs, the shared nodes
+    (sorted, capped at five with `and N more`) and the controlling VPA, never set on a VPA
+    without a selector (neither for step 2 precedence nor when several VPAs without a selector
+    reach the step 3 tie-break), ignoring overlap on nodes that run no pod of the target, and
+    set to `False` on every VPA involved when node labels change or one of the overlapping VPAs
+    is deleted.
+  - `TargetConflict` with selectors: never set on a selector VPA, and still set among VPAs
+    without a selector that target the same DaemonSet as selector VPAs.
   - Recommender cluster state: a node aggregate is linked to every VPA that matches it, so a VPA
     without a selector still receives all aggregates of its target when selector VPAs exist;
     the aggregate's `UpdateMode`, `ScalingMode` and `ControlledResources` follow the controlling
@@ -631,7 +698,7 @@ recommender has not seen, and the recommendation converges as samples arrive.
   - Updater, with a DaemonSet split across several selector VPAs: each pod is matched to the
     VPA whose `nodeSelector` matches its node's labels, a pod on an uncovered node goes to the
     fallback VPA or is skipped, and a pod is dropped from a VPA's list when its controlling VPA
-    is a different object (including an Off one). The disruption budget is computed per VPA from
+    is a different object. The disruption budget is computed per VPA from
     the pods it controls, including the fallback VPA and terminating pods.
   - Admission controller: extracting the node name from DaemonSet node affinity `matchFields`.
     When the node labels cannot be resolved (absent `matchFields`, empty `values`, malformed node
@@ -640,10 +707,16 @@ recommender has not seen, and the recommendation converges as samples arrive.
     and the controlling VPA is chosen as today otherwise.
   - Updater: a pod whose node is missing from the node cache is skipped while selector VPAs
     target its controller, and is updated once the node appears.
-  - Validation rules for `spec.selector` (DaemonSet-only, at least one non-empty selector field,
-    rejection of `selector: {}` and `nodeSelector: {}`, invalid label selectors, feature gate,
-    rejection of startup boost together with a selector), in both the admission controller and
-    the CRD CEL rule.
+  - Validation rules for `spec.selector` (`apps/v1` DaemonSet only, empty selectors, invalid
+    label selectors, feature gate, startup boost together with a selector), in both the
+    admission controller and the CRD CEL rules.
+  - Rollback with `VPANodeSelector` disabled: the admission controller rejects adding
+    `spec.selector` and accepts updates to VPAs that already have it, and all three components
+    ignore `spec.selector`.
+  - Recommender: memory peak state is reset when a DaemonSet switches between the shared and
+    the node-aware aggregate key.
+  - Updater: removing an expired startup boost from a fallback VPA's pod uses the disruption
+    budget of the pods that VPA controls.
 - **E2E tests**:
   - Several selector VPAs on a heterogeneous cluster each receive an independent recommendation
     computed only from the pods on their nodes.
@@ -655,8 +728,9 @@ recommender has not seen, and the recommendation converges as samples arrive.
   - Pods on nodes that no selector VPA covers fall back to a VPA without a selector, if one
     exists, and are otherwise left untouched. The fallback VPA's recommendation is computed from
     all pods of the DaemonSet and does not change when a selector VPA is created or deleted.
-  - Pods under a selector VPA that is `Off` are not evicted or resized by a fallback VPA in
-    `Recreate` mode targeting the same DaemonSet.
+  - A selector VPA that is `Off` receives a recommendation for its nodes and does not act on
+    the pods there, and a fallback VPA in `Recreate` mode targeting the same DaemonSet updates
+    them.
 
 ### Feature Enablement and Rollback
 
@@ -679,13 +753,15 @@ Enabling of feature gate `VPANodeSelector` will cause the following to happen:
     - Apply a selector VPA's recommendation only to the pods on nodes its selector matches
     - Compute the disruption budget of each VPA on a DaemonSet with selector VPAs (including the
       fallback VPA) from the pods it controls only
+    - Set the `SelectorOverlap` condition on selector VPAs whose selectors overlap, and evaluate
+      `TargetConflict` only among VPAs without a selector
 
 Disabling of feature gate `VPANodeSelector` will cause the following to happen:
 - admission-controller will:
-    - Reject new VPA objects being created with `spec.selector.nodeSelector` configured
-        - A descriptive error message should be returned to the user letting them know that they
-          are using a feature gated feature
-    - Leave existing VPA objects with `spec.selector` in place
+    - Reject new VPA objects being created with `spec.selector.nodeSelector` configured, and
+      updates that add it to a VPA that did not have it.
+    - Leave existing VPA objects with `spec.selector` in place, and accept updates to them,
+      including an update that removes `spec.selector`.
     - Ignore `spec.selector` on existing VPAs when resolving the controlling VPA for a pod
 - recommender will:
     - Ignore `spec.selector` and compute every VPA's recommendation from all pods of its target,
@@ -707,6 +783,11 @@ checkpoints remain valid and are reused.
   - E2E tests are stable for at least one release.
   - No open bugs against the `VPANodeSelector` feature gate.
   - Positive user feedback from at least two production deployments.
+  - A decision on whether layering is supported, that is, a narrower selector VPA intentionally
+    taking precedence over a broader one on the nodes they share. If it is, the precedence rule
+    is specified in this AEP and replaces the tie-break for overlapping selectors, with an
+    explicit `priority` field as the preferred candidate. If it is not, overlapping selectors
+    stay unsupported.
 - **Beta → GA**:
   - Feature has been stable in beta for at least one release.
   - Consider expanding support beyond DaemonSet and adding pod label selection.
@@ -728,9 +809,12 @@ correctly:
   updater and admission controller apply it to the selected pods only. This is equivalent to
   having no per-node-group recommendations.
 - **Old admission controller**: An admission controller that does not know `spec.selector`
-  does not validate it. The CRD validation still applies the structural rules (valid label keys
-  and values) and the CEL rule rejecting startup boost together with a selector, but the
-  DaemonSet-only rule is only enforced once the admission controller is upgraded.
+  does not validate it. The CRD still enforces the non-empty selector rules (`MinProperties`
+  and the CEL rule on `nodeSelector`) and the CEL rule rejecting startup boost together with a
+  selector. It does not check label syntax, because the schema generated for
+  `metav1.LabelSelector` has no pattern for label keys or values. Invalid label selectors and
+  the `apps/v1` DaemonSet-only rule are therefore only rejected once the admission controller
+  is upgraded.
 
 ### Kubernetes Version Compatibility
 
