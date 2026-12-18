@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"path"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +32,7 @@ import (
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
+	caerrors "sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
 )
 
 // MigInfoProvider allows obtaining information about MIGs
@@ -137,25 +137,33 @@ func (c *cachingMigInfoProvider) GetMigForInstance(ctx context.Context, instance
 		return mig, err
 	}
 
-	mig = c.findMigWithMatchingBasename(ctx, instanceRef)
-	if mig == nil {
+	migRef, found, err := c.findMigWithMatchingBasename(ctx, instanceRef)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
 		return nil, nil
 	}
 
 	// Cache is cleared every loop.
 	// If it's not empty, it's been refreshed this loop, and we don't want to refresh it again.
-	if !c.cache.IsMigInstancesCacheEmpty(mig.GceRef()) {
-		c.cache.MarkInstanceMigUnknown(instanceRef)
+	// Only mark the instance as unknown when the basename fallback scan completed cleanly;
+	// otherwise an uncached longer-prefix MIG could be shadowed by a shorter cached prefix
+	// and permanently poisoned in instancesFromUnknownMig across refreshes.
+	if !c.cache.IsMigInstancesCacheEmpty(migRef) {
+		if c.cache.isMigBasenameFallbackComplete(instanceRef.Project, instanceRef.Zone) {
+			c.cache.MarkInstanceMigUnknown(instanceRef)
+		}
 		return nil, nil
 	}
 
-	err = c.fillMigInstances(ctx, mig.GceRef())
+	err = c.fillMigInstances(ctx, migRef)
 	if err != nil {
 		return nil, err
 	}
 	// Check in the cache again after it's been refilled
 	mig, found, err = c.getCachedMigForInstance(ctx, instanceRef)
-	if !found {
+	if !found && c.cache.isMigBasenameFallbackComplete(instanceRef.Project, instanceRef.Zone) {
 		c.cache.MarkInstanceMigUnknown(instanceRef)
 	}
 	return mig, err
@@ -200,7 +208,11 @@ func (c *cachingMigInfoProvider) RegenerateMigInstancesCache(ctx context.Context
 
 func (c *cachingMigInfoProvider) bulkListMigInstances(ctx context.Context) error {
 	c.cache.InvalidateMigInstancesStateCount()
-	err := c.fillMigInfoCache(ctx)
+	err := func() error {
+		c.migInfoMutex.Lock()
+		defer c.migInfoMutex.Unlock()
+		return c.fillMigInfoCache(ctx)
+	}()
 	if err != nil {
 		return err
 	}
@@ -320,15 +332,89 @@ func (c *cachingMigInfoProvider) updateMigInstancesCache(ctx context.Context, mi
 	return nil
 }
 
-func (c *cachingMigInfoProvider) findMigWithMatchingBasename(ctx context.Context, instanceRef GceRef) Mig {
-	for _, mig := range c.migLister.GetMigs() {
-		migRef := mig.GceRef()
-		basename, err := c.GetMigBasename(ctx, migRef)
-		if err == nil && migRef.Project == instanceRef.Project && migRef.Zone == instanceRef.Zone && strings.HasPrefix(instanceRef.Name, basename) {
-			return mig
+// findMigByBasenameInCache finds a listed MIG whose cached basename matches the
+// longest hyphen-delimited prefix of instanceRef.Name (standard GCE MIG
+// instances are named "<basename>-<suffix>").
+func (c *cachingMigInfoProvider) findMigByBasenameInCache(instanceRef GceRef) (GceRef, bool) {
+	instanceName := instanceRef.Name
+	checker, hasChecker := c.migLister.(MigChecker)
+	var listedMigs map[GceRef]bool
+	isListed := func(migRef GceRef) bool {
+		if hasChecker {
+			return checker.HasMig(migRef)
+		}
+		if listedMigs == nil {
+			listedMigs = c.getRegisteredMigRefs()
+		}
+		return listedMigs[migRef]
+	}
+
+	for i := len(instanceName) - 1; i > 0; i-- {
+		if instanceName[i] != '-' {
+			continue
+		}
+		basename := instanceName[:i]
+		for _, migRef := range c.cache.GetMigsByBasename(instanceRef.Project, instanceRef.Zone, basename) {
+			if isListed(migRef) {
+				return migRef, true
+			}
 		}
 	}
+	return GceRef{}, false
+}
+
+// populateMissingBasenames populates missing basenames for listed MIGs in the
+// given (project, zone) at most once per fallback-gate cycle. On context
+// cancellation it resets the fallback gate and returns ctx.Err() so the caller
+// aborts without matching against an incomplete cache (a panic also resets the
+// gate while unwinding). On non-404 errors it marks the fallback scan incomplete
+// (preventing unknown-MIG cache poisoning on overlapping prefixes), and on
+// rate-limit errors it also breaks early while keeping the gate closed so
+// already-cached MIGs remain matchable without burning further quota.
+func (c *cachingMigInfoProvider) populateMissingBasenames(ctx context.Context, project, zone string) error {
+	if !c.cache.tryStartMigBasenameFallback(project, zone) {
+		return nil
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			c.cache.resetMigBasenameFallback(project, zone)
+		}
+	}()
+
+	for _, mig := range c.migLister.GetMigs() {
+		migRef := mig.GceRef()
+		if migRef.Project != project || migRef.Zone != zone {
+			continue
+		}
+		if _, found := c.cache.GetMigBasename(migRef); found {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := c.GetMigBasename(ctx, migRef)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil && !isNotFoundError(err) {
+			klog.FromContext(ctx).V(4).Info("Failed to populate MIG basename during fallback scan", "mig", migRef, "err", err)
+			c.cache.markMigBasenameFallbackIncomplete(project, zone)
+			if isRateLimitError(err) {
+				break
+			}
+		}
+	}
+	completed = true
 	return nil
+}
+
+func (c *cachingMigInfoProvider) findMigWithMatchingBasename(ctx context.Context, instanceRef GceRef) (GceRef, bool, error) {
+	if err := c.populateMissingBasenames(ctx, instanceRef.Project, instanceRef.Zone); err != nil {
+		return GceRef{}, false, err
+	}
+	migRef, found := c.findMigByBasenameInCache(instanceRef)
+	return migRef, found, nil
 }
 
 func (c *cachingMigInfoProvider) fillMigInstances(ctx context.Context, migRef GceRef) error {
@@ -343,6 +429,9 @@ func (c *cachingMigInfoProvider) fillMigInstances(ctx context.Context, migRef Gc
 	logger.V(4).Info("Regenerating MIG instances cache for mig", "mig", migRef)
 	instances, err := c.gceClient.FetchMigInstances(ctx, migRef)
 	if err != nil {
+		if isNotFoundError(err) {
+			c.cache.evictMigBasename(migRef)
+		}
 		c.migLister.HandleMigIssue(migRef, err)
 		return err
 	}
@@ -488,41 +577,54 @@ func (c *cachingMigInfoProvider) fillMigInfoCacheIfCold(ctx context.Context) err
 //
 // It marks the MIG info cache as warm even if listing MIGs fails, so that a failed listing is only
 // retried after the cache is invalidated, rather than for every MIG missing from the cache.
-// Zones whose listing already failed in this loop are not listed again; their
-// cached error is treated as if the listing failed again.
+// Zones whose listing failed or whose single-MIG fetch was rate limited in this
+// loop are not listed again; their cached error is treated as if the listing failed again.
 func (c *cachingMigInfoProvider) fillMigInfoCache(ctx context.Context) error {
 	defer c.cache.MarkMigInfoCacheWarm()
 	logger := klog.FromContext(ctx)
-	allZones := c.listAllZonesWithMigs()
-	var zones []string
+	registeredMigRefs := c.getRegisteredMigRefs()
+	allZones := make(map[string]bool)
+	for migRef := range registeredMigRefs {
+		allZones[migRef.Zone] = true
+	}
+	type zoneListResult struct {
+		zone   string
+		migs   []*gce.InstanceGroupManager
+		err    error
+		listed bool
+	}
+	var zoneResults []zoneListResult
 	failedZones := map[string]error{}
 	for zone := range allZones {
 		if err := c.cache.GetMigListingError(zone); err != nil {
 			failedZones[zone] = err
 			continue
 		}
-		zones = append(zones, zone)
+		zoneResults = append(zoneResults, zoneListResult{zone: zone})
 	}
 
-	migs := make([][]*gce.InstanceGroupManager, len(zones))
-	listErrors := make([]error, len(zones))
-	workqueue.ParallelizeUntil(ctx, len(zones), len(zones), func(piece int) {
-		migs[piece], listErrors[piece] = c.gceClient.FetchAllMigs(zones[piece])
+	workqueue.ParallelizeUntil(ctx, len(zoneResults), len(zoneResults), func(piece int) {
+		zoneResults[piece].migs, zoneResults[piece].err = c.gceClient.FetchAllMigs(zoneResults[piece].zone)
+		zoneResults[piece].listed = true
 	})
 
-	for idx, err := range listErrors {
-		if err != nil {
-			logger.Error(err, "Error listing migs from zone", "zone", zones[idx])
-			failedZones[zones[idx]] = err
-			c.cache.SetMigListingError(zones[idx], err)
+	succeededZones := make(map[string]bool, len(zoneResults))
+	for _, res := range zoneResults {
+		if !res.listed {
+			continue
+		}
+		if res.err != nil {
+			logger.Error(res.err, "Error listing migs from zone", "zone", res.zone)
+			failedZones[res.zone] = res.err
+			c.cache.SetMigListingError(res.zone, res.err)
+		} else {
+			succeededZones[res.zone] = true
 		}
 	}
 
 	if len(failedZones) > 0 && len(failedZones) == len(allZones) {
 		return fmt.Errorf("%v", failedZones)
 	}
-
-	registeredMigRefs := c.getRegisteredMigRefs()
 
 	for migRef := range registeredMigRefs {
 		err, ok := failedZones[migRef.Zone]
@@ -531,8 +633,11 @@ func (c *cachingMigInfoProvider) fillMigInfoCache(ctx context.Context) error {
 		}
 	}
 
-	for idx, zone := range zones {
-		for _, zoneMig := range migs[idx] {
+	for _, res := range zoneResults {
+		if !succeededZones[res.zone] {
+			continue
+		}
+		for _, zoneMig := range res.migs {
 			projectId := c.projectId
 			if c.multiProjectCachingEnabled {
 				var err error
@@ -541,18 +646,28 @@ func (c *cachingMigInfoProvider) fillMigInfoCache(ctx context.Context) error {
 					// At this point we assume its the default project but this could eventually lead to a cache miss
 					// if the project information is incorrect.
 					projectId = c.projectId
+					// Disable stale-basename eviction for this zone below so a mis-attributed
+					// project ID cannot falsely evict a live cross-project MIG.
+					delete(succeededZones, res.zone)
 					logger.Error(err, "Unable to extract projectID from MIG self link", "selfLink", zoneMig.SelfLink)
 				}
 			}
 			zoneMigRef := GceRef{
 				projectId,
-				zone,
+				res.zone,
 				zoneMig.Name,
 			}
 
 			if registeredMigRefs[zoneMigRef] {
+				delete(registeredMigRefs, zoneMigRef)
 				c.setMigInfoCache(ctx, zoneMigRef, zoneMig)
 			}
+		}
+	}
+
+	for migRef := range registeredMigRefs {
+		if succeededZones[migRef.Zone] && (c.multiProjectCachingEnabled || migRef.Project == c.projectId) {
+			c.cache.evictMigBasename(migRef)
 		}
 	}
 
@@ -565,21 +680,41 @@ func (c *cachingMigInfoProvider) RefreshMigInfo(ctx context.Context, migRef GceR
 }
 
 func (c *cachingMigInfoProvider) fillSingleMigInfo(ctx context.Context, migRef GceRef) error {
-	// If listing MIGs in this zone was rate limited in this loop (e.g. read
-	// quota exhausted), fetching the MIG individually would most likely fail
-	// the same way and only consume more quota. Handle the cached error as if
-	// the fetch had failed with it instead of sending the request.
-	if err := c.cache.GetMigListingError(migRef.Zone); isRateLimitError(err) {
-		c.migLister.HandleMigIssue(migRef, err)
-		return err
+	// If listing or fetching MIGs in this zone was rate limited in this loop
+	// (e.g. read quota exhausted), fetching the MIG individually would most
+	// likely fail the same way and only consume more quota. Handle the cached
+	// error as if the fetch had failed with it instead of sending the request.
+	useZoneListingError := !c.multiProjectCachingEnabled || migRef.Project == c.projectId
+	if useZoneListingError {
+		if err := c.cache.GetMigListingError(migRef.Zone); isRateLimitError(err) {
+			c.migLister.HandleMigIssue(migRef, err)
+			return err
+		}
 	}
 	igm, err := c.gceClient.FetchMig(ctx, migRef)
 	if err != nil {
+		if isNotFoundError(err) {
+			c.cache.evictMigBasename(migRef)
+		} else if isRateLimitError(err) && useZoneListingError {
+			c.cache.SetMigListingError(migRef.Zone, err)
+		}
 		c.migLister.HandleMigIssue(migRef, err)
 		return err
 	}
 	c.setMigInfoCache(ctx, migRef, igm)
 	return nil
+}
+
+func isNotFoundError(err error) bool {
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && gErr.Code == http.StatusNotFound {
+		return true
+	}
+	var caErr caerrors.AutoscalerError
+	if errors.As(err, &caErr) {
+		return caErr.Type() == caerrors.NodeGroupDoesNotExistError
+	}
+	return false
 }
 
 // isRateLimitError returns true if err is a GCE API rate limiting error, such
