@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -423,4 +424,108 @@ func TestControllerFetcher(t *testing.T) {
 			}
 		})
 	}
+}
+
+// scaleReactorWithErrors answers /scale lookups for iCanNotScale with err while it is set,
+// and with NotFound (the normal answer for a resource without a scale subresource) otherwise.
+type scaleReactorWithErrors struct {
+	err   error
+	calls atomic.Int32
+}
+
+// fetcherWithCustomOwner returns a fetcher where ReplicaSet test-rs is owned by Deployment
+// test-deployment, which is owned (as controller) by a custom resource with no scale subresource.
+func fetcherWithCustomOwner(t *testing.T, reactor *scaleReactorWithErrors) *controllerFetcher {
+	f := simpleControllerFetcher()
+	scaleNamespacer := &scalefake.FakeScaleClient{}
+	scaleNamespacer.AddReactor("get", "iCanNotScale", func(action core.Action) (bool, runtime.Object, error) {
+		reactor.calls.Add(1)
+		if reactor.err != nil {
+			return true, nil, reactor.err
+		}
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{}, "Foo")
+	})
+	f.scaleNamespacer = scaleNamespacer
+	addController(t, f, &appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{Kind: "ReplicaSet"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: testReplicaSet, Namespace: testNamespace,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Controller: &trueVar, Kind: "Deployment", Name: testDeployment}},
+		},
+	})
+	addController(t, f, &appsv1.Deployment{
+		TypeMeta: metav1.TypeMeta{Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: testDeployment, Namespace: testNamespace,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "Foo/Foo", Controller: &trueVar, Kind: "NotScalingResource", Name: "iCanNotScale"}},
+		},
+	})
+	return f
+}
+
+var (
+	replicaSetKey = &ControllerKeyWithAPIVersion{ApiVersion: "apps/v1", ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ReplicaSet", Name: testReplicaSet}}
+	deploymentKey = &ControllerKeyWithAPIVersion{ApiVersion: "apps/v1", ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Deployment", Name: testDeployment}}
+)
+
+func TestControllerFetcherDoesNotCacheTransientScaleErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "client-side throttling canceled with the admission request", err: fmt.Errorf("client rate limiter Wait returned an error: %w", context.Canceled)},
+		{name: "forbidden", err: apierrors.NewForbidden(schema.GroupResource{Group: "Foo", Resource: "iCanNotScale"}, "iCanNotScale", errors.New("rbac"))},
+		{name: "internal server error", err: apierrors.NewInternalError(errors.New("boom"))},
+		{name: "too many requests", err: apierrors.NewTooManyRequests("slow down", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reactor := &scaleReactorWithErrors{err: tc.err}
+			f := fetcherWithCustomOwner(t, reactor)
+
+			_, err := f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+			assert.Error(t, err)
+
+			reactor.err = nil
+			callsBefore := reactor.calls.Load()
+			owner, err := f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+			assert.NoError(t, err)
+			assert.Equal(t, deploymentKey, owner)
+			assert.Greater(t, reactor.calls.Load(), callsBefore, "the lookup should be retried, not served from cache")
+		})
+	}
+}
+
+func TestControllerFetcherCachesNotFoundScaleResult(t *testing.T) {
+	reactor := &scaleReactorWithErrors{}
+	f := fetcherWithCustomOwner(t, reactor)
+
+	owner, err := f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+	assert.NoError(t, err)
+	assert.Equal(t, deploymentKey, owner)
+
+	callsBefore := reactor.calls.Load()
+	owner, err = f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+	assert.NoError(t, err)
+	assert.Equal(t, deploymentKey, owner)
+	assert.Equal(t, callsBefore, reactor.calls.Load(), "a NotFound answer should be served from cache")
+}
+
+func TestControllerFetcherRefreshKeepsLastDefinitiveScaleResult(t *testing.T) {
+	reactor := &scaleReactorWithErrors{}
+	f := fetcherWithCustomOwner(t, reactor)
+	f.scaleSubresourceCacheStorage = newControllerCacheStorage(10*time.Millisecond, time.Hour, 0)
+
+	_, err := f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+	assert.NoError(t, err)
+
+	reactor.err = apierrors.NewInternalError(errors.New("boom"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.Start(ctx, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	owner, err := f.FindTopMostWellKnownOrScalable(context.Background(), replicaSetKey)
+	assert.NoError(t, err)
+	assert.Equal(t, deploymentKey, owner)
 }
