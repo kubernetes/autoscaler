@@ -158,7 +158,9 @@ func resourceAmountFromFloat(amount float64) ResourceAmount {
 		return MaxResourceAmount
 	}
 
-	if amount < 0 {
+	// NaN compares false with everything and its conversion to an integer
+	// depends on the platform.
+	if amount < 0 || math.IsNaN(amount) {
 		amount = 0
 	}
 

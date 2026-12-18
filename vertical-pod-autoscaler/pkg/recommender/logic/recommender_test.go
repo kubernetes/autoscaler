@@ -18,6 +18,7 @@ package logic
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -48,6 +49,31 @@ func TestMinResourcesApplied(t *testing.T) {
 	recommendedResources := recommender.GetRecommendedPodResources(containerNameToAggregateStateMap)
 	assert.Equal(t, model.CPUAmountFromCores(minCPUMillicores/1000), recommendedResources["container-1"].Target[model.ResourceCPU])
 	assert.Equal(t, model.MemoryAmountFromBytes(minMemoryMb*1024*1024), recommendedResources["container-1"].Target[model.ResourceMemory])
+}
+
+// Verifies that a container without any usage sample gets an unbounded upper
+// bound ("No history: *INF"), not an upper bound equal to the minimum.
+func TestUpperBoundWithoutSamples(t *testing.T) {
+	recommender := CreatePodResourceRecommender(RecommendationConfig{
+		SafetyMarginFraction:       0.15,
+		PodMinCPUMillicores:        25,
+		PodMinMemoryMb:             250,
+		TargetCPUPercentile:        0.9,
+		LowerBoundCPUPercentile:    0.5,
+		UpperBoundCPUPercentile:    0.95,
+		ConfidenceIntervalCPU:      24 * time.Hour,
+		TargetMemoryPercentile:     0.9,
+		LowerBoundMemoryPercentile: 0.5,
+		UpperBoundMemoryPercentile: 0.95,
+		ConfidenceIntervalMemory:   24 * time.Hour,
+	})
+	containerNameToAggregateStateMap := model.ContainerNameToAggregateStateMap{
+		"container-1": model.NewAggregateContainerState(),
+	}
+
+	recommendedResources := recommender.GetRecommendedPodResources(containerNameToAggregateStateMap)
+	assert.Equal(t, model.MaxResourceAmount, recommendedResources["container-1"].UpperBound[model.ResourceCPU])
+	assert.Equal(t, model.MaxResourceAmount, recommendedResources["container-1"].UpperBound[model.ResourceMemory])
 }
 
 func TestMinResourcesSplitAcrossContainers(t *testing.T) {
