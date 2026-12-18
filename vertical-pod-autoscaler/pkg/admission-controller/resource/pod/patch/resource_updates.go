@@ -29,6 +29,7 @@ import (
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/annotations"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/limitrange"
 	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
@@ -41,14 +42,19 @@ const (
 
 type resourcesUpdatesPatchCalculator struct {
 	recommendationProvider recommendation.Provider
+	limitRangeCalculator   limitrange.LimitRangeCalculator
 	maxAllowedCPUBoost     resource.Quantity
 }
 
 // NewResourceUpdatesCalculator returns a calculator for
 // resource update patches.
-func NewResourceUpdatesCalculator(recommendationProvider recommendation.Provider, maxAllowedCPUBoost resource.QuantityValue) Calculator {
+func NewResourceUpdatesCalculator(recommendationProvider recommendation.Provider, limitRangeCalculator limitrange.LimitRangeCalculator, maxAllowedCPUBoost resource.QuantityValue) Calculator {
+	if limitRangeCalculator == nil {
+		limitRangeCalculator = limitrange.NewNoopLimitsCalculator()
+	}
 	return &resourcesUpdatesPatchCalculator{
 		recommendationProvider: recommendationProvider,
+		limitRangeCalculator:   limitRangeCalculator,
 		maxAllowedCPUBoost:     maxAllowedCPUBoost.Quantity,
 	}
 }
@@ -82,6 +88,13 @@ func (c *resourcesUpdatesPatchCalculator) CalculatePatches(pod *corev1.Pod, vpa 
 
 	updatesAnnotation := []string{}
 	cpuStartupBoostEnabled := features.Enabled(features.CPUStartupBoost)
+	var containerLimitRange *corev1.LimitRangeItem
+	if cpuStartupBoostEnabled {
+		containerLimitRange, err = c.limitRangeCalculator.GetContainerLimitRangeItem(pod.Namespace)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get container LimitRange for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		}
+	}
 	for i := range containersResources {
 		// Apply startup boost if configured
 		if cpuStartupBoostEnabled {
@@ -90,7 +103,7 @@ func (c *resourcesUpdatesPatchCalculator) CalculatePatches(pod *corev1.Pod, vpa 
 			if policy != nil && policy.Mode != nil && *policy.Mode == vpa_types.ContainerScalingModeOff {
 				continue
 			}
-			boostPatches, err := c.applyCPUStartupBoost(&pod.Spec.Containers[i], vpa, &containersResources[i])
+			boostPatches, err := c.applyCPUStartupBoost(&pod.Spec.Containers[i], vpa, &containersResources[i], containerLimitRange)
 			if err != nil {
 				return nil, err
 			}
@@ -146,7 +159,7 @@ func appendPatchesAndAnnotations(patches []resource_admission.PatchRecord, annot
 	return patches, annotations
 }
 
-func (c *resourcesUpdatesPatchCalculator) applyCPUStartupBoost(container *corev1.Container, vpa *vpa_types.VerticalPodAutoscaler, containerResources *vpa_api_util.ContainerResources) ([]resource_admission.PatchRecord, error) {
+func (c *resourcesUpdatesPatchCalculator) applyCPUStartupBoost(container *corev1.Container, vpa *vpa_types.VerticalPodAutoscaler, containerResources *vpa_api_util.ContainerResources, containerLimitRange *corev1.LimitRangeItem) ([]resource_admission.PatchRecord, error) {
 	var patches []resource_admission.PatchRecord
 
 	startupBoostPolicy := getContainerStartupBoostPolicy(container, vpa)
@@ -160,7 +173,7 @@ func (c *resourcesUpdatesPatchCalculator) applyCPUStartupBoost(container *corev1
 		return nil, nil
 	}
 
-	err := c.applyControlledCPUResources(container, vpa, containerResources, startupBoostPolicy)
+	err := c.applyControlledCPUResources(container, vpa, containerResources, startupBoostPolicy, containerLimitRange)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +266,34 @@ func capStartupBoostToContainerLimit(recommendation corev1.ResourceList, contain
 	}
 }
 
-func (c *resourcesUpdatesPatchCalculator) applyControlledCPUResources(container *corev1.Container, vpa *vpa_types.VerticalPodAutoscaler, containerResources *vpa_api_util.ContainerResources, startupBoostPolicy *vpa_types.StartupBoost) error {
+// capStartupBoostToLimitRangeMax makes sure the boosted CPU request and limit do not exceed the CPU maximum
+// of the container LimitRange, as the API server would reject the pod otherwise.
+// When the limit has to be lowered, the request is lowered as well to preserve the original request to limit ratio.
+func capStartupBoostToLimitRangeMax(requests, limits, originalRequests, originalLimits corev1.ResourceList, limitRange *corev1.LimitRangeItem) {
+	if limitRange == nil {
+		return
+	}
+	maxCPU, found := limitRange.Max[corev1.ResourceCPU]
+	if !found || maxCPU.IsZero() {
+		return
+	}
+
+	if boostedLimit, found := limits[corev1.ResourceCPU]; found && boostedLimit.Cmp(maxCPU) > 0 {
+		limits[corev1.ResourceCPU] = maxCPU
+		if boostedRequest, found := requests[corev1.ResourceCPU]; found {
+			maxRequest := vpa_api_util.GetBoundaryRequest(corev1.ResourceCPU, originalRequests.Cpu(), originalLimits.Cpu(), &maxCPU, nil)
+			if maxRequest != nil && !maxRequest.IsZero() && boostedRequest.Cmp(*maxRequest) > 0 {
+				requests[corev1.ResourceCPU] = *maxRequest
+			}
+		}
+	}
+
+	if boostedRequest, found := requests[corev1.ResourceCPU]; found && boostedRequest.Cmp(maxCPU) > 0 {
+		requests[corev1.ResourceCPU] = maxCPU
+	}
+}
+
+func (c *resourcesUpdatesPatchCalculator) applyControlledCPUResources(container *corev1.Container, vpa *vpa_types.VerticalPodAutoscaler, containerResources *vpa_api_util.ContainerResources, startupBoostPolicy *vpa_types.StartupBoost, containerLimitRange *corev1.LimitRangeItem) error {
 	controlledValues := vpa_api_util.GetContainerControlledValues(container.Name, vpa.Spec.ResourcePolicy)
 
 	recommendedRequest := containerResources.Requests[corev1.ResourceCPU]
@@ -287,5 +327,7 @@ func (c *resourcesUpdatesPatchCalculator) applyControlledCPUResources(container 
 	default:
 		// Do nothing
 	}
+
+	capStartupBoostToLimitRangeMax(containerResources.Requests, containerResources.Limits, container.Resources.Requests, container.Resources.Limits, containerLimitRange)
 	return nil
 }
