@@ -34,6 +34,8 @@ import (
 	core "k8s.io/client-go/testing"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
+	"k8s.io/utils/clock"
+	baseclocktest "k8s.io/utils/clock/testing"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	fakeautoscalingv1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/typed/autoscaling.k8s.io/v1/fake"
@@ -701,6 +703,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	clusterState := NewFakeClusterState(nil, pods)
 
 	feeder := clusterStateFeeder{
+		clock:          clock.RealClock{},
 		memorySaveMode: false,
 		clusterState:   clusterState,
 		metricsClient:  fakeMetricsClient{snapshots: containerMetricsSnapshots},
@@ -727,6 +730,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics(t *testing.T) {
 	clusterState = NewFakeClusterState(nil, pods)
 
 	feeder = clusterStateFeeder{
+		clock:          clock.RealClock{},
 		memorySaveMode: true,
 		clusterState:   clusterState,
 		metricsClient:  fakeMetricsClient{snapshots: containerMetricsSnapshots},
@@ -760,6 +764,7 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_OOMEventsWithDeletedPods(t *test
 	oomChan := make(chan oom.OomInfo, 10)
 
 	feeder := clusterStateFeeder{
+		clock:          clock.RealClock{},
 		specClient:     client,
 		memorySaveMode: false,
 		clusterState:   clusterState,
@@ -827,6 +832,156 @@ func TestClusterStateFeeder_LoadRealTimeMetrics_OOMEventsWithDeletedPods(t *test
 	feeder.DeleteRemovedPods()
 	assert.Len(t, feeder.clusterState.Pods(), 1)
 	assert.NotContains(t, feeder.clusterState.Pods(), pod2ID)
+}
+
+func newContainerMetricsSnapshotAt(id model.ContainerID, snapshotTime time.Time, cpuUsage int64, memUsage int64) *metrics.ContainerMetricsSnapshot {
+	return &metrics.ContainerMetricsSnapshot{
+		ID:             id,
+		SnapshotTime:   snapshotTime,
+		SnapshotWindow: time.Minute,
+		Usage: model.Resources{
+			model.ResourceCPU:    model.ResourceAmount(cpuUsage),
+			model.ResourceMemory: model.ResourceAmount(memUsage),
+		},
+	}
+}
+
+func newFeederWithOneContainer(containerID model.ContainerID, oomChan <-chan oom.OomInfo, clock clock.PassiveClock) *clusterStateFeeder {
+	containerSpecs := []spec.BasicContainerSpec{
+		newTestContainerSpec(containerID.PodID, containerID.ContainerName, 500, 512*1024*1024),
+	}
+	feeder := &clusterStateFeeder{
+		specClient:     &testSpecClient{pods: []*spec.BasicPodSpec{newTestPodSpec(containerID.PodID, containerSpecs, nil)}},
+		memorySaveMode: false,
+		clusterState:   model.NewClusterState(testGcPeriod),
+		oomChan:        oomChan,
+		metricsClient:  fakeMetricsClient{snapshots: nil},
+		clock:          clock,
+	}
+	feeder.LoadPods()
+	return feeder
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SampleTimeAhead(t *testing.T) {
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	oomMemory := model.ResourceAmount(1024 * 1024 * 1024)
+
+	// The offsets are written out rather than derived from maxSampleTimeAhead, so a change to
+	// the cutoff fails here.
+	for _, tc := range []struct {
+		name          string
+		ahead         time.Duration
+		expectInRange bool
+	}{
+		{name: "an hour ago", ahead: -time.Hour, expectInRange: true},
+		{name: "now", ahead: 0, expectInRange: true},
+		{name: "a minute ahead", ahead: time.Minute, expectInRange: true},
+		{name: "a nanosecond below five minutes ahead", ahead: 5*time.Minute - time.Nanosecond, expectInRange: true},
+		{name: "exactly five minutes ahead", ahead: 5 * time.Minute, expectInRange: true},
+		{name: "a nanosecond above five minutes ahead", ahead: 5*time.Minute + time.Nanosecond, expectInRange: false},
+		{name: "an hour ahead", ahead: time.Hour, expectInRange: false},
+		{name: "30 days ahead", ahead: 30 * 24 * time.Hour, expectInRange: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("usage snapshot is recorded at its own time when in range and at now when not", func(t *testing.T) {
+				_, tctx := ktesting.NewTestContext(t)
+				feeder := newFeederWithOneContainer(containerID, nil, baseclocktest.NewFakePassiveClock(now))
+				snapshotTime := now.Add(tc.ahead)
+				feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+					newContainerMetricsSnapshotAt(containerID, snapshotTime, 100, 1024),
+				}}
+
+				feeder.LoadRealTimeMetrics(tctx)
+
+				containerState := feeder.clusterState.GetContainer(containerID)
+				assert.NotNil(t, containerState)
+				recordedAt := snapshotTime
+				if !tc.expectInRange {
+					recordedAt = now
+				}
+				assert.True(t, containerState.LastCPUSampleStart.Equal(recordedAt), "the CPU sample should be recorded at %v, last CPU sample start is %v", recordedAt, containerState.LastCPUSampleStart)
+				assert.Equal(t, model.ResourceAmount(1024), containerState.GetMaxMemoryPeak(), "the memory sample should be loaded")
+				assert.True(t, containerState.WindowEnd.Equal(recordedAt.Add(containerState.GetMemoryAggregationIntervalDuration())), "the memory sample should be recorded at %v, window end is %v", recordedAt, containerState.WindowEnd)
+			})
+
+			t.Run("OOM is recorded at its own time when in range and at now when not", func(t *testing.T) {
+				_, tctx := ktesting.NewTestContext(t)
+				oomChan := make(chan oom.OomInfo, 1)
+				feeder := newFeederWithOneContainer(containerID, oomChan, baseclocktest.NewFakePassiveClock(now))
+				oomChan <- oom.OomInfo{
+					Timestamp:   now.Add(tc.ahead),
+					Memory:      oomMemory,
+					ContainerID: containerID,
+				}
+
+				feeder.LoadRealTimeMetrics(tctx)
+
+				containerState := feeder.clusterState.GetContainer(containerID)
+				assert.NotNil(t, containerState)
+				assert.Greater(t, int64(containerState.GetMaxMemoryPeak()), int64(oomMemory), "the OOM should be recorded")
+				// The first memory sample of a container ends its aggregation window one interval after
+				// its own timestamp, so WindowEnd shows the time the OOM was recorded at.
+				recordedAt := now.Add(tc.ahead)
+				if !tc.expectInRange {
+					recordedAt = now
+				}
+				assert.True(t, containerState.WindowEnd.Equal(recordedAt.Add(containerState.GetMemoryAggregationIntervalDuration())), "the OOM should be recorded at %v, window end is %v", recordedAt, containerState.WindowEnd)
+			})
+		})
+	}
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SamplesAfterOneFromTheFuture(t *testing.T) {
+	_, tctx := ktesting.NewTestContext(t)
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	feeder := newFeederWithOneContainer(containerID, nil, baseclocktest.NewFakePassiveClock(now))
+
+	// One snapshot whose timestamp is 30 days ahead, as a node with a wrong clock reports it.
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, now.Add(30*24*time.Hour), 100, 1024),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	// The snapshots that follow have the right time and must still be loaded.
+	nextSnapshotTime := now.Add(time.Minute)
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, nextSnapshotTime, 200, 2048),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	containerState := feeder.clusterState.GetContainer(containerID)
+	assert.NotNil(t, containerState)
+	assert.True(t, containerState.LastCPUSampleStart.Equal(nextSnapshotTime), "the CPU sample with the right time should be loaded, last CPU sample start is %v", containerState.LastCPUSampleStart)
+	assert.Equal(t, model.ResourceAmount(2048), containerState.GetMaxMemoryPeak(), "the memory sample with the right time should be loaded")
+}
+
+func TestClusterStateFeeder_LoadRealTimeMetrics_SamplesAfterOOMFromTheFuture(t *testing.T) {
+	_, tctx := ktesting.NewTestContext(t)
+	containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "Pod1"}, ContainerName: "containerA"}
+	oomChan := make(chan oom.OomInfo, 1)
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	feeder := newFeederWithOneContainer(containerID, oomChan, baseclocktest.NewFakePassiveClock(now))
+
+	// One OOM whose timestamp is 30 days ahead: it is recorded at the current time.
+	oomChan <- oom.OomInfo{
+		Timestamp:   now.Add(30 * 24 * time.Hour),
+		Memory:      model.ResourceAmount(1024 * 1024 * 1024),
+		ContainerID: containerID,
+	}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	// A memory sample that follows with the right time must still be loaded. It is larger than
+	// the OOM's bump, so the peak shows whether it was taken.
+	feeder.metricsClient = fakeMetricsClient{snapshots: []*metrics.ContainerMetricsSnapshot{
+		newContainerMetricsSnapshotAt(containerID, now.Add(time.Minute), 200, 4*1024*1024*1024),
+	}}
+	feeder.LoadRealTimeMetrics(tctx)
+
+	containerState := feeder.clusterState.GetContainer(containerID)
+	assert.NotNil(t, containerState)
+	assert.Equal(t, model.ResourceAmount(4*1024*1024*1024), containerState.GetMaxMemoryPeak(), "the memory sample with the right time should be loaded")
 }
 
 type fakeHistoryProvider struct {
