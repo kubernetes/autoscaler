@@ -633,7 +633,7 @@ const fifteenSecondDuration = time.Second * 15
 type testMachineController struct {
 	*machineController
 
-	stopCh              chan struct{}
+	stop                context.CancelFunc
 	testingTb           testing.TB
 	dynamicClientset    *fakedynamic.FakeDynamicClient
 	managementClientset *fakekube.Clientset
@@ -642,6 +642,35 @@ type testMachineController struct {
 
 // NewTestMachineController returns a new machineController wrapped by a test harness and associated with a testing interface.
 func NewTestMachineController(t testing.TB) *testMachineController {
+	t.Helper()
+
+	clients, dynamicClientset := newTestProviderClients(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	controller, err := newMachineController(ctx, clients.management, clients.managementClientset, clients.workload, clients.discovery, clients.scale, cloudprovider.NodeGroupDiscoveryOptions{})
+	if err != nil {
+		cancel()
+		t.Fatal("failed to create test controller")
+	}
+
+	if err := controller.run(); err != nil {
+		cancel()
+		t.Fatalf("failed to run controller: %v", err)
+	}
+
+	return &testMachineController{
+		machineController:   controller,
+		stop:                cancel,
+		testingTb:           t,
+		dynamicClientset:    dynamicClientset,
+		managementClientset: clients.managementClientset.(*fakekube.Clientset),
+		discoveryClient:     clients.discovery.(*fakediscovery.FakeDiscovery),
+	}
+}
+
+// newTestProviderClients returns fake management, workload, discovery and scale clients
+// along with the underlying fake dynamic client.
+func newTestProviderClients(t testing.TB) (providerClients, *fakedynamic.FakeDynamicClient) {
 	t.Helper()
 
 	kubeclientSet := fakekube.NewSimpleClientset()
@@ -847,28 +876,17 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 	}
 	scaleClient.AddReactor("*", "*", scaleReactor)
 
-	stopCh := make(chan struct{})
-	controller, err := newMachineController(dynamicClientset, managementClientset, kubeclientSet, discoveryClient, scaleClient, cloudprovider.NodeGroupDiscoveryOptions{}, stopCh)
-	if err != nil {
-		t.Fatal("failed to create test controller")
-	}
-
-	if err := controller.run(); err != nil {
-		t.Fatalf("failed to run controller: %v", err)
-	}
-
-	return &testMachineController{
-		machineController:   controller,
-		stopCh:              stopCh,
-		testingTb:           t,
-		dynamicClientset:    dynamicClientset,
+	return providerClients{
+		management:          dynamicClientset,
 		managementClientset: managementClientset,
-		discoveryClient:     discoveryClient,
-	}
+		workload:            kubeclientSet,
+		discovery:           discoveryClient,
+		scale:               scaleClient,
+	}, dynamicClientset
 }
 
 func (c *testMachineController) Stop() {
-	close(c.stopCh)
+	c.stop()
 }
 
 func (c *testMachineController) AddTestConfigs(testConfigs ...*TestConfig) error {
