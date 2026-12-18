@@ -24,6 +24,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	lifecyclev1alpha1 "k8s.io/api/lifecycle/v1alpha1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kube_client "k8s.io/client-go/kubernetes"
@@ -109,7 +111,10 @@ func (e *PodsEvictionRestrictionImpl) Evict(podToEvict *corev1.Pod, vpa *vpa_typ
 			}
 			return nil
 		}
-		klog.V(2).InfoS("Failed to create EvictionRequest, falling back to imperative eviction", "pod", klog.KObj(podToEvict), "error", reqErr)
+		if !apierrors.IsNotFound(reqErr) && !apimeta.IsNoMatchError(reqErr) {
+			return reqErr
+		}
+		klog.V(2).InfoS("EvictionRequest API unavailable, falling back to imperative eviction", "pod", klog.KObj(podToEvict), "error", reqErr)
 	}
 
 	eviction := &policyv1.Eviction{
@@ -152,7 +157,9 @@ func (e *PodsEvictionRestrictionImpl) evictViaEvictionRequest(podToEvict *corev1
 			Namespace:    podToEvict.Namespace,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "vpa-updater",
-				"vpa.autoscaling.k8s.io/name":  vpa.Name,
+			},
+			Annotations: map[string]string{
+				"vpa.autoscaling.k8s.io/name": vpa.Name,
 			},
 		},
 		Spec: lifecyclev1alpha1.EvictionRequestSpec{

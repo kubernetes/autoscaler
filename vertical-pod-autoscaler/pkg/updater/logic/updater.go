@@ -266,6 +266,19 @@ func (u *updater) RunOnce(ctx context.Context) {
 		if u.evictionAdmission != nil {
 			u.evictionAdmission.CleanUp()
 		}
+		if u.useEvictionRequest {
+			if podsList, listErr := u.podLister.List(labels.Everything()); listErr == nil {
+				allLivePods := filterDeletedPods(podsList)
+				livePodUIDs := set.New[types.UID]()
+				for _, pod := range allLivePods {
+					livePodUIDs.Insert(pod.UID)
+				}
+				activeEvictionRequests := u.reconcileEvictionRequests(ctx, allLivePods, livePodUIDs)
+				if u.restrictionFactory != nil {
+					u.restrictionFactory.SetOutstandingEvictionRequests(activeEvictionRequests)
+				}
+			}
+		}
 		return
 	}
 
@@ -293,6 +306,11 @@ func (u *updater) RunOnce(ctx context.Context) {
 	}
 	timer.ObserveStep("FilterPods")
 
+	if u.evictionAdmission != nil {
+		u.evictionAdmission.LoopInit(allLivePods, controlledPods)
+	}
+	timer.ObserveStep("AdmissionInit")
+
 	if u.useEvictionRequest {
 		activeEvictionRequests := u.reconcileEvictionRequests(ctx, allLivePods, livePodUIDs)
 		if u.restrictionFactory != nil {
@@ -300,11 +318,6 @@ func (u *updater) RunOnce(ctx context.Context) {
 		}
 		timer.ObserveStep("ReconcileEvictionRequests")
 	}
-
-	if u.evictionAdmission != nil {
-		u.evictionAdmission.LoopInit(allLivePods, controlledPods)
-	}
-	timer.ObserveStep("AdmissionInit")
 
 	// wrappers for metrics which are computed every loop run
 	controlledPodsCounter := metrics_updater.NewControlledPodsCounter()
@@ -540,7 +553,7 @@ func (u *updater) reconcileEvictionRequests(ctx context.Context, allLivePods []*
 		if requester == "" {
 			requester = "vpa.autoscaling.k8s.io/updater"
 		}
-		if req.Spec.Requester != requester && req.Labels["app.kubernetes.io/managed-by"] != "vpa-updater" {
+		if req.Spec.Requester != requester || req.Labels["app.kubernetes.io/managed-by"] != "vpa-updater" {
 			continue
 		}
 		if req.Spec.Target.Pod == nil {
@@ -576,14 +589,19 @@ func (u *updater) reconcileEvictionRequests(ctx context.Context, allLivePods []*
 
 		// If already withdrawn, wait for controller to finalize / clean up
 		if req.Spec.Intent == lifecyclev1alpha1.EvictionRequestIntentWithdrawn {
+			activePodUIDs.Insert(targetPodUID)
 			continue
 		}
 
 		// Check timeout
 		if u.evictionRequestTimeout > 0 && time.Since(req.CreationTimestamp.Time) > u.evictionRequestTimeout {
 			klog.V(2).InfoS("EvictionRequest timed out, withdrawing", "request", req.Name, "pod", req.Spec.Target.Pod.Name)
-			_ = u.withdrawEvictionRequest(ctx, &req)
-			metrics_updater.RecordWithdrawnEvictionRequest("timeout")
+			if err := u.withdrawEvictionRequest(ctx, &req); err != nil {
+				klog.V(2).ErrorS(err, "Failed to withdraw timed-out EvictionRequest", "request", req.Name)
+			} else {
+				metrics_updater.RecordWithdrawnEvictionRequest("timeout")
+			}
+			activePodUIDs.Insert(targetPodUID)
 			continue
 		}
 
@@ -593,21 +611,33 @@ func (u *updater) reconcileEvictionRequests(ctx context.Context, allLivePods []*
 			controllingVPA := u.controllingVPAForPod(ctx, pod, u.vpasByTarget)
 			if controllingVPA == nil {
 				klog.V(2).InfoS("Withdrawing EvictionRequest because VPA no longer controls pod", "request", req.Name, "pod", pod.Name)
-				_ = u.withdrawEvictionRequest(ctx, &req)
-				metrics_updater.RecordWithdrawnEvictionRequest("vpa_not_found")
+				if err := u.withdrawEvictionRequest(ctx, &req); err != nil {
+					klog.V(2).ErrorS(err, "Failed to withdraw EvictionRequest", "request", req.Name)
+				} else {
+					metrics_updater.RecordWithdrawnEvictionRequest("vpa_not_found")
+				}
+				activePodUIDs.Insert(targetPodUID)
 				continue
 			}
 			updateMode := vpa_api_util.GetUpdateMode(controllingVPA)
 			if updateMode == vpa_types.UpdateModeOff || updateMode == vpa_types.UpdateModeInitial {
 				klog.V(2).InfoS("Withdrawing EvictionRequest because VPA update mode changed", "request", req.Name, "pod", pod.Name, "updateMode", updateMode)
-				_ = u.withdrawEvictionRequest(ctx, &req)
-				metrics_updater.RecordWithdrawnEvictionRequest("update_mode_disabled")
+				if err := u.withdrawEvictionRequest(ctx, &req); err != nil {
+					klog.V(2).ErrorS(err, "Failed to withdraw EvictionRequest", "request", req.Name)
+				} else {
+					metrics_updater.RecordWithdrawnEvictionRequest("update_mode_disabled")
+				}
+				activePodUIDs.Insert(targetPodUID)
 				continue
 			}
 			if !u.podNeedsUpdate(pod, controllingVPA) {
 				klog.V(2).InfoS("Withdrawing EvictionRequest because pod is now within recommendation bounds", "request", req.Name, "pod", pod.Name)
-				_ = u.withdrawEvictionRequest(ctx, &req)
-				metrics_updater.RecordWithdrawnEvictionRequest("in_recommendation_bounds")
+				if err := u.withdrawEvictionRequest(ctx, &req); err != nil {
+					klog.V(2).ErrorS(err, "Failed to withdraw EvictionRequest", "request", req.Name)
+				} else {
+					metrics_updater.RecordWithdrawnEvictionRequest("in_recommendation_bounds")
+				}
+				activePodUIDs.Insert(targetPodUID)
 				continue
 			}
 		}

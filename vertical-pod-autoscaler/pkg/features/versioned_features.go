@@ -31,7 +31,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 		{Version: version.MustParse("1.6"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	EvictionRequest: {
-		{Version: version.MustParse("1.8"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.9"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	InPlace: {
 		{Version: version.MustParse("1.7"), Default: false, PreRelease: featuregate.Alpha},

@@ -1401,7 +1401,8 @@ func TestReconcileEvictionRequests_WithdrawalOnTimeout(t *testing.T) {
 	allLivePods := []*corev1.Pod{pod}
 
 	activeUIDs := u.reconcileEvictionRequests(ctx, allLivePods, livePodUIDs)
-	assert.Equal(t, 0, activeUIDs.Len())
+	assert.Equal(t, 1, activeUIDs.Len())
+	assert.True(t, activeUIDs.Has(podUID))
 
 	// Verify request was updated to Withdrawn
 	updated, err := fakeClient.LifecycleV1alpha1().EvictionRequests("default").Get(ctx, "test-req-timeout", metav1.GetOptions{})
