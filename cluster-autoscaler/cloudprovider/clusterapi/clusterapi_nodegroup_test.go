@@ -49,6 +49,67 @@ const (
 	testNamespace = "test-namespace"
 )
 
+func TestNodeGroupChecksScalingBoundsBeforeInfrastructure(t *testing.T) {
+	testCases := []struct {
+		name        string
+		annotations map[string]string
+		nodeCount   int
+		wantGroup   bool
+	}{
+		{name: "missing bounds"},
+		{name: "zero bounds", annotations: map[string]string{nodeGroupMinSizeAnnotationKey: "0", nodeGroupMaxSizeAnnotationKey: "0"}},
+		{name: "missing bounds with nodes", nodeCount: 1},
+		{name: "zero bounds with nodes", annotations: map[string]string{nodeGroupMinSizeAnnotationKey: "0", nodeGroupMaxSizeAnnotationKey: "0"}, nodeCount: 1},
+		{name: "scale from zero", annotations: map[string]string{nodeGroupMinSizeAnnotationKey: "0", nodeGroupMaxSizeAnnotationKey: "3"}, wantGroup: true},
+		{name: "fixed positive size", annotations: map[string]string{nodeGroupMinSizeAnnotationKey: "2", nodeGroupMaxSizeAnnotationKey: "2"}, wantGroup: true},
+	}
+
+	for _, kind := range []string{machineDeploymentKind, machineSetKind} {
+		for _, tc := range testCases {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				builder := NewTestConfigBuilder()
+				if kind == machineDeploymentKind {
+					builder = builder.ForMachineDeployment()
+				} else {
+					builder = builder.ForMachineSet()
+				}
+				cfg := builder.WithNodeCount(tc.nodeCount).
+					WithAnnotations(tc.annotations).
+					WithCapacity(map[string]string{cpuStatusKey: "2", memoryStatusKey: "4Gi"}).Build()
+				controller := NewTestMachineController(t)
+				defer controller.Stop()
+				if err := controller.AddTestConfigs(cfg); err != nil {
+					t.Fatal(err)
+				}
+				controller.dynamicClientset.ClearActions()
+
+				u := cfg.machineSet
+				if kind == machineDeploymentKind {
+					u = cfg.machineDeployment
+				}
+				ng, err := newNodeGroupFromScalableResource(controller.machineController, u)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (ng != nil) != tc.wantGroup {
+					t.Fatalf("got node group %v, want present=%v", ng, tc.wantGroup)
+				}
+
+				readInfrastructure := false
+				for _, action := range controller.dynamicClientset.Actions() {
+					if action.GetResource().Group == "infrastructure.cluster.x-k8s.io" {
+						readInfrastructure = true
+					}
+				}
+				wantInfrastructure := tc.wantGroup && tc.nodeCount == 0
+				if readInfrastructure != wantInfrastructure {
+					t.Errorf("infrastructure API access=%v, want %v", readInfrastructure, wantInfrastructure)
+				}
+			})
+		}
+	}
+}
+
 func TestNodeGroupNewNodeGroupConstructor(t *testing.T) {
 	type testCase struct {
 		description string
