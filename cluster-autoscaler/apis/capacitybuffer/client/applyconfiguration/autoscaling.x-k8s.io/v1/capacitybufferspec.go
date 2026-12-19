@@ -36,8 +36,9 @@ type CapacityBufferSpecApplyConfiguration struct {
 	// Exactly one of `podTemplateRef`, `scalableRef` should be specified.
 	PodTemplateRef *LocalObjectRefApplyConfiguration `json:"podTemplateRef,omitempty"`
 	// ScalableRef is a reference to an object of a kind that has a scale subresource
-	// and specifies its label selector field. This allows the CapacityBuffer to
-	// manage the buffer by scaling an existing scalable resource.
+	// and specifies its label selector field. The referenced object's pod template
+	// determines the buffer's pod shape, and its replica count is used when
+	// `percentage` is set; the object itself is never modified.
 	// Exactly one of `podTemplateRef`, `scalableRef` should be specified.
 	ScalableRef *ScalableRefApplyConfiguration `json:"scalableRef,omitempty"`
 	// Replicas defines the desired number of buffer chunks to provision.

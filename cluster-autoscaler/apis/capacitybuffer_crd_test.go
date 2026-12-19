@@ -18,17 +18,21 @@ package apis
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	cbv1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1"
 	cbfake "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/fake"
+	cbscheme "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/client/clientset/versioned/scheme"
+	"sigs.k8s.io/yaml"
 )
 
 func TestCapacityBufferCRDVersions(t *testing.T) {
@@ -113,10 +117,13 @@ func TestCapacityBufferCRDVersions(t *testing.T) {
 
 	// Because conversion.strategy defaults to None, v1 and v1beta1 must remain
 	// structurally identical so trivial conversion is lossless in both directions.
+	if cbCRD.Spec.Conversion != nil && cbCRD.Spec.Conversion.Strategy != apiextensionsv1.NoneConverter {
+		t.Errorf("CRD conversion strategy = %q, want %q (or nil spec.conversion)", cbCRD.Spec.Conversion.Strategy, apiextensionsv1.NoneConverter)
+	}
 	v1Schema := stripSchemaDescriptions(v1Ver.Schema.OpenAPIV3Schema)
 	v1beta1Schema := stripSchemaDescriptions(v1beta1Ver.Schema.OpenAPIV3Schema)
 	if !reflect.DeepEqual(v1Schema, v1beta1Schema) {
-		t.Errorf("v1 and v1beta1 OpenAPIV3Schema differ structurally (ignoring descriptions)")
+		t.Errorf("v1 and v1beta1 OpenAPIV3Schema differ structurally (ignoring descriptions): %s", firstSchemaYAMLDiff(v1Schema, v1beta1Schema))
 	}
 
 	condDesc := v1Ver.Schema.OpenAPIV3Schema.Properties["status"].Properties["conditions"].Description
@@ -181,6 +188,29 @@ func clearDescriptions(s *apiextensionsv1.JSONSchemaProps) {
 	}
 }
 
+func firstSchemaYAMLDiff(v1Schema, v1beta1Schema *apiextensionsv1.JSONSchemaProps) string {
+	ay, errA := yaml.Marshal(v1Schema)
+	by, errB := yaml.Marshal(v1beta1Schema)
+	if errA != nil || errB != nil {
+		return "failed to marshal for diff"
+	}
+	aLines := strings.Split(string(ay), "\n")
+	bLines := strings.Split(string(by), "\n")
+	for i := 0; i < len(aLines) || i < len(bLines); i++ {
+		var al, bl string
+		if i < len(aLines) {
+			al = aLines[i]
+		}
+		if i < len(bLines) {
+			bl = bLines[i]
+		}
+		if al != bl {
+			return fmt.Sprintf("first diff at YAML line %d:\nv1:      %s\nv1beta1: %s", i+1, al, bl)
+		}
+	}
+	return "marshaled YAML matched (likely nil vs. empty slice/map)"
+}
+
 func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := cbv1.AddToScheme(scheme); err != nil {
@@ -191,6 +221,9 @@ func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 		gvk := cbv1.SchemeGroupVersion.WithKind(kind)
 		if _, err := scheme.New(gvk); err != nil {
 			t.Errorf("scheme.New(%v) failed: %v", gvk, err)
+		}
+		if _, err := cbscheme.Scheme.New(gvk); err != nil {
+			t.Errorf("cbscheme.Scheme.New(%v) failed: %v", gvk, err)
 		}
 	}
 
@@ -255,7 +288,9 @@ func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 		t.Fatalf("Get failed: %v", err)
 	}
 	if !reflect.DeepEqual(got.Spec, orig.Spec) {
-		t.Errorf("Get Spec mismatch:\ngot:  %+v\nwant: %+v", got.Spec, orig.Spec)
+		gotYAML, _ := yaml.Marshal(got.Spec)
+		wantYAML, _ := yaml.Marshal(orig.Spec)
+		t.Errorf("Get Spec mismatch:\ngot:\n%s\nwant:\n%s", gotYAML, wantYAML)
 	}
 
 	readyReplicas := int32(2)
@@ -264,8 +299,10 @@ func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateStatus failed: %v", err)
 	}
-	if updated.Status.ReadyReplicas == nil || *updated.Status.ReadyReplicas != 2 {
-		t.Errorf("UpdateStatus ReadyReplicas = %v, want 2", updated.Status.ReadyReplicas)
+	if updated.Status.ReadyReplicas == nil {
+		t.Errorf("UpdateStatus ReadyReplicas = nil, want 2")
+	} else if *updated.Status.ReadyReplicas != 2 {
+		t.Errorf("UpdateStatus ReadyReplicas = %d, want 2", *updated.Status.ReadyReplicas)
 	}
 
 	list, err := client.List(ctx, metav1.ListOptions{})
@@ -278,5 +315,8 @@ func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 
 	if err := client.Delete(ctx, created.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("Delete failed: %v", err)
+	}
+	if _, err := client.Get(ctx, created.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Get after Delete err = %v, want NotFound", err)
 	}
 }

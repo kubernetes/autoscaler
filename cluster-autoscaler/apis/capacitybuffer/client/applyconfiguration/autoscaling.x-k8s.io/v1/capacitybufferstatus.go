@@ -34,8 +34,8 @@ type CapacityBufferStatusApplyConfiguration struct {
 	// Replicas is the final desired number of buffer chunks after processing
 	// .spec.replicas, .spec.percentage and .spec.limits.
 	Replicas *int32 `json:"replicas,omitempty"`
-	// PodTemplateGeneration is the observed generation of the PodTemplate, used
-	// to determine if the status is up-to-date with the desired `spec.podTemplateRef`.
+	// PodTemplateGeneration is the observed generation of the PodTemplate referenced
+	// by `status.podTemplateRef`, used to detect when that PodTemplate changes.
 	PodTemplateGeneration *int64 `json:"podTemplateGeneration,omitempty"`
 	// Conditions provide a standard mechanism for reporting the buffer's state,
 	// including its health and provisioning lifecycle.

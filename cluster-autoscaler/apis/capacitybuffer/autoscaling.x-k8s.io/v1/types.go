@@ -108,8 +108,9 @@ type CapacityBufferSpec struct {
 	PodTemplateRef *LocalObjectRef `json:"podTemplateRef,omitempty" protobuf:"bytes,2,opt,name=podTemplateRef"`
 
 	// ScalableRef is a reference to an object of a kind that has a scale subresource
-	// and specifies its label selector field. This allows the CapacityBuffer to
-	// manage the buffer by scaling an existing scalable resource.
+	// and specifies its label selector field. The referenced object's pod template
+	// determines the buffer's pod shape, and its replica count is used when
+	// `percentage` is set; the object itself is never modified.
 	// Exactly one of `podTemplateRef`, `scalableRef` should be specified.
 	// +optional
 	ScalableRef *ScalableRef `json:"scalableRef,omitempty" protobuf:"bytes,3,opt,name=scalableRef"`
@@ -154,8 +155,8 @@ type CapacityBufferStatus struct {
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty" protobuf:"varint,2,opt,name=replicas"`
 
-	// PodTemplateGeneration is the observed generation of the PodTemplate, used
-	// to determine if the status is up-to-date with the desired `spec.podTemplateRef`.
+	// PodTemplateGeneration is the observed generation of the PodTemplate referenced
+	// by `status.podTemplateRef`, used to detect when that PodTemplate changes.
 	// +optional
 	PodTemplateGeneration *int64 `json:"podTemplateGeneration,omitempty" protobuf:"varint,3,opt,name=podTemplateGeneration"`
 
