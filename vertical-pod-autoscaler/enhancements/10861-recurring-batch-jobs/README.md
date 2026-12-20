@@ -7,6 +7,10 @@
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
 - [Design Details](#design-details)
+  - [Pod group](#pod-group)
+  - [What works today](#what-works-today)
+  - [Remaining gaps](#remaining-gaps)
+  - [Test Plan](#test-plan)
 - [Implementation History](#implementation-history)
 - [Alternatives](#alternatives)
 <!-- /toc -->
@@ -44,11 +48,64 @@ Use the small pod-group CR suggested in [#3766](https://github.com/kubernetes/au
 
 ## Design Details
 
-To be filled in once the approach is agreed on [#10861](https://github.com/kubernetes/autoscaler/issues/10861).
+### Pod group
+
+A small namespaced CRD with no controller. It only gives a VPA a target whose `/scale` selector is a label selector:
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1alpha1
+kind: VerticalPodAutoscalerPodGroup # name TBD
+metadata:
+  name: etl-daily-executors
+  namespace: data
+spec:
+  selector: "batch.example.com/job-signature=etl-daily,spark-role=executor"
+  replicas: 0 # unused, but the scale subresource needs it
+```
+
+The CRD's scale subresource uses `labelSelectorPath: .spec.selector`, `specReplicasPath: .spec.replicas` and `statusReplicasPath: .status.replicas`. The API server serves `/scale` from these fields, so no controller is needed. `spec.replicas` defaults to 0, because `/scale` fails on GET when it is missing.
+
+A VPA targets it like any other custom resource ([FAQ](../../docs/faq.md#how-can-i-apply-vpa-to-my-custom-resource)):
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: etl-daily-executors
+  namespace: data
+spec:
+  targetRef:
+    apiVersion: autoscaling.k8s.io/v1alpha1
+    kind: VerticalPodAutoscalerPodGroup
+    name: etl-daily-executors
+  updatePolicy:
+    updateMode: "Off"
+```
+
+### What works today
+
+- The recommender reads the selector through `/scale`. The target is valid because it has no owner.
+- The recommender matches pods to a VPA by labels only. Owner references are only used to validate the target and to decide when an aggregate can be dropped.
+- Aggregates are kept per label set, so each run with per-run labels gets its own aggregate. The VPA merges them by container name, so its recommendation covers every run that hasn't expired.
+- Between runs the VPA has no pods. It keeps its recommendation, and its status shows `NoPodsMatched`.
+- Checkpoints are kept per VPA and container, and are only deleted with the VPA, so they survive between runs.
+- The admission controller and updater only act through a VPA that targets the pod's parent controller. A pod group never owns its pods, so they never act on it.
+
+### Remaining gaps
+
+- [#10213](https://github.com/kubernetes/autoscaler/pull/10213): without it, memory-only aggregates of deleted pods are dropped as empty. A local test with two runs that have different per-run labels, no controller and deleted pods passes with #10213 and fails on master.
+- The pod group CRD itself, plus validation: a VPA that targets a pod group must use `Off` and no startup boost, or the recommender sets `ConfigUnsupported`.
+- Aggregates still expire one memory aggregation window (8 days by default) after their last sample, so jobs that run less often lose their history. A per-VPA retention setting is an open question.
+
+### Test Plan
+
+- Unit: history across runs with per-run labels and deleted pods, and validation of the update mode and startup boost.
+- E2E: create a pod group and an `Off` VPA, run labeled pods, delete them, run the next pods, and check that the recommendation and checkpoint persist.
 
 ## Implementation History
 
 - 2026-12-19: initial version
+- 2026-12-20: design details
 
 ## Alternatives
 
