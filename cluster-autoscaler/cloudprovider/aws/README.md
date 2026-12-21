@@ -533,9 +533,16 @@ Please note: it is also possible to mount the cloud config file from host:
   `aws:///us-east-1a/i-01234abcdef`.
 - If you want to use regional STS endpoints (e.g. when using VPC endpoint for
   STS) the env `AWS_STS_REGIONAL_ENDPOINTS=regional` should be set.
-- If you want to run it on instances with IMDSv1 disabled make sure your
-  EC2 launch configuration has the setting `Metadata response hop limit` set to `2`.
-  Otherwise, the `/latest/api/token` call will timeout and result in an error. See [AWS docs here](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html#configuring-instance-metadata-options) for further information.
+- Cluster Autoscaler only needs the Instance Metadata Service (IMDS) when it
+  uses the node's IAM role for credentials, or (in versions 1.34 and earlier)
+  when `AWS_REGION` is not set. When you use [IAM roles for service
+  accounts](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html)
+  or [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html)
+  and `AWS_REGION` is set (the Helm chart sets it through `awsRegion`), it
+  works with IMDSv2 and a `Metadata response hop limit` of `1`. Otherwise,
+  set the hop limit to `2`, or the `/latest/api/token` call will time out and
+  result in an error. See [AWS docs here](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html#configuring-instance-metadata-options)
+  for further information.
 - If you don't use EKS managed nodegroups, don't add the `eks:nodegroup-name` tag to the ASG as this will lead to extra EKS API calls that could slow down scaling when there are 0 nodes in the nodegroup.
 - Set `AWS_MAX_ATTEMPTS` to configure max retries
 - If you are running a private cluster in a VPC without certain VPC interfaces for AWS services, the CA might crash on startup due to failing to dynamically fetch supported EC2-instance types. To avoid this, add the argument `--aws-use-static-instance-list=true` to the CA startup command. For more information on private cluster requirements, see [AWS docs here](https://docs.aws.amazon.com/eks/latest/userguide/private-clusters.html).
