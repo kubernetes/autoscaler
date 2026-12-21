@@ -24,6 +24,19 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --vpa-object-namespace=team-a
         template: recommender-deployment.yaml
+      # No --vpa-object-namespace=<anything>: these are exactly the default flags.
+      - lengthEqual:
+          path: spec.template.spec.containers[0].args
+          count: 8
+        template: recommender-deployment.yaml
+      - lengthEqual:
+          path: spec.template.spec.containers[0].args
+          count: 9
+        template: updater-deployment.yaml
+      - lengthEqual:
+          path: spec.template.spec.containers[0].args
+          count: 5
+        template: admission-controller-deployment.yaml
 
   - it: binds the ClusterRoles with RoleBindings in the VPA object namespace
     set:
@@ -168,6 +181,16 @@ tests:
       vpaObjectNamespace: team-a
       admissionController.extraArgs:
         - --register-webhook=true
+    asserts:
+      - failedTemplate:
+          errorMessage: "vpaObjectNamespace cannot be used with --register-webhook=true in admissionController.extraArgs. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (admissionController.tls.create or certManager) instead."
+        template: admission-controller-validations.yaml
+
+  - it: rejects --register_webhook=true, which the admission controller reads as --register-webhook
+    set:
+      vpaObjectNamespace: team-a
+      admissionController.extraArgs:
+        - --register_webhook=true
     asserts:
       - failedTemplate:
           errorMessage: "vpaObjectNamespace cannot be used with --register-webhook=true in admissionController.extraArgs. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (admissionController.tls.create or certManager) instead."

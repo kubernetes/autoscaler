@@ -3,8 +3,8 @@
 {{- end }}
 {{- if and .Values.vpaObjectNamespace .Values.admissionController.enabled }}
 {{- range .Values.admissionController.extraArgs }}
-{{- /* Go flag parsing accepts one or two dashes and true, True, TRUE, t, T and 1 as true. */}}
-{{- $flag := lower (trimPrefix "-" (trimPrefix "-" (toString .))) }}
+{{- /* Go flag parsing accepts one or two dashes and true, True, TRUE, t, T and 1 as true, and the admission controller turns underscores in flag names into hyphens. */}}
+{{- $flag := lower (replace "_" "-" (trimPrefix "-" (trimPrefix "-" (toString .)))) }}
 {{- if or (eq $flag "register-webhook") (and (hasPrefix "register-webhook=" $flag) (has (trimPrefix "register-webhook=" $flag) (list "true" "t" "1"))) }}
 {{- fail "vpaObjectNamespace cannot be used with --register-webhook=true in admissionController.extraArgs. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (admissionController.tls.create or certManager) instead." }}
 {{- end }}
