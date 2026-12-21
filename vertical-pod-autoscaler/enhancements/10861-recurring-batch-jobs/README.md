@@ -39,7 +39,7 @@ Same problem for Flink, Ray, CI jobs and anything else that runs on a schedule a
 
 ### Non-Goals
 
-- Applying recommendations to batch pods. `Off` only and without startup boost, so nothing gets evicted or changed and overlapping VPAs can't fight (the main reason selectors were removed). JVM jobs need to be sized before submit anyway, since the heap is fixed at start.
+- Applying recommendations to batch pods. `Off` only and without startup boost, so nothing gets evicted or changed and overlapping VPAs can't fight (the main reason selectors were removed). A batch VPA still must not overlap another VPA on the same pods; like today, that's unsupported ([known limitations](../../docs/known-limitations.md)). JVM jobs need to be sized before submit anyway, since the heap is fixed at start.
 - Changing how VPA works for workloads that have a controller.
 
 ## Proposal
@@ -63,7 +63,7 @@ spec:
   replicas: 0 # unused, but the scale subresource needs it
 ```
 
-The CRD's scale subresource uses `labelSelectorPath: .spec.selector`, `specReplicasPath: .spec.replicas` and `statusReplicasPath: .status.replicas`. The API server serves `/scale` from these fields, so no controller is needed. `spec.replicas` defaults to 0, because `/scale` fails on GET when it is missing.
+The CRD's scale subresource uses `labelSelectorPath: .spec.selector`, `specReplicasPath: .spec.replicas` and `statusReplicasPath: .status.replicas`. The API server serves `/scale` from these fields, so no controller is needed. `spec.replicas` defaults to 0, because `/scale` fails on GET when it is missing. `spec.selector` is immutable (a CEL rule on the CRD); to change the group, create a new pod group and a new VPA, so old checkpoints aren't reused.
 
 A VPA targets it like any other custom resource ([FAQ](../../docs/faq.md#how-can-i-apply-vpa-to-my-custom-resource)):
 
