@@ -162,3 +162,13 @@ tests:
       - failedTemplate:
           errorMessage: "vpaObjectNamespace cannot be used with admissionController.registerWebhook: true. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (certGen or certManager) instead."
         template: admission-controller-validations.yaml
+
+  - it: rejects --register-webhook=true passed through extraArgs
+    set:
+      vpaObjectNamespace: team-a
+      admissionController.extraArgs:
+        - --register-webhook=true
+    asserts:
+      - failedTemplate:
+          errorMessage: "vpaObjectNamespace cannot be used with --register-webhook=true in admissionController.extraArgs. Registering the webhook needs cluster-wide access to mutatingwebhookconfigurations; use a Helm-managed webhook (certGen or certManager) instead."
+        template: admission-controller-validations.yaml
