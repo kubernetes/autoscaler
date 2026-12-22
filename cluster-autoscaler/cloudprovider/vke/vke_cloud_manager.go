@@ -28,7 +28,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const flavorCacheDuration = time.Hour
+const (
+	flavorCacheDuration = time.Hour
+	// flavorRetryInterval is the minimum time between two flavor listings caused by a failure or an unknown flavor.
+	flavorRetryInterval = time.Minute
+)
 
 // ClientInterface defines all mandatory methods to be exposed as a client (mock or API)
 type ClientInterface interface {
@@ -60,12 +64,19 @@ type VKEManager struct {
 	applicationCredentialID     string
 	applicationCredentialSecret string
 
-	NodePools                  []sdk.NodePool
-	NodeGroupPerProviderID     map[string]*NodeGroup
-	NodeGroupPerProviderIDLock sync.RWMutex
+	nodePoolsTTL time.Duration
+	nodesTTL     time.Duration
+	now          func() time.Time
 
-	FlavorsCache               map[string]sdk.Flavor
-	FlavorsCacheExpirationTime time.Time
+	// state holds the node pools and nodes. Its mutex also guards Client.
+	state cloudState
+
+	// flavorsMu is held while listing the flavors, so concurrent callers share one API call.
+	flavorsMu        sync.Mutex
+	flavors          map[string]sdk.Flavor
+	flavorsExpireAt  time.Time
+	flavorsAttemptAt time.Time
+	flavorsErr       error
 }
 
 // Config is the JSON cloud-config payload for the VKE provider.
@@ -79,6 +90,13 @@ type Config struct {
 	ApplicationCredentialID     string `json:"application_key"`
 	ApplicationCredentialSecret string `json:"application_secret"`
 	TenantID                    string `json:"tenant_id"`
+
+	// NodePoolsCacheTTLSeconds is how long a node pool listing is reused, 30 seconds by default.
+	// 0 lists the node pools on every loop. The maximum is 300.
+	NodePoolsCacheTTLSeconds *int `json:"node_pools_cache_ttl_seconds,omitempty"`
+	// NodesCacheTTLSeconds is how long the node listing of a pool is reused, 60 seconds by default.
+	// 0 lists the nodes every time they are needed. The maximum is 300.
+	NodesCacheTTLSeconds *int `json:"nodes_cache_ttl_seconds,omitempty"`
 }
 
 // NewManager initializes manager state from a cloud provider configuration file.
@@ -101,66 +119,81 @@ func NewManager(configFile io.Reader) (*VKEManager, error) {
 		applicationCredentialID:     cfg.ApplicationCredentialID,
 		applicationCredentialSecret: cfg.ApplicationCredentialSecret,
 
-		NodePools:                  make([]sdk.NodePool, 0),
-		NodeGroupPerProviderID:     make(map[string]*NodeGroup),
-		NodeGroupPerProviderIDLock: sync.RWMutex{},
+		nodePoolsTTL: cacheTTL(cfg.NodePoolsCacheTTLSeconds, defaultNodePoolsCacheTTL),
+		nodesTTL:     cacheTTL(cfg.NodesCacheTTLSeconds, defaultNodesCacheTTL),
+		now:          time.Now,
 
-		FlavorsCache:               make(map[string]sdk.Flavor),
-		FlavorsCacheExpirationTime: time.Time{},
+		state: newCloudState(),
 	}, nil
 }
 
+// getFlavorsByID returns the available flavors. The returned map must not be modified.
 func (m *VKEManager) getFlavorsByID() (map[string]sdk.Flavor, error) {
-	// Update the flavors cache if expired
-	if m.FlavorsCacheExpirationTime.Before(time.Now()) {
-		newFlavorCacheExpirationTime := time.Now().Add(flavorCacheDuration)
-		klog.V(4).Infof("Listing flavors to update flavors cache (will expire at %s)", newFlavorCacheExpirationTime)
+	m.flavorsMu.Lock()
+	defer m.flavorsMu.Unlock()
+	return m.getFlavorsLocked()
+}
 
-		// Fetch all flavors in API
-		flavors, err := m.Client.ListClusterFlavors(context.Background(), m.ClusterID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list available flavors: %w", err)
-		}
-
-		// Update the flavors cache
-		m.FlavorsCache = make(map[string]sdk.Flavor)
-		for _, flavor := range flavors {
-			m.FlavorsCache[flavor.Id] = flavor
-			m.FlavorsCacheExpirationTime = newFlavorCacheExpirationTime
-		}
+func (m *VKEManager) getFlavorsLocked() (map[string]sdk.Flavor, error) {
+	now := m.now()
+	if now.Before(m.flavorsExpireAt) {
+		return m.flavors, nil
 	}
 
-	return m.FlavorsCache, nil
+	if m.flavorsErr == nil || now.Sub(m.flavorsAttemptAt) >= flavorRetryInterval {
+		klog.V(4).Info("Listing flavors to update flavors cache")
+		m.state.mu.Lock()
+		m.state.stats.listFlavors++
+		client := m.Client
+		m.state.mu.Unlock()
+
+		flavors, err := client.ListClusterFlavors(context.Background(), m.ClusterID)
+		m.flavorsAttemptAt = now
+		m.flavorsErr = err
+		if err == nil {
+			m.flavors = make(map[string]sdk.Flavor, len(flavors))
+			for _, flavor := range flavors {
+				m.flavors[flavor.Id] = flavor
+			}
+			m.flavorsExpireAt = now.Add(flavorCacheDuration)
+			return m.flavors, nil
+		}
+		klog.Warningf("Failed to list available flavors: %v", err)
+	}
+
+	// Flavors do not change, so the previous ones are still right when the API fails.
+	if m.flavors != nil {
+		return m.flavors, nil
+	}
+	return nil, fmt.Errorf("failed to list available flavors: %w", m.flavorsErr)
 }
 
 // getFlavorByName returns the given flavor from cache or API
 func (m *VKEManager) getFlavorByName(flavorName string) (sdk.Flavor, error) {
-	flavorsByName, err := m.getFlavorsByID()
+	m.flavorsMu.Lock()
+	defer m.flavorsMu.Unlock()
+
+	flavors, err := m.getFlavorsLocked()
 	if err != nil {
 		return sdk.Flavor{}, err
 	}
-
-	if flavor, ok := flavorsByName[flavorName]; ok {
+	if flavor, ok := flavors[flavorName]; ok {
 		return flavor, nil
 	}
 
+	// The API only returns the flavors used by the node pools, so a new pool can bring a new flavor.
+	if m.now().Sub(m.flavorsAttemptAt) >= flavorRetryInterval {
+		m.flavorsExpireAt = time.Time{}
+		flavors, err = m.getFlavorsLocked()
+		if err != nil {
+			return sdk.Flavor{}, err
+		}
+		if flavor, ok := flavors[flavorName]; ok {
+			return flavor, nil
+		}
+	}
+
 	return sdk.Flavor{}, fmt.Errorf("flavor %s not found in available flavors", flavorName)
-}
-
-// setNodeGroupPerProviderID stores the association provider ID => node group in cache for future reference
-func (m *VKEManager) setNodeGroupPerProviderID(providerID string, nodeGroup *NodeGroup) {
-	m.NodeGroupPerProviderIDLock.Lock()
-	defer m.NodeGroupPerProviderIDLock.Unlock()
-
-	m.NodeGroupPerProviderID[providerID] = nodeGroup
-}
-
-// getNodeGroupPerProviderID gets from cache the node group associated to the given provider ID
-func (m *VKEManager) getNodeGroupPerProviderID(providerID string) *NodeGroup {
-	m.NodeGroupPerProviderIDLock.RLock()
-	defer m.NodeGroupPerProviderIDLock.RUnlock()
-
-	return m.NodeGroupPerProviderID[providerID]
 }
 
 // ReAuthenticate allows OpenStack keystone token to be revoked and re-created to call API
@@ -184,7 +217,7 @@ func (m *VKEManager) ReAuthenticate() error {
 		return fmt.Errorf("failed to re-create client: %w", err)
 	}
 
-	m.Client = client
+	m.setClient(client)
 
 	return nil
 }
@@ -225,5 +258,30 @@ func validatePayload(cfg *Config) error {
 	if cfg.OpenStackAuthUrl == "" {
 		return fmt.Errorf("`openstack_auth_url` not found in config file")
 	}
+	if err := validateCacheTTL("node_pools_cache_ttl_seconds", cfg.NodePoolsCacheTTLSeconds); err != nil {
+		return err
+	}
+	if err := validateCacheTTL("nodes_cache_ttl_seconds", cfg.NodesCacheTTLSeconds); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateCacheTTL checks an optional cache TTL
+func validateCacheTTL(name string, seconds *int) error {
+	if seconds == nil {
+		return nil
+	}
+	if maxSeconds := int(maxCacheTTL / time.Second); *seconds < 0 || *seconds > maxSeconds {
+		return fmt.Errorf("`%s` must be between 0 and %d", name, maxSeconds)
+	}
+	return nil
+}
+
+// cacheTTL returns an optional cache TTL, or its default
+func cacheTTL(seconds *int, defaultTTL time.Duration) time.Duration {
+	if seconds == nil {
+		return defaultTTL
+	}
+	return time.Duration(*seconds) * time.Second
 }

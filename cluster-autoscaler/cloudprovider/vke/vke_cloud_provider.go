@@ -17,7 +17,6 @@ limitations under the License.
 package vke
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"math/rand"
@@ -110,17 +109,15 @@ func (provider *VKEProvider) Name() string {
 
 // NodeGroups returns all node groups configured for this cloud provider.
 func (provider *VKEProvider) NodeGroups() []cloudprovider.NodeGroup {
-	groups := make([]cloudprovider.NodeGroup, 0)
 	// Cast API node pools into CA node groups
-	klog.V(5).Infof("Listing node pools to build NodeGroups %v", provider.manager.NodePools)
-	for _, pool := range provider.manager.NodePools {
-		ng := NodeGroup{
-			NodePool:    pool,
-			Manager:     provider.manager,
-			CurrentSize: -1,
-		}
-
-		groups = append(groups, &ng)
+	pools := provider.manager.nodePools()
+	klog.V(5).Infof("Listing node pools to build NodeGroups %v", pools)
+	groups := make([]cloudprovider.NodeGroup, 0, len(pools))
+	for _, pool := range pools {
+		groups = append(groups, &NodeGroup{
+			NodePool: pool,
+			Manager:  provider.manager,
+		})
 	}
 
 	return groups
@@ -135,54 +132,23 @@ func (provider *VKEProvider) NodeGroupForNode(node *apiv1.Node) (cloudprovider.N
 		return nil, nil
 	}
 
-	// Try to retrieve the associated node group from an already built mapping in cache
-	if ng := provider.findNodeGroupFromCache(node.Spec.ProviderID); ng != nil {
-		return ng, nil
+	poolID, err := provider.manager.findPoolID(node.Spec.ProviderID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find the node group of node %s: %w", node.Name, err)
 	}
 
-	klog.V(5).Infof("trying to find node group of node %s (provider ID %s) by listing all nodes under autoscaled node pools", node.Name, node.Spec.ProviderID)
-
-	// This should also refresh the cache for the next time
-	ng, err := provider.findNodeGroupByListingNodes(node)
-	if ng == nil {
-		klog.Warningf("unable to find which node group the node %s (provider ID %s) belongs to", node.Name, node.Spec.ProviderID)
+	pool, ok := provider.manager.nodePool(poolID)
+	if poolID == "" || !ok {
+		klog.V(4).Infof("node %s (provider ID %s) does not belong to any node group", node.Name, node.Spec.ProviderID)
+		return nil, nil
 	}
 
-	return ng, err
+	return &NodeGroup{NodePool: pool, Manager: provider.manager}, nil
 }
 
 // HasInstance returns whether a given node has a corresponding instance in this cloud provider
 func (provider *VKEProvider) HasInstance(node *apiv1.Node) (bool, error) {
 	return true, cloudprovider.ErrNotImplemented
-}
-
-// findNodeGroupFromCache tries to retrieve the associated node group from an already built mapping in cache
-func (provider *VKEProvider) findNodeGroupFromCache(providerID string) cloudprovider.NodeGroup {
-	nodeGroup := provider.manager.getNodeGroupPerProviderID(providerID)
-	if nodeGroup != nil {
-		return nodeGroup
-	}
-	return nil // To avoid returning a (*cloudprovider.NodeGroup)(nil), which is different from nil
-}
-
-// findNodeGroupByListingNodes finds the associated node group from by listing all nodes under autoscaled node pools
-func (provider *VKEProvider) findNodeGroupByListingNodes(node *apiv1.Node) (cloudprovider.NodeGroup, error) {
-	for _, ng := range provider.NodeGroups() {
-		instances, err := ng.Nodes()
-		klog.V(5).Infof("Listing nodes in node group %v", instances)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list nodes in node group %s: %w", ng.Id(), err)
-		}
-
-		for _, instance := range instances {
-			klog.V(5).Infof("InstanceID: %s, ProviderID: %s ", instance.Id, node.Spec.ProviderID)
-			if instance.Id == node.Spec.ProviderID {
-				return ng, nil
-			}
-		}
-	}
-
-	return nil, nil
 }
 
 // Pricing returns pricing model for this cloud provider or error if not
@@ -225,8 +191,7 @@ func (provider *VKEProvider) NewNodeGroup(machineType string, labels map[string]
 			MinNodes: 0,
 			MaxNodes: 100,
 		},
-		Manager:     provider.manager,
-		CurrentSize: -1,
+		Manager: provider.manager,
 	}
 
 	return ng, nil
@@ -280,23 +245,16 @@ func (provider *VKEProvider) Cleanup() error {
 // update cloud provider state. In particular the list of node groups returned
 // by NodeGroups() can change as a result of CloudProvider.Refresh().
 func (provider *VKEProvider) Refresh() error {
-	klog.V(4).Info("Listing node pools to refresh NodeGroups")
-
 	// Check if OpenStack keystone token need to be revoke and re-create
 	err := provider.manager.ReAuthenticate()
 	if err != nil {
 		return fmt.Errorf("failed to re-authenticate client: %w", err)
 	}
-	klog.V(4).Infof("ClusterId: %s", provider.manager.ClusterID)
-	pools, err := provider.manager.Client.ListNodePools(context.Background(), provider.manager.ClusterID)
-	klog.V(5).Infof("Pools: %v", pools)
-	if err != nil {
+
+	// Update the node pools cache, if needed
+	if err := provider.manager.refreshNodePools(); err != nil {
 		return fmt.Errorf("failed to refresh node pool list: %w", err)
 	}
-
-	// Update the node pools cache
-	provider.manager.NodePools = pools
-	klog.V(5).Infof("Node pools refreshed: %v", pools)
 
 	return nil
 }

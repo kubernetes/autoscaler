@@ -39,18 +39,29 @@ func newTestNodeGroup(t *testing.T) *NodeGroup {
 		}, nil,
 	)
 
-	return &NodeGroup{
-		Manager: manager,
-		NodePool: sdk.NodePool{
-			ID:           "pool-1",
-			Name:         "workers",
-			Flavor:       "flavor-1",
-			MinNodes:     1,
-			MaxNodes:     5,
-			CurrentNodes: 2,
-		},
-		CurrentSize: -1,
+	pool := sdk.NodePool{
+		ID:           "pool-1",
+		Name:         "workers",
+		Flavor:       "flavor-1",
+		MinNodes:     1,
+		MaxNodes:     5,
+		CurrentNodes: 2,
 	}
+	manager.setNodePools([]sdk.NodePool{pool})
+	return &NodeGroup{Manager: manager, NodePool: pool}
+}
+
+func setSize(ng *NodeGroup, size int) {
+	pool := ng.current()
+	pool.CurrentNodes = size
+	ng.Manager.setNodePools([]sdk.NodePool{pool})
+}
+
+func targetSize(t *testing.T, ng cloudprovider.NodeGroup) int {
+	t.Helper()
+	size, err := ng.TargetSize()
+	assert.NoError(t, err)
+	return size
 }
 
 func TestNodeGroup_MaxMinSize(t *testing.T) {
@@ -67,7 +78,7 @@ func TestNodeGroup_TargetSize(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 2, size)
 
-	ng.CurrentSize = 4
+	setSize(ng, 4)
 	size, err = ng.TargetSize()
 	assert.NoError(t, err)
 	assert.Equal(t, 4, size)
@@ -92,13 +103,13 @@ func TestNodeGroup_IncreaseSize(t *testing.T) {
 
 		err := ng.IncreaseSize(2)
 		assert.NoError(t, err)
-		assert.Equal(t, 4, ng.CurrentSize)
+		assert.Equal(t, 4, targetSize(t, ng))
 	})
 }
 
 func TestNodeGroup_DeleteNodes(t *testing.T) {
 	ng := newTestNodeGroup(t)
-	ng.CurrentSize = 3
+	setSize(ng, 3)
 	client := ng.Manager.Client.(*sdk.ClientMock)
 	ctx := context.Background()
 
@@ -107,19 +118,19 @@ func TestNodeGroup_DeleteNodes(t *testing.T) {
 	}
 
 	t.Run("rejects below min", func(t *testing.T) {
-		ng.CurrentSize = 1
+		setSize(ng, 1)
 		err := ng.DeleteNodes([]*apiv1.Node{
 			{Spec: apiv1.NodeSpec{ProviderID: "openstack:///instance-1"}},
 		})
 		assert.Error(t, err)
-		ng.CurrentSize = 3
+		setSize(ng, 3)
 	})
 
 	t.Run("deletes node and updates current size", func(t *testing.T) {
 		client.On("DeleteNode", ctx, "clusterID", "pool-1", "instance-1").Return(nil).Once()
 		err := ng.DeleteNodes(nodes)
 		assert.NoError(t, err)
-		assert.Equal(t, 2, ng.CurrentSize)
+		assert.Equal(t, 2, targetSize(t, ng))
 	})
 }
 
@@ -142,7 +153,9 @@ func TestNodeGroup_Nodes(t *testing.T) {
 	assert.Equal(t, cloudprovider.InstanceRunning, instances[0].Status.State)
 	assert.Equal(t, "openstack:///instance-2", instances[1].Id)
 	assert.Equal(t, cloudprovider.InstanceCreating, instances[1].Status.State)
-	assert.Equal(t, ng, ng.Manager.getNodeGroupPerProviderID("openstack:///instance-1"))
+	poolID, err := ng.Manager.findPoolID("openstack:///instance-1")
+	assert.NoError(t, err)
+	assert.Equal(t, "pool-1", poolID)
 }
 
 func TestNodeGroup_TemplateNodeInfo(t *testing.T) {

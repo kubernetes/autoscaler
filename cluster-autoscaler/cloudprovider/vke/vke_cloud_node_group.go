@@ -17,12 +17,10 @@ limitations under the License.
 package vke
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"strings"
-	"sync"
 
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -39,35 +37,37 @@ import (
 const providerIDPrefix = "openstack:///"
 
 // NodeGroup implements cloudprovider.NodeGroup interface.
+// It is a view on a node pool: the sizes are read from the manager, so they are current whenever the view was built.
 type NodeGroup struct {
 	sdk.NodePool
 
-	Manager     *VKEManager
-	CurrentSize int
-	mutex       sync.Mutex
+	Manager *VKEManager
+}
+
+// current returns the last known state of the node pool.
+func (ng *NodeGroup) current() sdk.NodePool {
+	if pool, ok := ng.Manager.nodePool(ng.ID); ok {
+		return pool
+	}
+	return ng.NodePool
 }
 
 // MaxSize returns maximum size of the node pool.
 func (ng *NodeGroup) MaxSize() int {
-	return int(ng.MaxNodes)
+	return int(ng.current().MaxNodes)
 }
 
 // MinSize returns minimum size of the node pool.
 func (ng *NodeGroup) MinSize() int {
-	return int(ng.MinNodes)
+	return int(ng.current().MinNodes)
 }
 
 // TargetSize returns the current TARGET size of the node pool. It is possible that the
 // number is different from the number of nodes registered in Kubernetes.
 func (ng *NodeGroup) TargetSize() (int, error) {
-	// Prefer the in-memory target size set by scale operations; otherwise use API current nodes.
-	if ng.CurrentSize == -1 {
-		klog.V(4).Infof("NodeGroup %s has a target size of %d", ng.ID, ng.CurrentNodes)
-		return ng.CurrentNodes, nil
-	}
-
-	klog.V(4).Infof("NodeGroup %s has a target size of %d", ng.ID, ng.CurrentSize)
-	return ng.CurrentSize, nil
+	size := ng.current().CurrentNodes
+	klog.V(4).Infof("NodeGroup %s has a target size of %d", ng.ID, size)
+	return size, nil
 }
 
 // IncreaseSize increases node pool size.
@@ -90,11 +90,10 @@ func (ng *NodeGroup) IncreaseSize(delta int) error {
 
 	klog.V(4).Infof("Upscaling node pool %s to %d current nodes", ng.ID, size+delta)
 	for i := 0; i < delta; i++ {
-		_, err := ng.Manager.Client.AddNode(context.Background(), ng.Manager.ClusterID, ng.ID)
-		if err != nil {
+		// Each added node is counted right away, so the target size is right if a later one fails
+		if err := ng.Manager.addNode(ng.ID); err != nil {
 			return fmt.Errorf("failed to increase node pool desired size: %w", err)
 		}
-		ng.CurrentSize = size + i + 1
 	}
 
 	return nil
@@ -109,9 +108,10 @@ func (ng *NodeGroup) AtomicIncreaseSize(delta int) error {
 func (ng *NodeGroup) DeleteNodes(nodes []*apiv1.Node) error {
 	// DeleteNodes is called in goroutine so it can run in parallel
 	// Goroutines created in: ScaleDown.scheduleDeleteEmptyNodes()
-	// Adding mutex to ensure CurrentSize attribute keeps consistency
-	ng.mutex.Lock()
-	defer ng.mutex.Unlock()
+	// Deletions of a node pool are serialized, so each one checks the minimum size against the previous ones
+	lock := ng.Manager.deleteLock(ng.ID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	klog.V(4).Infof("Deleting %d node(s)", len(nodes))
 
@@ -127,13 +127,12 @@ func (ng *NodeGroup) DeleteNodes(nodes []*apiv1.Node) error {
 
 	for _, node := range nodes {
 		shortID := strings.TrimPrefix(node.Spec.ProviderID, providerIDPrefix)
-		err = ng.Manager.Client.DeleteNode(context.Background(), ng.Manager.ClusterID, ng.ID, shortID)
+		err = ng.Manager.deleteNode(ng.ID, shortID)
 		if err != nil {
 			return fmt.Errorf("failed to delete node %s: %w", shortID, err)
 		}
 	}
 
-	ng.CurrentSize = size - len(nodes)
 	return nil
 }
 
@@ -160,34 +159,15 @@ func (ng *NodeGroup) Id() string {
 // Debug returns a debug string for the NodeGroup.
 func (ng *NodeGroup) Debug() string {
 	// Printing name (target size - min size - max size)
-	return fmt.Sprintf("%s (%d:%d:%d)", ng.Id(), ng.CurrentSize, ng.MinSize(), ng.MaxSize())
+	return fmt.Sprintf("%s (%d:%d:%d)", ng.Id(), ng.current().CurrentNodes, ng.MinSize(), ng.MaxSize())
 }
 
 // Nodes returns a list of all nodes that belong to this node group.
 func (ng *NodeGroup) Nodes() ([]cloudprovider.Instance, error) {
-	// Fetch all nodes contained in the node group
-	nodes, err := ng.Manager.Client.ListNodePoolNodes(context.Background(), ng.Manager.ClusterID, ng.ID)
+	instances, err := ng.Manager.poolInstances(ng.ID, ng.Manager.nodesTTL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list node pool nodes: %w", err)
 	}
-
-	klog.V(4).Infof("%d nodes are listed in node pool %s", len(nodes), ng.ID)
-
-	// Cast all API nodes into instance interface
-	instances := make([]cloudprovider.Instance, 0)
-	for _, node := range nodes {
-		instanceID := strings.TrimPrefix(node.Id, providerIDPrefix)
-		instance := cloudprovider.Instance{
-			Id:     providerIDPrefix + instanceID,
-			Status: toInstanceStatus(node.Status),
-		}
-
-		instances = append(instances, instance)
-
-		// Store the associated node group in cache for future reference
-		ng.Manager.setNodeGroupPerProviderID(instance.Id, ng)
-	}
-
 	return instances, nil
 }
 
