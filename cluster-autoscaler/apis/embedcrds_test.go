@@ -129,6 +129,15 @@ func TestCRDs(t *testing.T) {
 		if !reflect.DeepEqual(got, &want) {
 			t.Errorf("CRDs()[%d] (%q) does not match unmarshaled YAML", i, want.Name)
 		}
+		storageCount := 0
+		for _, v := range got.Spec.Versions {
+			if v.Storage {
+				storageCount++
+			}
+		}
+		if storageCount != 1 {
+			t.Errorf("CRDs()[%d] (%q) storage version count = %d, want 1", i, got.Name, storageCount)
+		}
 	}
 
 	// Mutating returned objects must not affect subsequent calls.

@@ -114,13 +114,9 @@ func (in *CapacityBufferSpec) DeepCopyInto(out *CapacityBufferSpec) {
 	}
 	if in.Limits != nil {
 		in, out := &in.Limits, &out.Limits
-		*out = new(ResourceList)
-		if **in != nil {
-			in, out := *in, *out
-			*out = make(ResourceList, len(*in))
-			for key, val := range *in {
-				(*out)[key] = val.DeepCopy()
-			}
+		*out = make(ResourceList, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val.DeepCopy()
 		}
 	}
 }

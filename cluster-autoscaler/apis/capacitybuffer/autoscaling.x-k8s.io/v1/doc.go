@@ -17,7 +17,6 @@ limitations under the License.
 // +k8s:deepcopy-gen=package
 // +groupName=autoscaling.x-k8s.io
 // +k8s:openapi-gen=true
-// +k8s:protobuf-gen=package
 // +kubebuilder:object:generate=true
 
 // Package v1 contains the v1 API for the autoscaling.x-k8s.io group.
