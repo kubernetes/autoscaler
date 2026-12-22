@@ -217,8 +217,13 @@ func TestCapacityBufferV1RegistrationAndClient(t *testing.T) {
 		t.Fatalf("cbv1.AddToScheme failed: %v", err)
 	}
 
+	wantGV := schema.GroupVersion{Group: "autoscaling.x-k8s.io", Version: "v1"}
+	if cbv1.SchemeGroupVersion != wantGV {
+		t.Errorf("cbv1.SchemeGroupVersion = %v, want %v", cbv1.SchemeGroupVersion, wantGV)
+	}
+
 	for _, kind := range []string{"CapacityBuffer", "CapacityBufferList"} {
-		gvk := cbv1.SchemeGroupVersion.WithKind(kind)
+		gvk := wantGV.WithKind(kind)
 		if _, err := scheme.New(gvk); err != nil {
 			t.Errorf("scheme.New(%v) failed: %v", gvk, err)
 		}
