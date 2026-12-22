@@ -347,6 +347,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | fullnameOverride | string | `nil` |  |
 | imagePullSecrets | list | `[]` |  |
 | nameOverride | string | `nil` |  |
+| namespaceOverride | string | `""` | Override the namespace. Names are truncated to 63 characters |
 | podSecurityContext.runAsNonRoot | bool | `true` |  |
 | podSecurityContext.runAsUser | int | `65534` |  |
 | podSecurityContext.seccompProfile.type | string | `"RuntimeDefault"` |  |
@@ -368,7 +369,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | recommender.leaderElection.leaseDuration | string | `"15s"` |  |
 | recommender.leaderElection.renewDeadline | string | `"10s"` |  |
 | recommender.leaderElection.resourceName | string | `"vpa-recommender-lease"` |  |
-| recommender.leaderElection.resourceNamespace | string | `""` |  |
+| recommender.leaderElection.resourceNamespace | string | `""` | Namespace for the Lease and its RBAC. Defaults to the chart namespace. Truncated to 63 characters. |
 | recommender.leaderElection.retryPeriod | string | `"2s"` |  |
 | recommender.livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"initialDelaySeconds":5,"periodSeconds":10}` | Liveness probe for the Recommender container. Set to `null` to remove it. |
 | recommender.logLevel | int | `4` | Log verbosity for the Recommender (klog -v). |
@@ -407,7 +408,7 @@ This chart includes [helm-unittest](https://github.com/helm-unittest/helm-unitte
 | updater.leaderElection.leaseDuration | string | `"15s"` |  |
 | updater.leaderElection.renewDeadline | string | `"10s"` |  |
 | updater.leaderElection.resourceName | string | `"vpa-updater-lease"` |  |
-| updater.leaderElection.resourceNamespace | string | `""` |  |
+| updater.leaderElection.resourceNamespace | string | `""` | Namespace for the Lease and its RBAC. Defaults to the chart namespace. Truncated to 63 characters. |
 | updater.leaderElection.retryPeriod | string | `"2s"` |  |
 | updater.livenessProbe | object | `{"failureThreshold":3,"httpGet":{"path":"/health-check","port":"prometheus","scheme":"HTTP"},"initialDelaySeconds":5,"periodSeconds":10}` | Liveness probe for the Updater container. Set to `null` to remove it. |
 | updater.logLevel | int | `4` | Log verbosity for the Updater (klog -v). |

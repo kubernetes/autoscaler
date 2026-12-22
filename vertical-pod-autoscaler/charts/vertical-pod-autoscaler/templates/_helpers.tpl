@@ -109,7 +109,7 @@ Precedence: user-supplied tls.caCert/cert/key, then the existing Secret (lookup)
 {{- $tls := .Values.admissionController.tls -}}
 {{- if not (hasKey $tls "_data") -}}
   {{- $svc := .Values.admissionController.service.name -}}
-  {{- $ns := .Release.Namespace -}}
+  {{- $ns := include "common.names.namespace" . -}}
   {{- $data := dict -}}
   {{- if and $tls.caCert $tls.cert $tls.key -}}
     {{- $data = dict "ca" ($tls.caCert | b64enc) "cert" ($tls.cert | b64enc) "key" ($tls.key | b64enc) -}}
@@ -166,11 +166,19 @@ false
 {{- end -}}
 
 
-{{/*
-Create the name of the namespace to use
-*/}}
+{{/* Chart namespace. namespaceOverride wins over the release namespace. */}}
 {{- define "common.names.namespace" -}}
-{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" -}}
+{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimAll "-" -}}
+{{- end -}}
+
+{{/* Recommender Lease namespace. resourceNamespace wins over the chart namespace. */}}
+{{- define "vertical-pod-autoscaler.recommender.leaderElection.namespace" -}}
+{{- default (include "common.names.namespace" .) .Values.recommender.leaderElection.resourceNamespace | trunc 63 | trimAll "-" -}}
+{{- end -}}
+
+{{/* Updater Lease namespace. resourceNamespace wins over the chart namespace. */}}
+{{- define "vertical-pod-autoscaler.updater.leaderElection.namespace" -}}
+{{- default (include "common.names.namespace" .) .Values.updater.leaderElection.resourceNamespace | trunc 63 | trimAll "-" -}}
 {{- end -}}
 
 
