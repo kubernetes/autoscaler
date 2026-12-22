@@ -637,3 +637,51 @@ func newOOMTestVPA(namespace, name, deploymentName, containerName string, oomThr
 		},
 	}
 }
+
+var _ = UpdaterE2eDescribe("Updater with TargetConflict", func() {
+	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
+	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
+
+	framework.It("sets TargetConflict only on the non-controlling VPA", framework.WithSerial(), func() {
+		ginkgo.By("Setting up the Admission Controller status")
+		stopCh := make(chan struct{})
+		statusUpdater := status.NewUpdater(
+			f.ClientSet,
+			status.AdmissionControllerStatusName,
+			utils.VpaNamespace,
+			10*time.Second,
+			"e2e test",
+		)
+		defer func() {
+			ginkgo.By("Deleting the Admission Controller status")
+			close(stopCh)
+			err := f.ClientSet.CoordinationV1().Leases(utils.VpaNamespace).
+				Delete(context.TODO(), status.AdmissionControllerStatusName, metav1.DeleteOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}()
+		statusUpdater.Run(stopCh)
+
+		ginkgo.By("Setting up a hamster deployment and two VPAs targeting it")
+		setupHamsterController(f, utils.HamsterTargetRef.Kind, "100m", "100Mi", utils.DefaultHamsterReplicas)
+		installHamsterVPA(f, "1-hamster-vpa", vpa_types.UpdateModeRecreate, "100m", "100Mi")
+		installHamsterVPA(f, "2-hamster-vpa", vpa_types.UpdateModeRecreate, "100m", "100Mi")
+
+		vpaClient := utils.GetVpaClientSet(f).AutoscalingV1().VerticalPodAutoscalers(f.Namespace.Name)
+		hasConflict := func(g gomega.Gomega, name string) bool {
+			vpa, err := vpaClient.Get(context.TODO(), name, metav1.GetOptions{})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			for _, c := range vpa.Status.Conditions {
+				if c.Type == vpa_types.TargetConflict {
+					return c.Status == apiv1.ConditionTrue
+				}
+			}
+			return false
+		}
+
+		ginkgo.By("Waiting for TargetConflict on the second VPA only")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(hasConflict(g, "2-hamster-vpa")).To(gomega.BeTrue())
+			g.Expect(hasConflict(g, "1-hamster-vpa")).To(gomega.BeFalse())
+		}, 3*time.Minute, 5*time.Second).Should(gomega.Succeed())
+	})
+})

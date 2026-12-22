@@ -39,4 +39,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	VPAInitialDelay: {
 		{Version: version.MustParse("1.9"), Default: false, PreRelease: featuregate.Alpha},
 	},
+	VPATargetConflict: {
+		{Version: version.MustParse("1.9"), Default: true, PreRelease: featuregate.Beta},
+	},
 }

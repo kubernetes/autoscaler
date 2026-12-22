@@ -226,8 +226,10 @@ func (u *updater) RunOnce(ctx context.Context) {
 	}
 	timer.ObserveStep("ListVPAs")
 
-	u.reconcileTargetConflicts(vpaList)
-	timer.ObserveStep("ReconcileTargetConflicts")
+	if features.Enabled(features.VPATargetConflict) {
+		u.reconcileTargetConflicts(vpaList)
+		timer.ObserveStep("ReconcileTargetConflicts")
+	}
 
 	inPlaceFeatureEnabled := features.Enabled(features.InPlace)
 	if u.vpasByTarget == nil {

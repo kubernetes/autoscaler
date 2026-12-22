@@ -68,6 +68,13 @@ const (
 	// VPAInitialDelay enables the updatePolicy.initialDelaySeconds field, which
 	// delays actuation of recommendations for a period after the VPA is created.
 	VPAInitialDelay featuregate.Feature = "VPAInitialDelay"
+
+	// beta: v1.9.0
+	// components: updater
+
+	// VPATargetConflict enables setting the TargetConflict condition on VPAs
+	// that target the same workload as the controlling VPA.
+	VPATargetConflict featuregate.Feature = "VPATargetConflict"
 )
 
 // MutableFeatureGate is a mutable, versioned, global FeatureGate.
