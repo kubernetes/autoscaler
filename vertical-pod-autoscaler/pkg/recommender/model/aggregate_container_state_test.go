@@ -284,6 +284,39 @@ func TestAggregateContainerStateIsExpiredMemoryOnly(t *testing.T) {
 	}
 }
 
+func TestAggregateContainerStateSampleTimesPreferCPU(t *testing.T) {
+	cpu := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: CPUAmountFromCores(0.5), Resource: ResourceCPU}
+	}
+	mem := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: MemoryAmountFromBytes(64 * 1024 * 1024), Resource: ResourceMemory}
+	}
+	windowEnd := testTimestamp.Add(24 * time.Hour)
+
+	// CPU first: a later memory peak stamped with the window end must not move the timestamps.
+	cs := NewAggregateContainerState()
+	cs.AddSample(cpu(testTimestamp))
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp, cs.LastSampleStart)
+
+	// Memory first: the first CPU sample replaces the memory-derived timestamps.
+	cs = NewAggregateContainerState()
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, windowEnd, cs.LastSampleStart)
+	cs.AddSample(cpu(testTimestamp.Add(time.Hour)))
+	cs.AddSample(mem(windowEnd.Add(24 * time.Hour)))
+	assert.Equal(t, testTimestamp.Add(time.Hour), cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp.Add(time.Hour), cs.LastSampleStart)
+
+	// Memory only: timestamps still follow the memory peaks.
+	cs = NewAggregateContainerState()
+	cs.AddSample(mem(testTimestamp))
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, windowEnd, cs.LastSampleStart)
+}
+
 func TestUpdateFromPolicyScalingMode(t *testing.T) {
 	scalingModeAuto := vpa_types.ContainerScalingModeAuto
 	scalingModeOff := vpa_types.ContainerScalingModeOff

@@ -105,7 +105,8 @@ type AggregateContainerState struct {
 	// each container should add one peak per memory aggregation interval (e.g. once every 24h).
 	AggregateMemoryPeaks util.Histogram
 	// TotalSamplesCount is CPU-only (checkpoint field)
-	// First/LastSampleStart also follow memory samples so memory-only aggregates age correctly.
+	// First/LastSampleStart follow CPU samples, or memory samples while there are no CPU samples,
+	// so memory-only aggregates age correctly.
 	FirstSampleStart  time.Time
 	LastSampleStart   time.Time
 	TotalSamplesCount int
@@ -253,13 +254,25 @@ func (a *AggregateContainerState) addCPUSample(sample *ContainerUsageSample) {
 	cpuUsageCores := CoresFromCPUAmount(sample.Usage)
 	a.AggregateCPUUsage.AddSample(
 		cpuUsageCores, minSampleWeight, sample.MeasureStart)
+	if a.TotalSamplesCount == 0 && !a.FirstSampleStart.IsZero() {
+		// Timestamps recorded so far came from memory peaks, which are stamped
+		// with the end of the memory aggregation window. Once there are CPU
+		// samples, follow the CPU samples instead.
+		a.FirstSampleStart = time.Time{}
+		a.LastSampleStart = time.Time{}
+	}
 	a.observeSampleTime(sample.MeasureStart)
 	a.TotalSamplesCount++
 }
 
 func (a *AggregateContainerState) addMemorySample(sample *ContainerUsageSample) {
 	a.AggregateMemoryPeaks.AddSample(BytesFromMemoryAmount(sample.Usage), 1.0, sample.MeasureStart)
-	a.observeSampleTime(sample.MeasureStart)
+	// Memory peaks carry the end of the aggregation window, up to a day ahead
+	// of the real sample, so only use them for the sample timestamps while
+	// there are no CPU samples.
+	if a.TotalSamplesCount == 0 {
+		a.observeSampleTime(sample.MeasureStart)
+	}
 }
 
 func (a *AggregateContainerState) observeSampleTime(t time.Time) {
