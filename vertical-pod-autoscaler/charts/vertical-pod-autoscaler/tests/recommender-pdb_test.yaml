@@ -40,13 +40,15 @@ tests:
       - failedTemplate:
           errorMessage: "Only one of recommender.podDisruptionBudget.minAvailable or recommender.podDisruptionBudget.maxUnavailable should be set."
 
-  - it: rejects a zero maxUnavailable when minAvailable is also set
+  - it: uses only maxUnavailable when the user sets just that
     set:
       recommender.podDisruptionBudget.maxUnavailable: 0
     asserts:
-      - failedTemplate:
-          errorMessage: "Only one of recommender.podDisruptionBudget.minAvailable or recommender.podDisruptionBudget.maxUnavailable should be set."
-
+      - equal:
+          path: spec.maxUnavailable
+          value: 0
+      - notExists:
+          path: spec.minAvailable
   - it: renders maxUnavailable when maxUnavailable is zero and minAvailable is unset
     set:
       recommender.podDisruptionBudget.minAvailable: null

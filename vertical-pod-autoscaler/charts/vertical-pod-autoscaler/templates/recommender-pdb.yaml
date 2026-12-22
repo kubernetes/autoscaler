@@ -16,11 +16,10 @@ spec:
   selector:
     matchLabels:
       {{- include "vertical-pod-autoscaler.recommender.selectorLabels" . | nindent 6 }}
-  {{- if $hasMin }}
-  minAvailable: {{ $pdb.minAvailable }}
-  {{- end }}
   {{- if $hasMax }}
   maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ ternary $pdb.minAvailable 1 $hasMin }}
   {{- end }}
   {{- with $pdb.unhealthyPodEvictionPolicy }}
   unhealthyPodEvictionPolicy: {{ . }}
