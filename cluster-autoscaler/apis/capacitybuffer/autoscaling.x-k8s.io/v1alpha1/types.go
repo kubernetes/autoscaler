@@ -100,8 +100,9 @@ type ScalableRef struct {
 type ResourceList map[ResourceName]resource.Quantity
 
 // CapacityBufferSpec defines the desired state of CapacityBuffer.
-// +kubebuilder:validation:XValidation:rule="!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)",message="If podTemplateRef is set, replicas or limits must also be set"
-// +kubebuilder:validation:XValidation:rule="has(self.podTemplateRef) != has(self.scalableRef)",message="You must define either PodTemplateRef or ScalableRef, but not both"
+// +kubebuilder:validation:AtLeastOneOf=replicas;percentage;limits
+// +kubebuilder:validation:XValidation:rule="!has(self.percentage) || has(self.scalableRef)",message="percentage can only be set when scalableRef is set"
+// +kubebuilder:validation:ExactlyOneOf=podTemplateRef;scalableRef
 type CapacityBufferSpec struct {
 	// ProvisioningStrategy defines how the buffer is utilized.
 	// "buffer.x-k8s.io/active-capacity" is the default strategy, where the buffer actively scales up the cluster by creating placeholder pods.
@@ -114,7 +115,6 @@ type CapacityBufferSpec struct {
 	// from this template will be used as placeholder pods for the buffer capacity.
 	// Exactly one of `podTemplateRef`, `scalableRef` should be specified.
 	// +optional
-	// +kubebuilder:validation:Xor=podTemplateRef,scalableRef
 	PodTemplateRef *LocalObjectRef `json:"podTemplateRef,omitempty" protobuf:"bytes,2,opt,name=podTemplateRef"`
 
 	// ScalableRef is a reference to an object of a kind that has a scale subresource
@@ -122,7 +122,6 @@ type CapacityBufferSpec struct {
 	// manage the buffer by scaling an existing scalable resource.
 	// Exactly one of `podTemplateRef`, `scalableRef` should be specified.
 	// +optional
-	// +kubebuilder:validation:Xor=podTemplateRef,scalableRef
 	ScalableRef *ScalableRef `json:"scalableRef,omitempty" protobuf:"bytes,3,opt,name=scalableRef"`
 
 	// Replicas defines the desired number of buffer chunks to provision.
@@ -149,6 +148,11 @@ type CapacityBufferSpec struct {
 	// limitations for the number of chunks (i.e., `replicas` or `percentage` are not set),
 	// this will be used to create as many chunks as fit into these limits.
 	// +optional
+	// +kubebuilder:validation:Type=object
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=20
+	// +kubebuilder:validation:XValidation:rule="self.all(key, size(key) > 0)",message="Resource names in limits must not be empty"
+	// +kubebuilder:validation:XValidation:rule="self.all(key, type(self[key]) == int ? self[key] >= 0 : (isQuantity(self[key]) && !self[key].startsWith('-')))",message="All resource limits must be valid non-negative quantities"
 	Limits *ResourceList `json:"limits,omitempty" protobuf:"bytes,6,opt,name=limits"`
 }
 

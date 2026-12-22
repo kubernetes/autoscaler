@@ -86,7 +86,15 @@ spec:
                   based on total resource requests (e.g., CPU, memory). If there are no other
                   limitations for the number of chunks (i.e., `replicas` or `percentage` are not set),
                   this will be used to create as many chunks as fit into these limits.
+                maxProperties: 20
+                minProperties: 1
                 type: object
+                x-kubernetes-validations:
+                - message: Resource names in limits must not be empty
+                  rule: self.all(key, size(key) > 0)
+                - message: All resource limits must be valid non-negative quantities
+                  rule: 'self.all(key, type(self[key]) == int ? self[key] >= 0 : (isQuantity(self[key])
+                    && !self[key].startsWith(''-'')))'
               percentage:
                 description: |-
                   Percentage defines the desired buffer capacity as a percentage of the
@@ -153,11 +161,16 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If podTemplateRef is set, replicas or limits must also be set
-              rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
-            - message: You must define either PodTemplateRef or ScalableRef, but not
-                both
-              rule: has(self.podTemplateRef) != has(self.scalableRef)
+            - message: percentage can only be set when scalableRef is set
+              rule: '!has(self.percentage) || has(self.scalableRef)'
+            - message: exactly one of the fields in [podTemplateRef scalableRef] must
+                be set
+              rule: '[has(self.podTemplateRef),has(self.scalableRef)].filter(x,x==true).size()
+                == 1'
+            - message: at least one of the fields in [replicas percentage limits]
+                must be set
+              rule: '[has(self.replicas),has(self.percentage),has(self.limits)].filter(x,x==true).size()
+                >= 1'
           status:
             description: Status represents the current state of the buffer and its
               readiness for autoprovisioning.
@@ -332,7 +345,15 @@ spec:
                   based on total resource requests (e.g., CPU, memory). If there are no other
                   limitations for the number of chunks (i.e., `replicas` or `percentage` are not set),
                   this will be used to create as many chunks as fit into these limits.
+                maxProperties: 20
+                minProperties: 1
                 type: object
+                x-kubernetes-validations:
+                - message: Resource names in limits must not be empty
+                  rule: self.all(key, size(key) > 0)
+                - message: All resource limits must be valid non-negative quantities
+                  rule: 'self.all(key, type(self[key]) == int ? self[key] >= 0 : (isQuantity(self[key])
+                    && !self[key].startsWith(''-'')))'
               percentage:
                 description: |-
                   Percentage defines the desired buffer capacity as a percentage of the
@@ -399,11 +420,16 @@ spec:
                 type: object
             type: object
             x-kubernetes-validations:
-            - message: If podTemplateRef is set, replicas or limits must also be set
-              rule: '!has(self.podTemplateRef) || has(self.replicas) || has(self.limits)'
-            - message: You must define either PodTemplateRef or ScalableRef, but not
-                both
-              rule: has(self.podTemplateRef) != has(self.scalableRef)
+            - message: percentage can only be set when scalableRef is set
+              rule: '!has(self.percentage) || has(self.scalableRef)'
+            - message: exactly one of the fields in [podTemplateRef scalableRef] must
+                be set
+              rule: '[has(self.podTemplateRef),has(self.scalableRef)].filter(x,x==true).size()
+                == 1'
+            - message: at least one of the fields in [replicas percentage limits]
+                must be set
+              rule: '[has(self.replicas),has(self.percentage),has(self.limits)].filter(x,x==true).size()
+                >= 1'
           status:
             description: Status represents the current state of the buffer and its
               readiness for autoprovisioning.
