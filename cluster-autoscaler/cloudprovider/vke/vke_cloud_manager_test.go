@@ -19,7 +19,6 @@ package vke
 import (
 	"bytes"
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -94,34 +93,6 @@ func TestVKEManager_getFlavorByName(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestVKEManager_NodeGroupPerProviderIDCache(t *testing.T) {
-	manager, _ := newTestManager(t)
-	ng := &NodeGroup{Manager: manager}
-
-	manager.setNodeGroupPerProviderID("openstack:///instance-1", ng)
-	assert.Equal(t, ng, manager.getNodeGroupPerProviderID("openstack:///instance-1"))
-	assert.Nil(t, manager.getNodeGroupPerProviderID("openstack:///missing"))
-}
-
-func TestVKEManager_NodeGroupPerProviderIDConcurrency(t *testing.T) {
-	manager, _ := newTestManager(t)
-	ng := &NodeGroup{Manager: manager}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			manager.setNodeGroupPerProviderID("openstack:///instance", ng)
-		}()
-		go func() {
-			defer wg.Done()
-			_ = manager.getNodeGroupPerProviderID("openstack:///instance")
-		}()
-	}
-	wg.Wait()
-}
-
 func TestVKEManager_flavorCacheExpiry(t *testing.T) {
 	manager, client := newTestManager(t)
 	ctx := context.Background()
@@ -133,7 +104,7 @@ func TestVKEManager_flavorCacheExpiry(t *testing.T) {
 	_, err := manager.getFlavorByName("flavor-1")
 	assert.NoError(t, err)
 
-	manager.FlavorsCacheExpirationTime = time.Now().Add(-time.Minute)
+	manager.now = func() time.Time { return time.Now().Add(flavorCacheDuration + time.Minute) }
 	client.On("ListClusterFlavors", ctx, "clusterID").Return(
 		[]sdk.Flavor{{Id: "flavor-1", State: "available", VCPUs: 4}}, nil,
 	).Once()

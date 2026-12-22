@@ -27,6 +27,8 @@ Pass a JSON cloud config with `--cloud-config`:
 | `application_key` | OpenStack application credential ID |
 | `application_secret` | OpenStack application credential secret |
 | `openstack_auth_url` | Keystone auth URL |
+| `node_pools_cache_ttl_seconds` | Optional. How long a node pool listing is reused: 0 to 300, default 30. 0 lists the node pools on every loop |
+| `nodes_cache_ttl_seconds` | Optional. How long the node listing of a pool is reused: 0 to 300, default 60. 0 lists the nodes every time they are needed |
 
 Also set:
 
@@ -47,7 +49,11 @@ Replace placeholders in the secret before applying. Use your own Cluster Autosca
 
 ## Behavior
 
-- Node groups (node pools) are discovered from the VKE API on each `Refresh()`.
+- Node groups (node pools) are discovered from the VKE API on `Refresh()`, at most once per `node_pools_cache_ttl_seconds`. For 60 seconds after the autoscaler adds or deletes a node, every `Refresh()` lists them.
+- Changes made outside the autoscaler (node pool sizes and limits, added or removed nodes) are therefore seen with a short delay.
+- A node that belongs to no node pool triggers a listing of all node pools at most every 30 seconds.
+- If the nodes of a pool cannot be listed, the last listing is used for up to 5 minutes and the API is tried again after 10 seconds.
+- The number of VKE API calls is logged every 5 minutes.
 - Scale-up adds nodes with the VKE nodegroup add API.
 - Scale-down deletes specific nodes with the VKE nodegroup node delete API.
 - Node `ProviderID` values are expected in `openstack:///<instance-id>` form.

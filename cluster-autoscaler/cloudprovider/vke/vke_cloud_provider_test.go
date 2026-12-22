@@ -58,7 +58,7 @@ func TestVKEProvider_NodeGroupsAndRefresh(t *testing.T) {
 	client.On("ListNodePools", ctx, "clusterID").Return(pools, nil)
 
 	// Skip OpenStack auth in unit tests by injecting client and bypassing ReAuthenticate.
-	provider.manager.NodePools = pools
+	provider.manager.setNodePools(pools)
 	groups := provider.NodeGroups()
 	assert.Len(t, groups, 2)
 	assert.Equal(t, "workers", groups[0].Id())
@@ -69,9 +69,9 @@ func TestVKEProvider_NodeGroupForNode(t *testing.T) {
 	provider, client := newTestProvider(t)
 	ctx := context.Background()
 
-	provider.manager.NodePools = []sdk.NodePool{
+	provider.manager.setNodePools([]sdk.NodePool{
 		{ID: "pool-1", Name: "workers", Flavor: "flavor-1", MinNodes: 1, MaxNodes: 5, CurrentNodes: 1},
-	}
+	})
 
 	t.Run("empty provider id", func(t *testing.T) {
 		ng, err := provider.NodeGroupForNode(&apiv1.Node{})
@@ -80,8 +80,7 @@ func TestVKEProvider_NodeGroupForNode(t *testing.T) {
 	})
 
 	t.Run("from cache", func(t *testing.T) {
-		cached := &NodeGroup{NodePool: sdk.NodePool{ID: "pool-1", Name: "workers"}, Manager: provider.manager}
-		provider.manager.setNodeGroupPerProviderID("openstack:///instance-1", cached)
+		provider.manager.state.poolByProviderID["openstack:///instance-1"] = "pool-1"
 
 		ng, err := provider.NodeGroupForNode(&apiv1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
@@ -92,7 +91,6 @@ func TestVKEProvider_NodeGroupForNode(t *testing.T) {
 	})
 
 	t.Run("by listing nodes", func(t *testing.T) {
-		provider.manager.NodeGroupPerProviderID = make(map[string]*NodeGroup)
 		client.On("ListNodePoolNodes", ctx, "clusterID", "pool-1").Return(
 			[]sdk.Node{{Id: "instance-2", Status: "READY"}}, nil,
 		)
