@@ -24,6 +24,13 @@ type MigLister interface {
 	HandleMigIssue(migRef GceRef, err error)
 }
 
+// MigChecker is an optional interface that MigLister implementations can
+// implement to support O(1) membership checks without listing all MIGs.
+type MigChecker interface {
+	// HasMig returns true if the given MIG is currently listed by this MigLister.
+	HasMig(migRef GceRef) bool
+}
+
 type migLister struct {
 	cache *GceCache
 }
@@ -38,6 +45,12 @@ func NewMigLister(cache *GceCache) *migLister {
 // GetMigs returns the list of migs
 func (l *migLister) GetMigs() []Mig {
 	return l.cache.GetMigs()
+}
+
+// HasMig returns true if the given MIG is registered in the cache.
+func (l *migLister) HasMig(migRef GceRef) bool {
+	_, found := l.cache.GetMig(migRef)
+	return found
 }
 
 // HandleMigIssue handles an issue with a given mig
