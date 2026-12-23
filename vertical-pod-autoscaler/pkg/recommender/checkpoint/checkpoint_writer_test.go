@@ -170,6 +170,47 @@ func TestMergeContainerStateForCheckpointDropsRecentMemoryPeak(t *testing.T) {
 	}
 }
 
+func TestBuildAggregateContainerStateMapRetainsFinishedPodMemoryPeak(t *testing.T) {
+	for _, phase := range []corev1.PodPhase{corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed} {
+		t.Run(string(phase), func(t *testing.T) {
+			cluster := model.NewClusterState(testGcPeriod)
+			cluster.AddOrUpdatePod(testPodID1, testLabels, corev1.PodRunning)
+			if err := cluster.AddOrUpdateContainer(testContainerID1, testRequest); err != nil {
+				t.Fatal(err)
+			}
+			sampleTime := time.Unix(1700000000, 0)
+			peak := model.MemoryAmountFromBytes(1024 * 1024 * 1024)
+			if err := cluster.AddSample(&model.ContainerUsageSampleWithKey{
+				Container: testContainerID1,
+				ContainerUsageSample: model.ContainerUsageSample{
+					MeasureStart: sampleTime,
+					Usage:        peak,
+					Resource:     model.ResourceMemory,
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cluster.AddOrUpdatePod(testPodID1, testLabels, phase)
+			vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
+
+			states := buildAggregateContainerStateMap(vpa, groupContainersByAggregate(cluster), sampleTime)
+			state := states[testContainerID1.ContainerName]
+			if !assert.NotNil(t, state) {
+				return
+			}
+			if phase == corev1.PodRunning {
+				assert.True(t, state.AggregateMemoryPeaks.IsEmpty(), "running pod's current peak should be excluded")
+				return
+			}
+			expected := model.NewAggregateContainerState()
+			windowEnd := sampleTime.Add(model.GetAggregationsConfig().MemoryAggregationIntervalDuration)
+			expected.AggregateMemoryPeaks.AddSample(model.BytesFromMemoryAmount(peak), 1, windowEnd)
+			assert.True(t, expected.AggregateMemoryPeaks.Equals(state.AggregateMemoryPeaks),
+				"unexpected checkpoint peaks: got %s, want %s", state.AggregateMemoryPeaks, expected.AggregateMemoryPeaks)
+		})
+	}
+}
+
 func TestIsFetchingHistory(t *testing.T) {
 	testCases := []struct {
 		vpa               *model.Vpa
