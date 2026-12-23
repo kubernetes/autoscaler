@@ -46,7 +46,6 @@ import (
 // +kubebuilder:printcolumn:name="ConditionsReason",type="string",JSONPath=".status.conditions[*].reason",description="List of all condition reasons."
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp",description="The age of the CapacityBuffer."
 // +versionName=v1beta1
-// +kubebuilder:storageversion
 // +k8s:openapi-gen=true
 
 // CapacityBuffer is the configuration that an autoscaler can use to provision buffer capacity within a cluster.
