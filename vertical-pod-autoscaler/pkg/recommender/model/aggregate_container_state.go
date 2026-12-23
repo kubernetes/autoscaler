@@ -200,12 +200,22 @@ func (a *AggregateContainerState) MergeContainerState(other *AggregateContainerS
 	a.AggregateCPUUsage.Merge(other.AggregateCPUUsage)
 	a.AggregateMemoryPeaks.Merge(other.AggregateMemoryPeaks)
 
-	if a.FirstSampleStart.IsZero() ||
-		(!other.FirstSampleStart.IsZero() && other.FirstSampleStart.Before(a.FirstSampleStart)) {
+	switch {
+	case a.TotalSamplesCount > 0 && other.TotalSamplesCount == 0:
+		// other is memory-only, so its timestamps come from memory window ends.
+		// Keep following the CPU samples already recorded here.
+	case other.TotalSamplesCount > 0 && a.TotalSamplesCount == 0:
+		// This side is memory-only; take the CPU-based timestamps from other.
 		a.FirstSampleStart = other.FirstSampleStart
-	}
-	if other.LastSampleStart.After(a.LastSampleStart) {
 		a.LastSampleStart = other.LastSampleStart
+	default:
+		if a.FirstSampleStart.IsZero() ||
+			(!other.FirstSampleStart.IsZero() && other.FirstSampleStart.Before(a.FirstSampleStart)) {
+			a.FirstSampleStart = other.FirstSampleStart
+		}
+		if other.LastSampleStart.After(a.LastSampleStart) {
+			a.LastSampleStart = other.LastSampleStart
+		}
 	}
 	a.TotalSamplesCount += other.TotalSamplesCount
 }
