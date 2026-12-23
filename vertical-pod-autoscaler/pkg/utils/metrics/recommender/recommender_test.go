@@ -351,3 +351,32 @@ func collectMetricsAndVerifyCount(t *testing.T, key string, expectedCount float6
 		t.Errorf("key=%s expectedCount=%v actualCount=%v", key, expectedCount, actualCount)
 	}
 }
+
+func TestObjectCounterFixedArrayAndFallbackZeroAlloc(t *testing.T) {
+	t.Cleanup(func() {
+		vpaObjectCount.Reset()
+	})
+	mode := vpa_types.UpdateMode("Auto")
+	vpa := model.Vpa{
+		APIVersion: "v1",
+		UpdateMode: &mode,
+	}
+	oc := NewObjectCounter()
+	allocs := testing.AllocsPerRun(50, func() {
+		oc.Add(&vpa)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs in ObjectCounter.Add for standard mode/api, got %v", allocs)
+	}
+
+	// Verify custom mode and empty apiVersion fall back cleanly via oc.extra and Observe().
+	customMode := vpa_types.UpdateMode("customMode")
+	customVPA := model.Vpa{
+		APIVersion: "",
+		UpdateMode: &customMode,
+	}
+	oc.Add(&customVPA)
+	oc.Observe()
+	collectMetricsAndVerifyCount(t, "api=v1,has_recommendation=false,matches_pods=true,unsupported_config=false,update_mode="+string(mode)+",", 51)
+	collectMetricsAndVerifyCount(t, "api=,has_recommendation=false,matches_pods=true,unsupported_config=false,update_mode="+string(customMode)+",", 1)
+}

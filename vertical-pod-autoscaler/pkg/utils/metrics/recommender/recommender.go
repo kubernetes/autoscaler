@@ -18,7 +18,6 @@ limitations under the License.
 package recommender
 
 import (
-	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -99,6 +98,52 @@ var (
 	)
 )
 
+const objectCounterCombosPerMode = 2 * 3 * 2 * 2
+
+var (
+	boolLabels       = [2]string{"false", "true"}
+	apiVersionLabels = [3]apiVersion{v1beta1, v1beta2, v1}
+	knownUpdateModes = initKnownUpdateModes()
+)
+
+func initKnownUpdateModes() []string {
+	raw := vpa_types.GetUpdateModes()
+	modes := make([]string, 0, len(raw))
+	for m := range raw {
+		modes = append(modes, string(m))
+	}
+	return modes
+}
+
+func knownModeIndex(mode string) int {
+	for i, m := range knownUpdateModes {
+		if m == mode {
+			return i
+		}
+	}
+	return -1
+}
+
+func apiVersionIndex(api apiVersion) int {
+	switch api {
+	case v1beta1:
+		return 0
+	case v1beta2:
+		return 1
+	case v1:
+		return 2
+	default:
+		return -1
+	}
+}
+
+func boolIndex(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 type objectCounterKey struct {
 	mode              string
 	has               bool
@@ -109,8 +154,11 @@ type objectCounterKey struct {
 
 // ObjectCounter helps split all VPA objects into buckets
 type ObjectCounter struct {
-	cnt   map[objectCounterKey]int
-	mutex sync.RWMutex
+	// counts stores fixed buckets for known update modes (<= 8) x 24 bool/api combos,
+	// avoiding allocating and hashing a ~144-entry map on every reconciliation tick.
+	counts [8][objectCounterCombosPerMode]int
+	extra  map[objectCounterKey]int
+	mutex  sync.RWMutex
 }
 
 // Register initializes all metrics for VPA Recommender
@@ -140,30 +188,28 @@ func RecordMetricsServerResponse(err error, clientName string) {
 
 // NewObjectCounter creates a new helper to split VPA objects into buckets
 func NewObjectCounter() *ObjectCounter {
-	obj := ObjectCounter{
-		cnt: make(map[objectCounterKey]int),
-	}
-
-	// initialize with empty data so we can clean stale gauge values in Observe
-	for m := range vpa_types.GetUpdateModes() {
-		for _, h := range []bool{false, true} {
-			for _, api := range []apiVersion{v1beta1, v1beta2, v1} {
-				for _, mp := range []bool{false, true} {
-					for _, uc := range []bool{false, true} {
-						obj.cnt[objectCounterKey{
-							mode:              string(m),
-							has:               h,
-							apiVersion:        api,
-							matchesPods:       mp,
-							unsupportedConfig: uc,
-						}] = 0
+	obj := &ObjectCounter{}
+	if len(knownUpdateModes) > len(obj.counts) {
+		obj.extra = make(map[objectCounterKey]int)
+		for _, m := range knownUpdateModes[len(obj.counts):] {
+			for _, h := range []bool{false, true} {
+				for _, api := range apiVersionLabels {
+					for _, mp := range []bool{false, true} {
+						for _, uc := range []bool{false, true} {
+							obj.extra[objectCounterKey{
+								mode:              m,
+								has:               h,
+								apiVersion:        api,
+								matchesPods:       mp,
+								unsupportedConfig: uc,
+							}] = 0
+						}
 					}
 				}
 			}
 		}
 	}
-
-	return &obj
+	return obj
 }
 
 // Add updates the helper state to include the given VPA object
@@ -173,15 +219,34 @@ func (oc *ObjectCounter) Add(vpa *model.Vpa) {
 		mode = *vpa.UpdateMode
 	}
 
+	modeStr := string(mode)
+	has := vpa.HasRecommendation()
+	api := apiVersion(vpa.APIVersion)
+	matchesPods := vpa.HasMatchedPods()
+	unsupported := vpa.ConditionActive(vpa_types.ConfigUnsupported)
+
+	mIdx := knownModeIndex(modeStr)
+	apiIdx := apiVersionIndex(api)
+	if mIdx >= 0 && mIdx < len(oc.counts) && apiIdx >= 0 {
+		slot := ((boolIndex(has)*len(apiVersionLabels)+apiIdx)*2+boolIndex(matchesPods))*2 + boolIndex(unsupported)
+		oc.mutex.Lock()
+		oc.counts[mIdx][slot]++
+		oc.mutex.Unlock()
+		return
+	}
+
 	key := objectCounterKey{
-		mode:              string(mode),
-		has:               vpa.HasRecommendation(),
-		apiVersion:        apiVersion(vpa.APIVersion),
-		matchesPods:       vpa.HasMatchedPods(),
-		unsupportedConfig: vpa.ConditionActive(vpa_types.ConfigUnsupported),
+		mode:              modeStr,
+		has:               has,
+		apiVersion:        api,
+		matchesPods:       matchesPods,
+		unsupportedConfig: unsupported,
 	}
 	oc.mutex.Lock()
-	oc.cnt[key]++
+	if oc.extra == nil {
+		oc.extra = make(map[objectCounterKey]int)
+	}
+	oc.extra[key]++
 	oc.mutex.Unlock()
 }
 
@@ -189,13 +254,34 @@ func (oc *ObjectCounter) Add(vpa *model.Vpa) {
 func (oc *ObjectCounter) Observe() {
 	oc.mutex.RLock()
 	defer oc.mutex.RUnlock()
-	for k, v := range oc.cnt {
+	for mIdx, modeStr := range knownUpdateModes {
+		if mIdx >= len(oc.counts) {
+			break
+		}
+		for h := range 2 {
+			for apiIdx, api := range apiVersionLabels {
+				for mp := range 2 {
+					for uc := range 2 {
+						slot := ((h*len(apiVersionLabels)+apiIdx)*2+mp)*2 + uc
+						vpaObjectCount.WithLabelValues(
+							modeStr,
+							boolLabels[h],
+							string(api),
+							boolLabels[mp],
+							boolLabels[uc],
+						).Set(float64(oc.counts[mIdx][slot]))
+					}
+				}
+			}
+		}
+	}
+	for k, v := range oc.extra {
 		vpaObjectCount.WithLabelValues(
 			k.mode,
-			fmt.Sprintf("%v", k.has),
+			boolLabels[boolIndex(k.has)],
 			string(k.apiVersion),
-			fmt.Sprintf("%v", k.matchesPods),
-			fmt.Sprintf("%v", k.unsupportedConfig),
+			boolLabels[boolIndex(k.matchesPods)],
+			boolLabels[boolIndex(k.unsupportedConfig)],
 		).Set(float64(v))
 	}
 }

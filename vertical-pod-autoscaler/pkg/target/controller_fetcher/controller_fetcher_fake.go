@@ -30,6 +30,14 @@ func (FakeControllerFetcher) FindTopMostWellKnownOrScalable(_ context.Context, c
 	return controller, nil
 }
 
+// FindTopMostWellKnownOrScalableValue implements ValueControllerFetcher without heap-allocating ControllerKeyWithAPIVersion.
+func (FakeControllerFetcher) FindTopMostWellKnownOrScalableValue(_ context.Context, controller ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error) {
+	if controller.Kind == "Node" {
+		return ControllerKeyWithAPIVersion{}, false, ErrNodeInvalidOwner
+	}
+	return controller, true, nil
+}
+
 // NilControllerFetcher is a fake ControllerFetcher which always returns 'nil'
 type NilControllerFetcher struct{}
 
@@ -38,4 +46,13 @@ func (NilControllerFetcher) FindTopMostWellKnownOrScalable(_ context.Context, _ 
 	return nil, nil
 }
 
-var _ ControllerFetcher = &FakeControllerFetcher{}
+// FindTopMostWellKnownOrScalableValue implements ValueControllerFetcher without heap-allocating ControllerKeyWithAPIVersion.
+func (NilControllerFetcher) FindTopMostWellKnownOrScalableValue(_ context.Context, _ ControllerKeyWithAPIVersion) (ControllerKeyWithAPIVersion, bool, error) {
+	return ControllerKeyWithAPIVersion{}, false, nil
+}
+
+var (
+	_ ControllerFetcher      = &FakeControllerFetcher{}
+	_ ValueControllerFetcher = FakeControllerFetcher{}
+	_ ValueControllerFetcher = NilControllerFetcher{}
+)
