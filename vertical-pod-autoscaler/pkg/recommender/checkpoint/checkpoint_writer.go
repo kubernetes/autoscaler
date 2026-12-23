@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -46,7 +47,7 @@ type checkpointWriter struct {
 }
 
 // containersAggregateMap groups containers that contribute to the same usage
-// aggregate. Replicas with the same labels and container names share a key.
+// aggregate, excluding finished pods. Replicas with the same labels and container names share a key.
 type containersAggregateMap map[model.AggregateStateKey][]*model.ContainerState
 
 // NewCheckpointWriter returns new instance of a CheckpointWriter
@@ -151,6 +152,9 @@ func (writer *checkpointWriter) StoreCheckpoints(ctx context.Context, concurrent
 func groupContainersByAggregate(cluster model.ClusterState) containersAggregateMap {
 	groups := make(containersAggregateMap)
 	for _, pod := range cluster.Pods() {
+		if pod.Phase == corev1.PodSucceeded || pod.Phase == corev1.PodFailed {
+			continue
+		}
 		for name, container := range pod.Containers {
 			key := cluster.MakeAggregateStateKey(pod, name)
 			groups[key] = append(groups[key], container)
@@ -160,12 +164,12 @@ func groupContainersByAggregate(cluster model.ClusterState) containersAggregateM
 }
 
 // buildAggregateContainerStateMap merges a VPAs usage history for checkpointing,
-// excluding current memory peaks.
+// excluding current memory peaks of unfinished pods.
 func buildAggregateContainerStateMap(vpa *model.Vpa, containers containersAggregateMap, now time.Time) map[string]*model.AggregateContainerState {
 	states := vpa.AggregateStateByContainerName()
 	// Note: the memory peak from the current (ongoing) aggregation interval is not included in the
 	// checkpoint to avoid having multiple peaks in the same interval after the state is restored from
-	// the checkpoint. Therefore we are extracting the current peak from all containers.
+	// the checkpoint. Therefore we are extracting the current peak from containers of unfinished pods.
 	for key := range vpa.AggregationKeys() {
 		state, exists := states[key.ContainerName()]
 		if !exists {
