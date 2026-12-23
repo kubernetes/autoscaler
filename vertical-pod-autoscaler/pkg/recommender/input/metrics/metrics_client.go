@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -50,16 +51,16 @@ type MetricsClient interface {
 
 type metricsClient struct {
 	source     PodMetricsLister
-	namespace  string
+	namespaces []string
 	clientName string
 }
 
 // NewMetricsClient creates new instance of MetricsClient, which is used by recommender.
-// namespace limits queries to particular namespace, use corev1.NamespaceAll to select all namespaces.
-func NewMetricsClient(source PodMetricsLister, namespace, clientName string) MetricsClient {
+// namespaces limits queries to particular namespaces, use []string{corev1.NamespaceAll} to select all namespaces.
+func NewMetricsClient(source PodMetricsLister, namespaces []string, clientName string) MetricsClient {
 	return &metricsClient{
 		source:     source,
-		namespace:  namespace,
+		namespaces: namespaces,
 		clientName: clientName,
 	}
 }
@@ -67,20 +68,25 @@ func NewMetricsClient(source PodMetricsLister, namespace, clientName string) Met
 func (c *metricsClient) GetContainersMetrics(ctx context.Context) ([]*ContainerMetricsSnapshot, error) {
 	var metricsSnapshots []*ContainerMetricsSnapshot
 
-	podMetricsList, err := c.source.List(ctx, c.namespace, metav1.ListOptions{})
-	recommender_metrics.RecordMetricsServerResponse(err, c.clientName)
-	if err != nil {
-		return nil, err
-	}
-	if c.namespace == corev1.NamespaceAll {
-		klog.V(3).InfoS("podMetrics retrieved for all namespaces", "podMetrics", len(podMetricsList.Items))
-	} else {
-		klog.V(3).InfoS("podMetrics retrieved", "namespace", c.namespace, "podMetrics", len(podMetricsList.Items))
-	}
+	for _, namespace := range c.namespaces {
+		podMetricsList, err := c.source.List(ctx, namespace, metav1.ListOptions{})
+		recommender_metrics.RecordMetricsServerResponse(err, c.clientName)
+		if err != nil {
+			if len(c.namespaces) > 1 {
+				err = fmt.Errorf("listing pod metrics in namespace %q: %w", namespace, err)
+			}
+			return nil, err
+		}
+		if namespace == corev1.NamespaceAll {
+			klog.V(3).InfoS("podMetrics retrieved for all namespaces", "podMetrics", len(podMetricsList.Items))
+		} else {
+			klog.V(3).InfoS("podMetrics retrieved", "namespace", namespace, "podMetrics", len(podMetricsList.Items))
+		}
 
-	for _, podMetrics := range podMetricsList.Items {
-		metricsSnapshotsForPod := createContainerMetricsSnapshots(podMetrics)
-		metricsSnapshots = append(metricsSnapshots, metricsSnapshotsForPod...)
+		for _, podMetrics := range podMetricsList.Items {
+			metricsSnapshotsForPod := createContainerMetricsSnapshots(podMetrics)
+			metricsSnapshots = append(metricsSnapshots, metricsSnapshotsForPod...)
+		}
 	}
 	return metricsSnapshots, nil
 }

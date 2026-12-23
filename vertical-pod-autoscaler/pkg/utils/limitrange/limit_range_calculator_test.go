@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
 
@@ -40,7 +41,7 @@ func TestNewNoopLimitsChecker(t *testing.T) {
 func TestNoLimitRange(t *testing.T) {
 	cs := fake.NewClientset()
 	factory := informers.NewSharedInformerFactory(cs, 0)
-	lc, err := NewLimitsRangeCalculator(factory)
+	lc, err := NewLimitsRangeCalculator(multinamespace.FromFactory(factory))
 
 	if assert.NoError(t, err) {
 		limitRange, err := lc.GetContainerLimitRangeItem(testNamespace)
@@ -135,7 +136,7 @@ func TestGetContainerLimitRangeItem(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewClientset(tc.limitRanges...)
 			factory := informers.NewSharedInformerFactory(cs, 0)
-			lc, err := NewLimitsRangeCalculator(factory)
+			lc, err := NewLimitsRangeCalculator(multinamespace.FromFactory(factory))
 
 			factory.Start(t.Context().Done())
 			_ = factory.WaitForCacheSync(t.Context().Done())
