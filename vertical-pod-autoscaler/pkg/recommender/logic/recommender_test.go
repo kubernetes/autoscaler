@@ -18,9 +18,12 @@ package logic
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 )
 
@@ -184,6 +187,83 @@ func TestMapToListOfRecommendedContainerResources(t *testing.T) {
 				assert.Equal(t, int64(tc.resources[containerName].Target[model.ResourceCPU]), outRecommendation.Target.Cpu().MilliValue())
 				assert.Equal(t, int64(tc.resources[containerName].Target[model.ResourceMemory]), outRecommendation.Target.Memory().Value())
 			}
+		})
+	}
+}
+
+// The container needs 6 * 1.15 = 6.9 cores and GB in total. Its extra node
+// allocatable resources are taken out of that, down to the minimum.
+func TestExtraNodeAllocatableResourcesTakenOutOfRecommendation(t *testing.T) {
+	// The default settings of the recommender.
+	config := RecommendationConfig{
+		SafetyMarginFraction:       0.15,
+		PodMinCPUMillicores:        25,
+		PodMinMemoryMb:             250,
+		TargetCPUPercentile:        0.9,
+		LowerBoundCPUPercentile:    0.5,
+		UpperBoundCPUPercentile:    0.95,
+		ConfidenceIntervalCPU:      defaultConfidenceInterval,
+		TargetMemoryPercentile:     0.9,
+		LowerBoundMemoryPercentile: 0.5,
+		UpperBoundMemoryPercentile: 0.95,
+		ConfidenceIntervalMemory:   defaultConfidenceInterval,
+	}
+	// A container that used 6 cores and 6 GB every minute of one week.
+	s := model.NewAggregateContainerState()
+	for minutes := 0; minutes <= 7*24*60; minutes++ {
+		timestamp := anyTime.Add(time.Duration(minutes) * time.Minute)
+		s.AddSample(&model.ContainerUsageSample{MeasureStart: timestamp, Usage: model.CPUAmountFromCores(6), Resource: model.ResourceCPU})
+		s.AddSample(&model.ContainerUsageSample{MeasureStart: timestamp, Usage: model.MemoryAmountFromBytes(6e9), Resource: model.ResourceMemory})
+	}
+	recommend := func(t *testing.T, gateEnabled bool, extra model.Resources) RecommendedContainerResources {
+		featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.ExtraNodeAllocatableResources, gateEnabled)
+		s.MinExtraNodeAllocatable = extra
+		return CreatePodResourceRecommender(config).GetRecommendedPodResources(model.ContainerNameToAggregateStateMap{"container-1": s})["container-1"]
+	}
+	total := recommend(t, true, nil)
+	maxRelativeError := 0.05 // Allow 5% relative error to account for histogram rounding.
+	assert.InEpsilon(t, 6.9, model.CoresFromCPUAmount(total.Target[model.ResourceCPU]), maxRelativeError)
+	assert.InEpsilon(t, 6.9e9, model.BytesFromMemoryAmount(total.Target[model.ResourceMemory]), maxRelativeError)
+	minimum := model.Resources{
+		model.ResourceCPU:    model.CPUAmountFromCores(0.025),
+		model.ResourceMemory: model.MemoryAmountFromBytes(250 * 1024 * 1024),
+	}
+
+	four := model.Resources{model.ResourceCPU: model.CPUAmountFromCores(4), model.ResourceMemory: model.MemoryAmountFromBytes(4e9)}
+	ten := model.Resources{model.ResourceCPU: model.CPUAmountFromCores(10), model.ResourceMemory: model.MemoryAmountFromBytes(10e9)}
+	minusFour := func(resources model.Resources) model.Resources {
+		return model.Resources{
+			model.ResourceCPU:    resources[model.ResourceCPU] - four[model.ResourceCPU],
+			model.ResourceMemory: resources[model.ResourceMemory] - four[model.ResourceMemory],
+		}
+	}
+	testCases := []struct {
+		name        string
+		gateEnabled bool
+		extra       model.Resources
+		want        RecommendedContainerResources
+	}{
+		{
+			name:        "extra resources below the recommendation",
+			gateEnabled: true,
+			extra:       four,
+			want:        RecommendedContainerResources{Target: minusFour(total.Target), LowerBound: minusFour(total.LowerBound), UpperBound: minusFour(total.UpperBound)},
+		},
+		{
+			name:        "extra resources above the recommendation",
+			gateEnabled: true,
+			extra:       ten,
+			want:        RecommendedContainerResources{Target: minimum, LowerBound: minimum, UpperBound: minimum},
+		},
+		{
+			name:  "feature gate disabled",
+			extra: four,
+			want:  total,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, recommend(t, tc.gateEnabled, tc.extra))
 		})
 	}
 }
