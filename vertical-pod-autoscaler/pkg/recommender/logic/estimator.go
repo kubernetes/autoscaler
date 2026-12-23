@@ -192,16 +192,28 @@ func getConfidence(s *model.AggregateContainerState, confidenceInterval time.Dur
 	return math.Min(lifespanInDays, samplesAmount)
 }
 
+// scaleByConfidence returns base * (1 + multiplier/confidence)^exponent.
+// With no history the factor is +Inf for a positive exponent. The result is
+// then the maximum resource amount, also when base is zero (as it is for an
+// empty histogram): 0 * +Inf is NaN, which has no defined ResourceAmount.
+func scaleByConfidence(base model.ResourceAmount, multiplier, exponent, confidence float64) model.ResourceAmount {
+	factor := math.Pow(1.+multiplier/confidence, exponent)
+	if math.IsInf(factor, 1) {
+		return model.MaxResourceAmount
+	}
+	return model.ScaleResource(base, factor)
+}
+
 func (e *cpuConfidenceMultiplier) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	confidence := getConfidence(s, e.confidenceInterval)
 	base := e.baseEstimator.GetCPUEstimation(s)
-	return model.ScaleResource(base, math.Pow(1.+e.multiplier/confidence, e.exponent))
+	return scaleByConfidence(base, e.multiplier, e.exponent, confidence)
 }
 
 func (e *memoryConfidenceMultiplier) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
 	confidence := getConfidence(s, e.confidenceInterval)
 	base := e.baseEstimator.GetMemoryEstimation(s)
-	return model.ScaleResource(base, math.Pow(1.+e.multiplier/confidence, e.exponent))
+	return scaleByConfidence(base, e.multiplier, e.exponent, confidence)
 }
 
 // WithCPUMinResource returns a CPUEstimator that returns at least minResource

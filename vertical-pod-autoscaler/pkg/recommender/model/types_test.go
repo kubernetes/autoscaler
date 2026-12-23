@@ -17,6 +17,7 @@ limitations under the License.
 package model
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -744,6 +745,11 @@ func TestResourceAmountFromFloat(t *testing.T) {
 		{
 			name:   "very small negative number should return zero",
 			amount: -0.0001,
+			want:   ResourceAmount(0),
+		},
+		{
+			name:   "not a number should return zero",
+			amount: math.NaN(),
 			want:   ResourceAmount(0),
 		},
 	}
