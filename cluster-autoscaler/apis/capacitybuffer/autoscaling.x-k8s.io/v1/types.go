@@ -22,7 +22,6 @@ import (
 )
 
 // +genclient
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:path=capacitybuffers,scope=Namespaced,shortName=cb
@@ -181,7 +180,7 @@ type CapacityBufferStatus struct {
 	ReadyReplicas *int32 `json:"readyReplicas,omitempty"`
 }
 
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+// +kubebuilder:object:root=true
 
 // CapacityBufferList contains a list of CapacityBuffer objects.
 type CapacityBufferList struct {
