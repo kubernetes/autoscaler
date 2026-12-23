@@ -226,7 +226,12 @@ type ScalableCapacityBufferSpec struct {
     Selector *metav1.LabelSelector `json:"selector,omitempty"`
 
     // ProvisioningStrategy defines how infrastructure capacity is backed.
-    // This field is immutable once set.
+    // This field is immutable after creation.
+    // Defaults to "buffer.x-k8s.io/active-capacity" (matching CapacityBuffer) so the field
+    // always exists on stored objects and the self == oldSelf CEL transition rule applies
+    // even when omitted at creation (preventing an omitted -> set bypass).
+    // +kubebuilder:default="buffer.x-k8s.io/active-capacity"
+    // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="ProvisioningStrategy is immutable"
     // +optional
     ProvisioningStrategy string `json:"provisioningStrategy,omitempty"`
