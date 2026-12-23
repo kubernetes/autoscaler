@@ -41,7 +41,9 @@ func ContainerRequestsAndLimits(containerName string, pod *corev1.Pod) (requests
 		return requests, limits
 	}
 
-	klog.V(6).InfoS("Container resources not found in containerStatus for container. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "container", containerName, "containerStatus", cs)
+	if klog.V(6).Enabled() {
+		klog.V(6).InfoS("Container resources not found in containerStatus for container. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "container", containerName, "containerStatus", cs)
+	}
 	container := findContainer(containerName, pod)
 	if container != nil {
 		metrics_resources.RecordGetResourcesCount(metrics_resources.PodSpecContainer)
@@ -70,7 +72,9 @@ func InitContainerRequestsAndLimits(initContainerName string, pod *corev1.Pod) (
 		return requests, limits
 	}
 
-	klog.V(6).InfoS("initContainer resources not found in initContainerStatus for initContainer. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "initContainer", initContainerName, "initContainerStatus", cs)
+	if klog.V(6).Enabled() {
+		klog.V(6).InfoS("initContainer resources not found in initContainerStatus for initContainer. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "initContainer", initContainerName, "initContainerStatus", cs)
+	}
 	initContainer := findInitContainer(initContainerName, pod)
 	if initContainer != nil {
 		metrics_resources.RecordGetResourcesCount(metrics_resources.PodSpecInitContainer)
@@ -82,9 +86,95 @@ func InitContainerRequestsAndLimits(initContainerName string, pod *corev1.Pod) (
 	return requests, limits
 }
 
+// ContainerCPUAndMemoryRequests extracts CPU (millicores) and memory (bytes)
+// requests for a known container spec pointer without deep-copying ResourceList
+// maps. If counts is non-nil, the resource source increment is batched into it;
+// otherwise it is recorded directly.
+func ContainerCPUAndMemoryRequests(pod *corev1.Pod, container *corev1.Container, containerIdx int, isInit bool, counts *metrics_resources.SourceCounts) (cpuMillicores int64, memoryBytes int64) {
+	if pod == nil || container == nil {
+		return 0, 0
+	}
+	var requests corev1.ResourceList
+	if isInit {
+		cs := initContainerStatusAt(container.Name, containerIdx, pod)
+		if cs != nil && cs.Resources != nil {
+			if counts != nil {
+				counts.Record(metrics_resources.InitContainerStatus)
+			} else {
+				metrics_resources.RecordGetResourcesCount(metrics_resources.InitContainerStatus)
+			}
+			requests = cs.Resources.Requests
+		} else {
+			if klog.V(6).Enabled() {
+				klog.V(6).InfoS("initContainer resources not found in initContainerStatus for initContainer. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "initContainer", container.Name, "initContainerStatus", cs)
+			}
+			if counts != nil {
+				counts.Record(metrics_resources.PodSpecInitContainer)
+			} else {
+				metrics_resources.RecordGetResourcesCount(metrics_resources.PodSpecInitContainer)
+			}
+			requests = container.Resources.Requests
+		}
+	} else {
+		cs := containerStatusAt(container.Name, containerIdx, pod)
+		if cs != nil && cs.Resources != nil {
+			if counts != nil {
+				counts.Record(metrics_resources.ContainerStatus)
+			} else {
+				metrics_resources.RecordGetResourcesCount(metrics_resources.ContainerStatus)
+			}
+			requests = cs.Resources.Requests
+		} else {
+			if klog.V(6).Enabled() {
+				klog.V(6).InfoS("Container resources not found in containerStatus for container. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "container", container.Name, "containerStatus", cs)
+			}
+			if counts != nil {
+				counts.Record(metrics_resources.PodSpecContainer)
+			} else {
+				metrics_resources.RecordGetResourcesCount(metrics_resources.PodSpecContainer)
+			}
+			requests = container.Resources.Requests
+		}
+	}
+	if len(requests) > 0 {
+		if cpuQty, ok := requests[corev1.ResourceCPU]; ok {
+			cpuMillicores = cpuQty.MilliValue()
+		}
+		if memQty, ok := requests[corev1.ResourceMemory]; ok {
+			memoryBytes = memQty.Value()
+		}
+	}
+	return cpuMillicores, memoryBytes
+}
+
+// RecordInitContainerResourceSource records the resource source metric for an
+// init container without allocating or parsing resource quantities.
+func RecordInitContainerResourceSource(pod *corev1.Pod, initContainer *corev1.Container, containerIdx int, counts *metrics_resources.SourceCounts) {
+	if pod == nil || initContainer == nil {
+		return
+	}
+	cs := initContainerStatusAt(initContainer.Name, containerIdx, pod)
+	if cs != nil && cs.Resources != nil {
+		if counts != nil {
+			counts.Record(metrics_resources.InitContainerStatus)
+		} else {
+			metrics_resources.RecordGetResourcesCount(metrics_resources.InitContainerStatus)
+		}
+		return
+	}
+	if klog.V(6).Enabled() {
+		klog.V(6).InfoS("initContainer resources not found in initContainerStatus for initContainer. Falling back to resources defined in the pod spec. This is expected for clusters with in-place pod updates feature disabled.", "initContainer", initContainer.Name, "initContainerStatus", cs)
+	}
+	if counts != nil {
+		counts.Record(metrics_resources.PodSpecInitContainer)
+	} else {
+		metrics_resources.RecordGetResourcesCount(metrics_resources.PodSpecInitContainer)
+	}
+}
+
 func findContainer(containerName string, pod *corev1.Pod) *corev1.Container {
-	for i, container := range pod.Spec.Containers {
-		if container.Name == containerName {
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == containerName {
 			return &pod.Spec.Containers[i]
 		}
 	}
@@ -92,17 +182,43 @@ func findContainer(containerName string, pod *corev1.Pod) *corev1.Container {
 }
 
 func findInitContainer(initContainerName string, pod *corev1.Pod) *corev1.Container {
-	for i, initContainer := range pod.Spec.InitContainers {
-		if initContainer.Name == initContainerName {
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name == initContainerName {
 			return &pod.Spec.InitContainers[i]
 		}
 	}
 	return nil
 }
 
+func containerStatusAt(containerName string, idx int, pod *corev1.Pod) *corev1.ContainerStatus {
+	statuses := pod.Status.ContainerStatuses
+	if idx >= 0 && idx < len(statuses) && statuses[idx].Name == containerName {
+		return &statuses[idx]
+	}
+	for i := range statuses {
+		if statuses[i].Name == containerName {
+			return &statuses[i]
+		}
+	}
+	return nil
+}
+
+func initContainerStatusAt(initContainerName string, idx int, pod *corev1.Pod) *corev1.ContainerStatus {
+	statuses := pod.Status.InitContainerStatuses
+	if idx >= 0 && idx < len(statuses) && statuses[idx].Name == initContainerName {
+		return &statuses[idx]
+	}
+	for i := range statuses {
+		if statuses[i].Name == initContainerName {
+			return &statuses[i]
+		}
+	}
+	return nil
+}
+
 func containerStatusFor(containerName string, pod *corev1.Pod) *corev1.ContainerStatus {
-	for i, containerStatus := range pod.Status.ContainerStatuses {
-		if containerStatus.Name == containerName {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == containerName {
 			return &pod.Status.ContainerStatuses[i]
 		}
 	}
@@ -110,8 +226,8 @@ func containerStatusFor(containerName string, pod *corev1.Pod) *corev1.Container
 }
 
 func initContainerStatusFor(initContainerName string, pod *corev1.Pod) *corev1.ContainerStatus {
-	for i, initContainerStatus := range pod.Status.InitContainerStatuses {
-		if initContainerStatus.Name == initContainerName {
+	for i := range pod.Status.InitContainerStatuses {
+		if pod.Status.InitContainerStatuses[i].Name == initContainerName {
 			return &pod.Status.InitContainerStatuses[i]
 		}
 	}
