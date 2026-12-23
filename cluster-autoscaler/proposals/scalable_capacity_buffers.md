@@ -166,9 +166,10 @@ To overcome these limitations, we recommend introducing
 Kubernetes `/scale` subresource and features deterministic label selector
 derivation.
 
-`ScalableCapacityBuffer` is designed to resemble the core `CapacityBuffer` API
-as closely as possible, preserving familiar configuration patterns. However,
-there are three intentional schema modifications that distinguish it:
+`ScalableCapacityBuffer` is designed to resemble the GA `CapacityBuffer`
+(`autoscaling.x-k8s.io/v1`) API as closely as possible, preserving familiar
+configuration patterns. However, there are four intentional schema modifications
+that distinguish it:
 
 1.  **Lack of `percentage` Field:** Proportional scaling rules are omitted
     because dynamic replica calculations are handled externally by HPA or custom
@@ -184,12 +185,12 @@ there are three intentional schema modifications that distinguish it:
     objects so `GET /scale` (`ScaleREST.Get` in `apiextensions-apiserver`) never
     fails with HTTP 500 (`the spec replicas field ".spec.replicas" does not
     exist`)—something `CapacityBuffer` cannot safely add without breaking
-    `limits`-only buffers (`min(1, limitsReplicas) == 1`) and zero-target
-    `percentage`-only buffers (`max(1, 0) == 1`). Defaulting to `1` rather than
-    `0` is also required for HPA bootstrap: when a newly created HPA observes
-    `spec.replicas == 0` without a prior `ScaledToZero=True` condition, it
-    treats the target as manually paused and sets
-    `ScalingActive=False (ScalingDisabled)` (even on Kubernetes v1.37+ with
+    `limits`-only buffers (`min(1, limitsReplicas) == 1`), zero-target
+    `percentage`-only buffers (`max(1, 0) == 1`), and `AtLeastOneOf` validation.
+    Defaulting to `1` rather than `0` is also required for HPA bootstrap: when a
+    newly created HPA observes `spec.replicas == 0` without a prior
+    `ScaledToZero=True` condition, it treats the target as manually paused and
+    sets `ScalingActive=False (ScalingDisabled)` (even on Kubernetes v1.37+ with
     `HPAScaleToZero` enabled and `minReplicas: 0`). Starting at `1` allows HPA
     to evaluate metrics immediately and—when `minReplicas: 0` is configured—to
     scale `1 -> 0` itself, recording `ScaledToZero=True` so subsequent `0 -> N`
@@ -197,13 +198,16 @@ there are three intentional schema modifications that distinguish it:
     dormant KEDA-managed target can still explicitly set `spec.replicas: 0`
     (note that omitting `spec.replicas` will request 1 buffer unit until an
     attached HPA scales it down after `scaleDown.stabilizationWindowSeconds`).
-4.  **Identical Status Behavior:** The `.status` structure and semantics remain
-    identical to `CapacityBuffer`, reflecting the actual provisioned replicas
-    and observed conditions.
+4.  **Selector Fields & Aligned Status:** Adds optional `.spec.selector` and
+    `.status.selector` to satisfy the Kubernetes `/scale` subresource contract,
+    while keeping the remaining `.status` fields (`replicas`, `readyReplicas`,
+    `podTemplateRef`, `podTemplateGeneration`, `provisioningStrategy`, and
+    `conditions`) aligned with `CapacityBuffer` `v1`.
 
 ### 4.1 Core API Specification
 
 ```go
+// +groupName=autoscaling.x-k8s.io
 package v1alpha1
 
 import (
@@ -211,6 +215,7 @@ import (
 )
 
 // ScalableCapacityBufferSpec defines the desired state of ScalableCapacityBuffer.
+// +kubebuilder:validation:ExactlyOneOf=podTemplateRef;scalableRef
 type ScalableCapacityBufferSpec struct {
     // Replicas is the desired number of buffer units.
     // This field is mutated directly by external controllers (HPA/KEDA) via the /scale subresource.
@@ -225,15 +230,15 @@ type ScalableCapacityBufferSpec struct {
 
     // PodTemplateRef references a standalone PodTemplate resource in the same namespace
     // defining the shape (CPU, memory, GPU, tolerations) of a single buffer unit.
-    // Mutually exclusive with ScalableRef.
+    // Exactly one of `podTemplateRef`, `scalableRef` must be specified.
     // +optional
-    PodTemplateRef *LocalObjectReference `json:"podTemplateRef,omitempty"`
+    PodTemplateRef *LocalObjectRef `json:"podTemplateRef,omitempty"`
 
     // ScalableRef references an existing Kubernetes workload (Deployment, StatefulSet, ReplicaSet)
     // in the same namespace. The controller extracts its Pod shape (.spec.template) and label selector.
-    // Mutually exclusive with PodTemplateRef.
+    // Exactly one of `podTemplateRef`, `scalableRef` must be specified.
     // +optional
-    ScalableRef *ObjectReference `json:"scalableRef,omitempty"`
+    ScalableRef *ScalableRef `json:"scalableRef,omitempty"`
 
     // Selector is an optional explicit label selector identifying the real workload pods
     // intended to consume this capacity buffer. Overrides automatic derivation.
@@ -252,26 +257,62 @@ type ScalableCapacityBufferSpec struct {
     ProvisioningStrategy string `json:"provisioningStrategy,omitempty"`
 }
 
-type LocalObjectReference struct {
+// LocalObjectRef contains the name of the object being referred to.
+type LocalObjectRef struct {
+    // +kubebuilder:validation:Required
+    // +kubebuilder:validation:MinLength=1
     Name string `json:"name"`
 }
 
-type ObjectReference struct {
-    APIVersion string `json:"apiVersion,omitempty"`
-    Kind       string `json:"kind"`
-    Name       string `json:"name"`
+// ScalableRef contains name, kind, and API group of an object that can be scaled
+// (matching CapacityBuffer v1).
+type ScalableRef struct {
+    // APIGroup of the scalable object. Empty string for the core API group.
+    // +optional
+    APIGroup string `json:"apiGroup,omitempty"`
+    // +kubebuilder:validation:Required
+    // +kubebuilder:validation:MinLength=1
+    Kind string `json:"kind"`
+    // +kubebuilder:validation:Required
+    // +kubebuilder:validation:MinLength=1
+    Name string `json:"name"`
 }
 
-// ScalableCapacityBufferStatus defines the observed state, identical in behavior to CapacityBuffer status.
+// ScalableCapacityBufferStatus mirrors CapacityBufferStatus with an added Selector field
+// for the /scale subresource.
 type ScalableCapacityBufferStatus struct {
-    // Replicas is the actual number of buffer units provisioned.
-    Replicas int32 `json:"replicas,omitempty"`
+    // PodTemplateRef is the observed reference to the PodTemplate used to provision the buffer.
+    // +optional
+    PodTemplateRef *LocalObjectRef `json:"podTemplateRef,omitempty"`
 
-    // Selector is the serialized label selector matching the buffered workload pods.
+    // Replicas is the actual number of buffer chunks targeted for provisioning.
+    // +optional
+    Replicas *int32 `json:"replicas,omitempty"`
+
+    // ReadyReplicas is the number of buffer chunks schedulable on existing nodes.
+    // +optional
+    ReadyReplicas *int32 `json:"readyReplicas,omitempty"`
+
+    // PodTemplateGeneration is the observed generation of the PodTemplate referenced by status.podTemplateRef.
+    // +optional
+    PodTemplateGeneration *int64 `json:"podTemplateGeneration,omitempty"`
+
+    // ProvisioningStrategy is the observed provisioning strategy used for the buffer.
+    // +optional
+    ProvisioningStrategy *string `json:"provisioningStrategy,omitempty"`
+
+    // Selector is the serialized label selector served by the /scale subresource.
     // Required to satisfy the Kubernetes /scale subresource contract for HPA compatibility.
+    // +optional
     Selector string `json:"selector,omitempty"`
 
-    Conditions []metav1.Condition `json:"conditions,omitempty"`
+    // Conditions provide a standard mechanism for reporting the buffer's state.
+    // +optional
+    // +patchMergeKey=type
+    // +patchStrategy=merge
+    // +listType=map
+    // +listMapKey=type
+    Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 ```
 
@@ -312,7 +353,9 @@ flowchart TD
     System-injected ephemeral labels (e.g., `pod-template-hash`,
     `controller-revision-hash`) are stripped so the selector remains invariant
     across application rollouts.
-4.  **Stage 4 (Fallback):** Populate empty string `""` if no labels exist.
+4.  **Stage 4 (Fallback):** Populate empty string `""` if no labels exist (see
+    Section 4.4 for the HPA empty-selector caveat and synthetic-selector
+    option).
 
 By populating `.status.selector`, external metrics collectors can automatically
 watch pod creation events matching that selector to compute real-time claim rate
@@ -406,7 +449,7 @@ template:
 ### 5.2 Step 2: The Scalable Buffer (`ScalableCapacityBuffer`)
 
 ```yaml
-apiVersion: buffer.x-k8s.io/v1alpha1
+apiVersion: autoscaling.x-k8s.io/v1alpha1
 kind: ScalableCapacityBuffer
 metadata:
   name: batch-worker-buffer
@@ -428,25 +471,26 @@ metadata:
   namespace: data-processing
 spec:
   scaleTargetRef:
-    apiVersion: buffer.x-k8s.io/v1alpha1
+    apiVersion: autoscaling.x-k8s.io/v1alpha1
     kind: ScalableCapacityBuffer
     name: batch-worker-buffer
-  minReplicas: 0 # Scales to 0 during zero pod scheduling activity
+  minReplicas: 0 # Scales to 0 during zero pod scheduling activity (requires HPAScaleToZero)
   maxReplicas: 50
   metrics:
   - type: External
     external:
       metric:
-        name: capacity_buffer_claim_rate # Measured rate of matching Pod creations
+        name: capacity_buffer_claim_rate # Measured rate of matching Pod creations (pods/sec)
         selector:
           matchLabels:
             buffer_name: batch-worker-buffer
       target:
-        type: Value
-        # Note: This target value must take into account the total time required for a newly
-        # provisioned node to become ready. This includes VM boot latency and the initialization
-        # time of any DaemonSet pods that must run before workloads can schedule.
-        value: "0.0167"
+        # AverageValue computes desiredReplicas = ceil(metricValue / averageValue) directly
+        # without querying live pods via status.selector (see Section 4.4).
+        # Here averageValue = 1 / L_r (e.g. 1 / 60s ≈ 0.0167 pods/sec per buffer unit),
+        # where L_r accounts for VM boot latency and DaemonSet initialization time.
+        type: AverageValue
+        averageValue: "0.0167"
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 0 # Instant scale-up upon claim surges
@@ -470,15 +514,15 @@ While `ScalableCapacityBuffer` acts as the user-facing, autoscaler-compatible
 facade, core foundational **`CapacityBuffer`** primitives remain essential in
 the architecture for three key reasons:
 
-### 6.1 Supporting Broader Provisioning Strategies
+### 6.1 Supporting Broader Provisioning Strategies and Buffer Modes
 
 A standardized buffer execution engine must support diverse infrastructure
-provisioning models. Furthermore, there might be provisioning strategies that
-are not a good fit for being scaled dynamically—for example, a one-shot buffer
-that provisions a dedicated block of extra capacity once during cluster
-initialization and never re-creates or scales it. A core `CapacityBuffer`
-primitive cleanly abstracts these varied execution mechanics away from the
-scaling facade.
+provisioning models and lifecycle modes. Furthermore, there are provisioning
+strategies and buffer modes that are not a good fit for being scaled
+dynamically—for example, one-shot/`refillStrategy` buffers (#10108) that
+provision a fixed block of capacity once and latch on consumption, or capped
+buffers. A core `CapacityBuffer` primitive cleanly abstracts these varied
+execution mechanics away from the scaling facade.
 
 ### 6.2 Handling Percentage-of-Workload Scaling
 
@@ -500,76 +544,91 @@ simulation, scheduler predicates, and node provisioning) to core
 
 --------------------------------------------------------------------------------
 
-## 7. Cluster Autoscaler Implementation Architecture
+## 7. Implementation Architecture (Cluster Autoscaler & Karpenter)
 
-When integrating `ScalableCapacityBuffer` with Kubernetes Cluster Autoscaler
-(CA), we evaluate two architectural implementation options.
+Because `ScalableCapacityBuffer` maps 1:1 to a `replicas`-only `CapacityBuffer`
+`v1`, we evaluate two architectural implementation options for backing it in
+Cluster Autoscaler (CA) and other `CapacityBuffer` consumers such as Karpenter.
 
 ```mermaid
 graph TD
     subgraph Control Plane
-        HPA[HorizontalPodAutoscaler] -->|PUT /scale replicas| SCB[ScalableCapacityBuffer API]
+        HPA[HPA / KEDA] -->|PUT/PATCH /scale replicas| SCB[ScalableCapacityBuffer API]
     end
 
     subgraph Option 1: In-Memory Injection
-        SCB -->|Watched directly| CA_Loop1[CA Control Loop]
-        CA_Loop1 -->|Computes virtual in-memory CBs| CASim1[CA Node Provisioning Simulation]
+        SCB -->|Watched directly| CA_Loop1[Autoscaler Control Loop]
+        CA_Loop1 -->|Computes virtual in-memory CBs| CASim1[Node Provisioning Simulation]
     end
 
-    subgraph Option 2: Persisted K8s API Server Objects
-        SCB -->|Controller posts/updates CRDs| K8sAPI[Kubernetes API Server]
-        K8sAPI -->|Separately watched/read| CA_Loop2[CA Control Loop]
-        CA_Loop2 --> CASim2[CA Node Provisioning Simulation]
+    subgraph Option 2: Shared Thin Controller over CapacityBuffer v1
+        SCB -->|Reconciles 1:1 replicas-only CB| Ctrl[Shared SCB Controller]
+        Ctrl -->|Creates/updates CapacityBuffer v1| K8sAPI[Kubernetes API Server]
+        K8sAPI -->|Watched natively| Backends[Cluster Autoscaler / Karpenter]
     end
 ```
 
-### 7.1 Option 1: In-Memory Virtual Injection (Recommended)
+### 7.1 Option 1: In-Memory Virtual Injection
 
-In this approach, the Cluster Autoscaler directly watches
-`ScalableCapacityBuffer` resources from the Kubernetes API server. When
-reconciling cluster headroom, the controller computes **virtual, in-memory
-`CapacityBuffer` objects** injected directly into the Cluster Autoscaler
-simulation engine. No intermediate resources are sent, posted, or created in the
-Kubernetes API server.
+In this approach, the autoscaler directly watches `ScalableCapacityBuffer`
+resources from the Kubernetes API server. When reconciling cluster headroom, it
+translates each `ScalableCapacityBuffer` into a **virtual, in-memory
+`CapacityBuffer`** fed directly into the existing provisioning core. No
+intermediate `CapacityBuffer` objects are persisted to the Kubernetes API
+server.
 
 *   **Primary Advantages:**
     *   **Minimal API Server Strain:** Eliminates write amplification.
-        High-frequency HPA scaling events update only `.spec.replicas` on the
-        single `ScalableCapacityBuffer` object without cascading CRUD operations
-        across secondary CRDs.
+        High-frequency HPA/KEDA scaling events update only `.spec.replicas` on
+        the single `ScalableCapacityBuffer` object without cascading writes to a
+        secondary CRD.
     *   **Zero Synchronization Latency:** Updates to buffer sizes take effect
-        instantaneously in the next CA reconciliation loop without waiting for
-        secondary controller watch propagation.
-    *   **Operational Simplicity:** Avoids garbage collection complexities,
-        orphaned objects, and controller race conditions.
+        immediately in the next reconciliation loop without waiting for a
+        secondary controller watch hop.
+    *   **Single-Object Lifecycle:** No secondary child objects to mirror status
+        from or garbage collect.
+*   **Trade-offs:**
+    *   **Per-Backend Integration:** Each autoscaler backend (Cluster
+        Autoscaler, Karpenter, etc.) needs to wire `ScalableCapacityBuffer`
+        watchers and status updates into its own buffer subsystem, even though
+        it reuses the same underlying provisioning core.
 
-### 7.2 Option 2: Persisted API Server CRD Management
+### 7.2 Option 2: Shared Thin Controller (Persisted `CapacityBuffer` `v1` Objects)
 
-In this alternative approach, the `ScalableCapacityBuffer` controller acts as an
-operator that explicitly creates, updates, and deletes real `CapacityBuffer`
-custom resources posted to the Kubernetes API server. These persisted objects
-are then separately watched and read within the Cluster Autoscaler control loop.
+In this approach, a standalone, backend-agnostic `ScalableCapacityBuffer`
+controller reconciles each `ScalableCapacityBuffer` 1:1 into a `replicas`-only
+`CapacityBuffer` (`autoscaling.x-k8s.io/v1`) owned via standard Kubernetes
+`ownerReferences`, and mirrors the child's status back. Cluster Autoscaler and
+Karpenter consume the resulting `CapacityBuffer` `v1` objects natively with zero
+changes to their core reconcilers.
 
-*   **Primary Advantage:**
-    *   **Standalone Controller Execution:** The `ScalableCapacityBuffer`
-        controller can run entirely outside of Cluster Autoscaler as an
-        independent control plane component, keeping the core CA codebase
-        untouched by high-level buffer management. Crucially, this means the
-        implementation could potentially be re-used across different autoscalers
-        (such as Cluster Autoscaler and Karpenter) while being parameterized
-        only by the list of supported scalable provisioning strategies.
-*   **Critical Disadvantages:**
-    *   **High API Server Load:** Rapid scaling events produce continuous
-        PUT/PATCH requests sent to the Kubernetes API server.
-    *   **Reconciliation Hop Latency:** Multi-controller watch loops introduce
-        delay between HPA scaling decisions and Cluster Autoscaler observation.
-    *   **Lifecycle Complexity:** Requires strict finalizer management to ensure
-        child `CapacityBuffer` CRDs are cleanly garbage collected when parent
-        objects are deleted or modified.
+*   **Primary Advantages:**
+    *   **Single Shared Implementation Across Backends:** One thin controller
+        serves both Cluster Autoscaler and Karpenter (and any future
+        `CapacityBuffer` `v1` consumer) without duplicating reconcilers or
+        adding a second CRD watcher to every backend—parameterized only by any
+        provider-specific `provisioningStrategy` validation if needed.
+    *   **Fast `v1alpha1` Iteration:** Keeps `ScalableCapacityBuffer` decoupled
+        from core autoscaler release cycles while `/scale` and selector
+        semantics mature.
+*   **Trade-offs:**
+    *   **Extra API Server Writes:** Scaling events result in an additional
+        `CapacityBuffer` update and status mirror cycle on the API server.
+    *   **Reconciliation Hop Latency:** Adds one controller watch/reconcile hop
+        between HPA/KEDA `/scale` updates and autoscaler observation (typically
+        small relative to node provisioning latency).
+    *   **Additional Control Plane Component:** Requires running the thin
+        controller alongside the autoscaler (though garbage collection is
+        handled cleanly via same-namespace `ownerReferences`).
 
-**Recommendation:** **Option 1 (In-Memory Virtual Injection)** is strongly
-recommended for mainstream open-source Cluster Autoscaler adoption due to its
-scalability, low control plane latency, and minimal footprint.
+**Comparison / Starting Point:** Both options are viable and share identical API
+semantics. Starting with **Option 2 (Shared Thin Controller)** is attractive for
+`v1alpha1` because it lets both Cluster Autoscaler and Karpenter support
+`ScalableCapacityBuffer` on top of GA `CapacityBuffer` `v1` without duplicating
+reconciler work, while **Option 1 (In-Memory Virtual Injection)** remains a
+natural optimization for backends that prefer to avoid secondary CRD writes and
+the extra watch hop at high scale. We welcome feedback from `sig-autoscaling`
+and Karpenter maintainers on which path to prioritize first.
 
 --------------------------------------------------------------------------------
 
@@ -628,32 +687,70 @@ evaluated during the design phase and explain why they are **not recommended**.
     *   **Option 4 (Coexisting Percentage and `/scale`):** Make `CapacityBuffer`
         scalable while attempting to adjust controller semantics to allow both
         internal `percentage` calculations and HPA mutations.
-    *   **Option A (Mode-Guarded Scalability):** Allow both modes on
-        `CapacityBuffer`, but require explicit annotation or provisioning
-        strategy flags indicating autoscaling intent, rejecting configurations
-        where `percentage` is set on an autoscaled buffer.
+    *   **Option A (Mode-Guarded Scalability — `spec.scalingMode: External` + Conditional `status.selector`):**
+        Keep a single `CapacityBuffer` CRD with `/scale`, add an immutable
+        opt-in field (e.g., `spec.scalingMode: External`) paired with CEL rules
+        forbidding incompatible fields (`percentage`, `limits`, and future
+        one-shot/`refillStrategy` or capped modes), and populate
+        `status.selector` only on buffers that opted in and are scalable.
 *   **Why Rejected:**
-    *   **Backward Incompatibility:** Dropping `.spec.percentage` from existing
-        `CapacityBuffer` definitions is a breaking change for existing users who
-        rely on declarative proportional headroom. Users would be forced to
-        rewrite existing buffer definitions into HPA objects or multi-object
-        configurations.
-    *   **Conflict of Authority:** Although the `CapacityBuffer` controller does
-        not mutate `.spec.replicas`, it computes `.status.replicas` as
-        `max(spec.replicas, percentage * target.replicas)` capped by
-        `.spec.limits`. When `.spec.percentage` or `.spec.limits` coexists with
-        `/scale` (`.spec.replicas`) without strict mutual exclusion,
-        `.spec.replicas` and `.status.replicas` diverge—for example, HPA writes
-        `.spec.replicas = 2` while the controller reports `.status.replicas = 5`
-        from `.spec.percentage`, or HPA scales `.spec.replicas` above the
-        ceiling enforced by `.spec.limits`. This silently overrides HPA/KEDA
-        control actions, fights configured `minReplicas`/`maxReplicas` bounds,
-        and can induce unpredictable scaling oscillations or stalled states.
+    *   **Backward Incompatibility (Options 1A / 1B):** Dropping
+        `.spec.percentage` or `.spec.limits` from GA `CapacityBuffer` `v1` is a
+        breaking change for existing users who rely on declarative proportional
+        or resource-capped headroom.
+    *   **Conflict of Authority (Option 4):** Although the `CapacityBuffer`
+        controller does not mutate `.spec.replicas`, it computes
+        `.status.replicas` as `max(spec.replicas, percentage * target.replicas)`
+        capped by `.spec.limits`. When `.spec.percentage` or `.spec.limits`
+        coexists with `/scale` (`.spec.replicas`) without strict mutual
+        exclusion, `.spec.replicas` and `.status.replicas` diverge—for example,
+        HPA writes `.spec.replicas = 2` while the controller reports
+        `.status.replicas = 5` from `.spec.percentage`, or HPA scales
+        `.spec.replicas` above the ceiling enforced by `.spec.limits`. This
+        silently overrides HPA/KEDA control actions, fights configured
+        `minReplicas`/`maxReplicas` bounds, and can induce unpredictable scaling
+        oscillations or stalled states.
+    *   **CRD-Wide `/scale` and Admission Limitations on GA `CapacityBuffer` `v1` (Option A):**
+        Because Kubernetes exposes `/scale` per CRD version rather than per
+        object, forbidding `scalingMode: External` on incompatible buffers does
+        not prevent `/scale` calls against them:
+        *   **Unset `spec.replicas` (`percentage`-only / `limits`-only buffers):**
+            `GET /scale` returns HTTP 500 (`the spec replicas field
+            ".spec.replicas" does not exist`), while default `kubectl scale`
+            (`PATCH /scale`) and `PUT /scale` bypass `GET /scale`, pass CEL
+            (since `scalingMode` is unset), and silently inject `spec.replicas`.
+            Unlike Karpenter's static/dynamic `NodePool` CEL lock
+            (`has(self.replicas) == has(oldSelf.replicas)`), GA `CapacityBuffer`
+            `v1` already allows combining and transitioning between `replicas`,
+            `percentage`, and `limits`, so `spec.replicas` cannot be
+            retroactively locked or defaulted without breaking existing `v1`
+            buffers and `AtLeastOneOf` validation (#10923).
+        *   **Incompatible buffers with `spec.replicas` set** (mixed
+            `replicas`+`percentage`/`limits`, or future one-shot/`refillStrategy`
+            #10108 / capped buffers): Leaving `status.selector` empty does not
+            block `/scale`. HPA clamps non-zero `spec.replicas` outside
+            `[minReplicas, maxReplicas]` before checking `status.selector`, and
+            direct `/scale` writes by `kubectl scale` and KEDA
+            (activation/deactivation, idle/min floors, `paused-replicas`,
+            restore-on-delete) ignore `status.selector`. CRD CEL cannot
+            distinguish `/scale` writes from normal spec updates, and `/scale`
+            admission only sees the projected `autoscaling/v1.Scale` object
+            (without `spec.scalingMode` or labels/annotations; gating on
+            `status.selector` via an external `ValidatingAdmissionPolicy` cannot
+            be bundled in the CRD and breaks while async status is unset).
+        *   **GA `v1` Schema Complexity, RBAC, and Immutability:** Adding
+            `scalingMode: External` onto freshly-GA `CapacityBuffer` `v1`
+            introduces a growing conditional-CEL matrix across `percentage`,
+            `limits`, and future `refillStrategy`/capped fields, widens
+            `capacitybuffers/scale` RBAC to non-scalable buffers (since RBAC
+            cannot filter by `spec.scalingMode`), and—because `scalingMode` must
+            be immutable—does not enable in-place conversion anyway.
     *   **Preserving Primitive Responsibility:** Maintaining `CapacityBuffer` as
         a stable, non-scalable foundational primitive (Section 6) allows it to
         cleanly act as the underlying hardware provisioning backbone for diverse
-        strategies (including non-scalable one-shot buffers), while
-        `ScalableCapacityBuffer` serves as the dedicated autoscaling facade.
+        strategies and lifecycle modes (including one-shot and capped buffers),
+        while `ScalableCapacityBuffer` serves as the dedicated `v1alpha1`
+        autoscaling facade.
 
 ### 8.5 Dedicated `CapacityBufferAutoscaler` (`CBA`) CRD
 
