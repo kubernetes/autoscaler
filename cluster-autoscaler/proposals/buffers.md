@@ -25,6 +25,7 @@
     - reasons for no implementation and immediate future plans
 - [ ] Graduation plan announced 1 month in advance on sig-autoscaling meeting to allow time for feedback
 - [ ] Reviewed and summarized all open issues about buffers in the https://github.com/kubernetes/autoscaler/ repository
+- [ ] Status conditions and shared API constants defined in [CapacityBuffer Conditions and Shared API Constants](buffers-commons.md)
 
 # Summary
 
@@ -393,6 +394,14 @@ Autoscaler can additionally set conditions on the buffer to communicate error
 states and unforeseen circumstances.
 
 ### What conditions will be specified in the buffer state?
+
+For v1, the status conditions are defined in
+[CapacityBuffer Conditions and Shared API Constants](buffers-commons.md), which
+is part of this AEP. It defines the shared `Active`, `Provisioned`, and
+`LimitedByQuotas` conditions, and drops `ReadyForProvisioning` and
+`Provisioning` from the shared API.
+
+The beta API defined these conditions:
 
 - ReadyForProvisioning - set by buffer controller, true when buffer status has
 correctly set the pod specification in the status. If set to false the buffer
