@@ -118,15 +118,10 @@ func (vpa *Vpa) SetConditionsMap(conditionsMap vpaConditionsMap) {
 func (vpa *Vpa) GetConditionsMap() vpaConditionsMap {
 	vpa.mutex.RLock()
 	defer vpa.mutex.RUnlock()
-	// Return a copy to prevent external mutations
 	conditionsCopy := make(vpaConditionsMap, len(vpa.conditions))
 	maps.Copy(conditionsCopy, vpa.conditions)
 	return conditionsCopy
 }
-
-// Private helpers - assume vpa.mutex is held by caller.
-// These methods can safely call each other without deadlock risk.
-// Methods with the 'Locked' suffix must only be called when the caller holds vpa.mutex.
 
 // hasRecommendationLocked checks if VPA has a recommendation.
 // Caller must hold vpa.mutex (read or write lock).
@@ -147,7 +142,6 @@ func (vpa *Vpa) updateConditionsLocked(podsMatched bool) {
 		vpa.conditions.Set(vpa_types.NoPodsMatched, true, reason, msg)
 	}
 
-	// Can safely call hasRecommendationLocked() - no deadlock risk
 	if vpa.hasRecommendationLocked() {
 		vpa.conditions.Set(vpa_types.RecommendationProvided, true, "", "")
 	} else {
@@ -159,18 +153,25 @@ func (vpa *Vpa) updateConditionsLocked(podsMatched bool) {
 // Caller must hold vpa.mutex write lock.
 func (vpa *Vpa) updateRecommendationLocked(recommendation *vpa_types.RecommendedPodResources) {
 	for _, containerRecommendation := range recommendation.ContainerRecommendations {
-		for container, state := range vpa.aggregateContainerStates {
-			if container.ContainerName() == containerRecommendation.ContainerName {
+		vpa.forEachAggregation(func(containerName string, state *AggregateContainerState) {
+			if containerName == containerRecommendation.ContainerName {
 				metrics_quality.ObserveRecommendationChange(state.GetLastRecommendation(), containerRecommendation.UncappedTarget, vpa.UpdateMode, vpa.PodCount)
 				// TODO(jkyros): state.SetLastRecommendation takes the AggregateContainerState mutex. Right now we're
 				// consistent everywhere (VPA mutex -> AggregateContainerState mutex) but if we're
 				// ever not consistent and something grabs AggregateContainerState first, we could deadlock.
 				state.SetLastRecommendation(containerRecommendation.UncappedTarget)
 			}
-		}
+		})
 	}
 	vpa.recommendation = recommendation
 }
+
+type internalAggEntry struct {
+	key   aggregateStateKey
+	state *AggregateContainerState
+}
+
+const internalAggIndexThreshold = 16
 
 // Vpa (Vertical Pod Autoscaler) object is responsible for vertical scaling of
 // Pods matching a given label selector.
@@ -188,7 +189,11 @@ type Vpa struct {
 	// Access via thread-safe methods: UpdateRecommendation, HasRecommendation, GetRecommendation.
 	recommendation *vpa_types.RecommendedPodResources
 	// All container aggregations that contribute to this VPA.
-	// TODO: Garbage collect old AggregateContainerStates.
+	// Cluster-owned entries stay unboxed in internalAggEntries (with an optional
+	// index map when len > internalAggIndexThreshold); aggregateContainerStates
+	// holds any external AggregateStateKey values (e.g. unit test mocks).
+	internalAggEntries       []internalAggEntry
+	internalAggIndex         map[aggregateStateKey]int
 	aggregateContainerStates aggregateContainerStatesMap
 	// Pod Resource Policy provided in the VPA API object. Can be nil.
 	ResourcePolicy *vpa_types.PodResourcePolicy
@@ -208,8 +213,11 @@ type Vpa struct {
 	// PodCount contains number of live Pods matching a given VPA object.
 	PodCount int
 
-	// mutex protects concurrent access to conditions and recommendation fields
+	// mutex protects concurrent access to conditions, recommendation, and checkpointNames fields
 	mutex sync.RWMutex
+
+	// checkpointNames caches vpa.ID.VpaName + "-" + container strings across checkpoint writes.
+	checkpointNames map[string]string
 
 	// Generation is the generation of the VPA object observed by the recommender.
 	Generation int64
@@ -226,14 +234,9 @@ func NewVpa(id VpaID, selector labels.Selector, created time.Time) *Vpa {
 		Created:                         created,
 		Annotations:                     make(vpaAnnotationsMap),
 		conditions:                      make(vpaConditionsMap),
-		// APIVersion defaults to the version of the client used to read resources.
-		// If a new version is introduced that needs to be differentiated beyond the
-		// client conversion, this needs to be done based on the resource content.
-		// The K8s client will not return the resource apiVersion as it's converted
-		// to the version requested by the client server side.
-		APIVersion: vpa_types.SchemeGroupVersion.Version,
-		PodCount:   0,
-		Generation: 0,
+		APIVersion:                      vpa_types.SchemeGroupVersion.Version,
+		PodCount:                        0,
+		Generation:                      0,
 	}
 	return vpa
 }
@@ -248,15 +251,111 @@ func (vpa *Vpa) SetAPIVersion(to string) {
 	vpa.APIVersion = to
 }
 
+func (vpa *Vpa) findInternalAggIndex(key aggregateStateKey) int {
+	if vpa.internalAggIndex != nil {
+		if idx, ok := vpa.internalAggIndex[key]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range vpa.internalAggEntries {
+		if vpa.internalAggEntries[i].key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+func (vpa *Vpa) putInternalAgg(key aggregateStateKey, state *AggregateContainerState) {
+	if idx := vpa.findInternalAggIndex(key); idx >= 0 {
+		vpa.internalAggEntries[idx].state = state
+		return
+	}
+	if vpa.internalAggEntries == nil {
+		vpa.internalAggEntries = make([]internalAggEntry, 0, 2)
+	}
+	idx := len(vpa.internalAggEntries)
+	vpa.internalAggEntries = append(vpa.internalAggEntries, internalAggEntry{key: key, state: state})
+	if vpa.internalAggIndex != nil {
+		vpa.internalAggIndex[key] = idx
+	} else if len(vpa.internalAggEntries) > internalAggIndexThreshold {
+		index := make(map[aggregateStateKey]int, len(vpa.internalAggEntries))
+		for i := range vpa.internalAggEntries {
+			index[vpa.internalAggEntries[i].key] = i
+		}
+		vpa.internalAggIndex = index
+	}
+}
+
+func (vpa *Vpa) deleteInternalAgg(key aggregateStateKey) (*AggregateContainerState, bool) {
+	idx := vpa.findInternalAggIndex(key)
+	if idx < 0 {
+		return nil, false
+	}
+	state := vpa.internalAggEntries[idx].state
+	last := len(vpa.internalAggEntries) - 1
+	if idx != last {
+		moved := vpa.internalAggEntries[last]
+		vpa.internalAggEntries[idx] = moved
+		if vpa.internalAggIndex != nil {
+			vpa.internalAggIndex[moved.key] = idx
+		}
+	}
+	vpa.internalAggEntries[last] = internalAggEntry{}
+	vpa.internalAggEntries = vpa.internalAggEntries[:last]
+	if vpa.internalAggIndex != nil {
+		delete(vpa.internalAggIndex, key)
+	}
+	return state, true
+}
+
+func (vpa *Vpa) forEachAggregation(fn func(containerName string, state *AggregateContainerState)) {
+	for i := range vpa.internalAggEntries {
+		fn(vpa.internalAggEntries[i].key.containerName, vpa.internalAggEntries[i].state)
+	}
+	for k, s := range vpa.aggregateContainerStates {
+		fn(k.ContainerName(), s)
+	}
+}
+
+func (vpa *Vpa) aggregationCount() int {
+	return len(vpa.internalAggEntries) + len(vpa.aggregateContainerStates)
+}
+
+func (vpa *Vpa) useInternalAggregationIfMatching(key aggregateStateKey, aggregation *AggregateContainerState, podLabels labels.Set) {
+	if vpa.findInternalAggIndex(key) >= 0 {
+		return
+	}
+	if vpa.ID.Namespace != key.namespace || vpa.PodSelector == nil || !vpa.PodSelector.Matches(podLabels) {
+		return
+	}
+	vpa.putInternalAgg(key, aggregation)
+	aggregation.IsUnderVPA = true
+	aggregation.UpdateMode = vpa.UpdateMode
+	aggregation.UpdateFromPolicy(vpa_api_util.GetContainerResourcePolicy(key.containerName, vpa.ResourcePolicy))
+}
+
+func (vpa *Vpa) deleteInternalAggregation(key aggregateStateKey) {
+	if state, found := vpa.deleteInternalAgg(key); found {
+		state.MarkNotAutoscaled()
+	}
+}
+
 // UseAggregationIfMatching checks if the given aggregation matches (contributes to) this VPA
 // and adds it to the set of VPA's aggregations if that is the case.
 func (vpa *Vpa) UseAggregationIfMatching(aggregationKey AggregateStateKey, aggregation *AggregateContainerState) {
 	if vpa.UsesAggregation(aggregationKey) {
-		// Already linked, we can return quickly.
 		return
 	}
 	if vpa.matchesAggregation(aggregationKey) {
-		vpa.aggregateContainerStates[aggregationKey] = aggregation
+		if k, ok := aggregationKey.(aggregateStateKey); ok {
+			vpa.putInternalAgg(k, aggregation)
+		} else {
+			if vpa.aggregateContainerStates == nil {
+				vpa.aggregateContainerStates = make(aggregateContainerStatesMap)
+			}
+			vpa.aggregateContainerStates[aggregationKey] = aggregation
+		}
 		aggregation.IsUnderVPA = true
 		aggregation.UpdateMode = vpa.UpdateMode
 		aggregation.UpdateFromPolicy(vpa_api_util.GetContainerResourcePolicy(aggregationKey.ContainerName(), vpa.ResourcePolicy))
@@ -288,12 +387,23 @@ func (vpa *Vpa) GetRecommendation() *vpa_types.RecommendedPodResources {
 
 // UsesAggregation returns true iff an aggregation with the given key contributes to the VPA.
 func (vpa *Vpa) UsesAggregation(aggregationKey AggregateStateKey) bool {
+	if k, ok := aggregationKey.(aggregateStateKey); ok {
+		if vpa.findInternalAggIndex(k) >= 0 {
+			return true
+		}
+	}
 	_, exists := vpa.aggregateContainerStates[aggregationKey]
 	return exists
 }
 
 // DeleteAggregation deletes aggregation used by this container
 func (vpa *Vpa) DeleteAggregation(aggregationKey AggregateStateKey) {
+	if k, ok := aggregationKey.(aggregateStateKey); ok {
+		if state, found := vpa.deleteInternalAgg(k); found {
+			state.MarkNotAutoscaled()
+			return
+		}
+	}
 	state, ok := vpa.aggregateContainerStates[aggregationKey]
 	if !ok {
 		return
@@ -304,7 +414,18 @@ func (vpa *Vpa) DeleteAggregation(aggregationKey AggregateStateKey) {
 
 // AggregationKeys returns the keys of all aggregations that contribute to the VPA.
 func (vpa *Vpa) AggregationKeys() iter.Seq[AggregateStateKey] {
-	return maps.Keys(vpa.aggregateContainerStates)
+	return func(yield func(AggregateStateKey) bool) {
+		for i := range vpa.internalAggEntries {
+			if !yield(vpa.internalAggEntries[i].key) {
+				return
+			}
+		}
+		for k := range vpa.aggregateContainerStates {
+			if !yield(k) {
+				return
+			}
+		}
+	}
 }
 
 // MergeCheckpointedState adds checkpointed VPA aggregations to the given aggregateStateMap.
@@ -322,7 +443,15 @@ func (vpa *Vpa) MergeCheckpointedState(aggregateContainerStateMap ContainerNameT
 // AggregateStateByContainerName returns a map from container name to the aggregated state
 // of all containers with that name, belonging to pods matched by the VPA.
 func (vpa *Vpa) AggregateStateByContainerName() ContainerNameToAggregateStateMap {
-	containerNameToAggregateStateMap := AggregateStateByContainerName(vpa.aggregateContainerStates)
+	containerNameToAggregateStateMap := make(ContainerNameToAggregateStateMap)
+	vpa.forEachAggregation(func(containerName string, aggregation *AggregateContainerState) {
+		aggregateContainerState, isInitialized := containerNameToAggregateStateMap[containerName]
+		if !isInitialized {
+			aggregateContainerState = NewAggregateContainerState()
+			containerNameToAggregateStateMap[containerName] = aggregateContainerState
+		}
+		aggregateContainerState.MergeContainerState(aggregation)
+	})
 	vpa.MergeCheckpointedState(containerNameToAggregateStateMap)
 	return containerNameToAggregateStateMap
 }
@@ -349,24 +478,24 @@ func (vpa *Vpa) SetResourcePolicy(resourcePolicy *vpa_types.PodResourcePolicy) {
 		return
 	}
 	vpa.ResourcePolicy = resourcePolicy
-	for container, state := range vpa.aggregateContainerStates {
-		state.UpdateFromPolicy(vpa_api_util.GetContainerResourcePolicy(container.ContainerName(), vpa.ResourcePolicy))
-	}
+	vpa.forEachAggregation(func(containerName string, state *AggregateContainerState) {
+		state.UpdateFromPolicy(vpa_api_util.GetContainerResourcePolicy(containerName, vpa.ResourcePolicy))
+	})
 }
 
 // SetUpdateMode updates the update mode of the VPA and aggregators under this VPA.
 func (vpa *Vpa) SetUpdateMode(updatePolicy *vpa_types.PodUpdatePolicy) {
-	if updatePolicy == nil {
-		vpa.UpdateMode = nil
-	} else {
-		if updatePolicy.UpdateMode == vpa.UpdateMode {
-			return
-		}
-		vpa.UpdateMode = updatePolicy.UpdateMode
+	var newUpdateMode *vpa_types.UpdateMode
+	if updatePolicy != nil {
+		newUpdateMode = updatePolicy.UpdateMode
 	}
-	for _, state := range vpa.aggregateContainerStates {
+	if newUpdateMode == vpa.UpdateMode {
+		return
+	}
+	vpa.UpdateMode = newUpdateMode
+	vpa.forEachAggregation(func(_ string, state *AggregateContainerState) {
 		state.UpdateMode = vpa.UpdateMode
-	}
+	})
 }
 
 // UpdateConditions updates the conditions of VPA objects based on it's state.
@@ -404,4 +533,26 @@ func (vpa *Vpa) HasMatchedPods() bool {
 		return false
 	}
 	return true
+}
+
+// CheckpointName returns "<vpaName>-<container>" memoized per container name on Vpa.
+func (vpa *Vpa) CheckpointName(container string) string {
+	vpa.mutex.RLock()
+	if name, ok := vpa.checkpointNames[container]; ok {
+		vpa.mutex.RUnlock()
+		return name
+	}
+	vpa.mutex.RUnlock()
+
+	vpa.mutex.Lock()
+	defer vpa.mutex.Unlock()
+	if name, ok := vpa.checkpointNames[container]; ok {
+		return name
+	}
+	if vpa.checkpointNames == nil {
+		vpa.checkpointNames = make(map[string]string, 2)
+	}
+	name := vpa.ID.VpaName + "-" + container
+	vpa.checkpointNames[container] = name
+	return name
 }
