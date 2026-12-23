@@ -176,14 +176,27 @@ there are three intentional schema modifications that distinguish it:
 2.  **Lack of `limits` Field:** Upper and lower scaling boundaries
     (`minReplicas`, `maxReplicas`) are managed directly inside the HPA
     configuration rather than embedded in the buffer definition.
-3.  **Defaulting `spec.replicas` to `0`:** Because `ScalableCapacityBuffer`
-    omits `limits`, `.spec.replicas` can safely default to `0`
-    (`+kubebuilder:default=0`). API-server defaulting guarantees
-    `.spec.replicas` always exists on stored objects so `GET /scale`
-    (`ScaleREST.Get` in `apiextensions-apiserver`) never fails with HTTP 500
-    (`the spec replicas field ".spec.replicas" does not exist`)—something
-    `CapacityBuffer` cannot safely add without breaking `limits`-only buffers
-    (`min(0, limitsReplicas) == 0`).
+3.  **Defaulting `spec.replicas` to `1`:** Matching built-in Kubernetes
+    scalable workloads (`Deployment`, `StatefulSet`, `ReplicaSet`),
+    `.spec.replicas` defaults to `1` (`+kubebuilder:default=1`, with
+    `+kubebuilder:validation:Minimum=0` still allowing explicit `0`).
+    API-server defaulting guarantees `.spec.replicas` always exists on stored
+    objects so `GET /scale` (`ScaleREST.Get` in `apiextensions-apiserver`) never
+    fails with HTTP 500 (`the spec replicas field ".spec.replicas" does not
+    exist`)—something `CapacityBuffer` cannot safely add without breaking
+    `limits`-only buffers (`min(1, limitsReplicas) == 1`) and zero-target
+    `percentage`-only buffers (`max(1, 0) == 1`). Defaulting to `1` rather than
+    `0` is also required for HPA bootstrap: when a newly created HPA observes
+    `spec.replicas == 0` without a prior `ScaledToZero=True` condition, it
+    treats the target as manually paused and sets
+    `ScalingActive=False (ScalingDisabled)` (even on Kubernetes v1.37+ with
+    `HPAScaleToZero` enabled and `minReplicas: 0`). Starting at `1` allows HPA
+    to evaluate metrics immediately and—when `minReplicas: 0` is configured—to
+    scale `1 -> 0` itself, recording `ScaledToZero=True` so subsequent `0 -> N`
+    scale-ups work. Operators who intentionally want a paused buffer or a
+    dormant KEDA-managed target can still explicitly set `spec.replicas: 0`
+    (note that omitting `spec.replicas` will request 1 buffer unit until an
+    attached HPA scales it down after `scaleDown.stabilizationWindowSeconds`).
 4.  **Identical Status Behavior:** The `.status` structure and semantics remain
     identical to `CapacityBuffer`, reflecting the actual provisioned replicas
     and observed conditions.
@@ -201,9 +214,11 @@ import (
 type ScalableCapacityBufferSpec struct {
     // Replicas is the desired number of buffer units.
     // This field is mutated directly by external controllers (HPA/KEDA) via the /scale subresource.
-    // Defaults to 0 so .spec.replicas always exists on stored objects and GET /scale
-    // (ScaleREST.Get in apiextensions-apiserver) never fails with HTTP 500 when omitted.
-    // +kubebuilder:default=0
+    // Defaults to 1 (matching Deployment/StatefulSet/ReplicaSet) so .spec.replicas always exists
+    // on stored objects (avoiding GET /scale HTTP 500 when omitted) and HPA can bootstrap cleanly
+    // instead of entering ScalingDisabled at 0 replicas. Explicit 0 remains valid for paused or
+    // KEDA-managed dormant buffers.
+    // +kubebuilder:default=1
     // +kubebuilder:validation:Minimum=0
     // +optional
     Replicas *int32 `json:"replicas,omitempty"`
