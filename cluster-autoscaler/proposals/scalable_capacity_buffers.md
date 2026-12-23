@@ -168,7 +168,7 @@ derivation.
 
 `ScalableCapacityBuffer` is designed to resemble the core `CapacityBuffer` API
 as closely as possible, preserving familiar configuration patterns. However,
-there are two intentional schema modifications that distinguish it:
+there are three intentional schema modifications that distinguish it:
 
 1.  **Lack of `percentage` Field:** Proportional scaling rules are omitted
     because dynamic replica calculations are handled externally by HPA or custom
@@ -176,7 +176,15 @@ there are two intentional schema modifications that distinguish it:
 2.  **Lack of `limits` Field:** Upper and lower scaling boundaries
     (`minReplicas`, `maxReplicas`) are managed directly inside the HPA
     configuration rather than embedded in the buffer definition.
-3.  **Identical Status Behavior:** The `.status` structure and semantics remain
+3.  **Defaulting `spec.replicas` to `0`:** Because `ScalableCapacityBuffer`
+    omits `limits`, `.spec.replicas` can safely default to `0`
+    (`+kubebuilder:default=0`). API-server defaulting guarantees
+    `.spec.replicas` always exists on stored objects so `GET /scale`
+    (`ScaleREST.Get` in `apiextensions-apiserver`) never fails with HTTP 500
+    (`the spec replicas field ".spec.replicas" does not exist`)—something
+    `CapacityBuffer` cannot safely add without breaking `limits`-only buffers
+    (`min(0, limitsReplicas) == 0`).
+4.  **Identical Status Behavior:** The `.status` structure and semantics remain
     identical to `CapacityBuffer`, reflecting the actual provisioned replicas
     and observed conditions.
 
@@ -193,6 +201,9 @@ import (
 type ScalableCapacityBufferSpec struct {
     // Replicas is the desired number of buffer units.
     // This field is mutated directly by external controllers (HPA/KEDA) via the /scale subresource.
+    // Defaults to 0 so .spec.replicas always exists on stored objects and GET /scale
+    // (ScaleREST.Get in apiextensions-apiserver) never fails with HTTP 500 when omitted.
+    // +kubebuilder:default=0
     // +kubebuilder:validation:Minimum=0
     // +optional
     Replicas *int32 `json:"replicas,omitempty"`
@@ -607,13 +618,17 @@ evaluated during the design phase and explain why they are **not recommended**.
         rely on declarative proportional headroom. Users would be forced to
         rewrite existing buffer definitions into HPA objects or multi-object
         configurations.
-    *   **Conflict of Authority:** If `.spec.percentage` and `/scale`
-        (`.spec.replicas`) coexist without strict mutual exclusion, the
-        `CapacityBuffer` controller and external HPA fight over
-        `.spec.replicas`. If HPA attempts to scale down `.spec.replicas` to 2
-        but the controller enforces `max(spec.replicas, percentage *
-        target.replicas) = 5`, HPA control actions are ignored, causing
-        unpredictable loop oscillations or freeze states.
+    *   **Conflict of Authority:** Although the `CapacityBuffer` controller does
+        not mutate `.spec.replicas`, it computes `.status.replicas` as
+        `max(spec.replicas, percentage * target.replicas)` capped by
+        `.spec.limits`. When `.spec.percentage` or `.spec.limits` coexists with
+        `/scale` (`.spec.replicas`) without strict mutual exclusion,
+        `.spec.replicas` and `.status.replicas` diverge—for example, HPA writes
+        `.spec.replicas = 2` while the controller reports `.status.replicas = 5`
+        from `.spec.percentage`, or HPA scales `.spec.replicas` above the
+        ceiling enforced by `.spec.limits`. This silently overrides HPA/KEDA
+        control actions, fights configured `minReplicas`/`maxReplicas` bounds,
+        and can induce unpredictable scaling oscillations or stalled states.
     *   **Preserving Primitive Responsibility:** Maintaining `CapacityBuffer` as
         a stable, non-scalable foundational primitive (Section 6) allows it to
         cleanly act as the underlying hardware provisioning backbone for diverse
