@@ -25,6 +25,7 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
@@ -241,6 +242,65 @@ func TestAllowPerVPAConfig(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.PerVPAConfig, tc.featureFlag)
 			result := allowPerVPAConfig(tc.oldObj)
 			assert.Equal(t, tc.expected, result)
+		})
+	}
+}
+
+func TestValidateStartupBoostPercentage(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		boost      vpa_types.GenericStartupBoost
+		wantErrors int
+	}{
+		{
+			"minimum",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Percentage: new(int32(100))},
+			0,
+		}, {
+			"maximum",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Percentage: new(int32(10000))},
+			0,
+		}, {
+			"missing",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType},
+			1,
+		}, {
+			"below minimum",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Percentage: new(int32(99))},
+			1,
+		}, {
+			"above maximum",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Percentage: new(int32(10001))},
+			1,
+		}, {
+			"percentage with factor type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.FactorStartupBoostType, Factor: new(int32(2)), Percentage: new(int32(150))},
+			1,
+		}, {
+			"percentage with quantity type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.QuantityStartupBoostType, Quantity: new(resource.MustParse("1")), Percentage: new(int32(150))},
+			1,
+		}, {
+			"factor with percentage type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Factor: new(int32(2)), Percentage: new(int32(150))},
+			1,
+		}, {
+			"quantity with percentage type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.PercentageStartupBoostType, Quantity: new(resource.MustParse("1")), Percentage: new(int32(150))},
+			1,
+		}, {
+			"factor with quantity type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.QuantityStartupBoostType, Factor: new(int32(2)), Quantity: new(resource.MustParse("1"))},
+			1,
+		}, {
+			"quantity with factor type",
+			vpa_types.GenericStartupBoost{Type: vpa_types.FactorStartupBoostType, Factor: new(int32(2)), Quantity: new(resource.MustParse("1"))},
+			1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := validateVPASpecStartupBoost(&vpa_types.StartupBoost{CPU: &tc.boost}, field.NewPath("spec", "startupBoost"), VPAValidationOptions{AllowCPUStartupBoost: true})
+			assert.Len(t, errs, tc.wantErrors, "%v", errs)
 		})
 	}
 }
@@ -735,7 +795,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowCPUStartupBoost: true},
-			expectError: fmt.Errorf("spec.startupBoost.cpu.type: Unsupported value: \"%v\": supported values: \"%s\", \"%s\"", badCPUBoostType, vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType),
+			expectError: fmt.Errorf("spec.startupBoost.cpu.type: Unsupported value: \"%v\": supported values: \"Factor\", \"Quantity\", \"Percentage\"", badCPUBoostType),
 		},
 		{
 			name: "container startupBoost with bad type",
@@ -761,7 +821,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowCPUStartupBoost: true},
-			expectError: fmt.Errorf("spec.resourcePolicy.containerPolicies[0].startupBoost.cpu.type: Unsupported value: \"%v\": supported values: \"%s\", \"%s\"", badCPUBoostType, vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType),
+			expectError: fmt.Errorf("spec.resourcePolicy.containerPolicies[0].startupBoost.cpu.type: Unsupported value: \"%v\": supported values: \"Factor\", \"Quantity\", \"Percentage\"", badCPUBoostType),
 		},
 		{
 			name: "top-level startupBoost with empty type",
@@ -777,7 +837,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowCPUStartupBoost: true},
-			expectError: fmt.Errorf("spec.startupBoost.cpu.type: Required value: must be either %s or %s", vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType),
+			expectError: errors.New("spec.startupBoost.cpu.type: Required value: must be Factor, Quantity or Percentage"),
 		},
 		{
 			name: "container startupBoost with empty type",
@@ -800,7 +860,7 @@ func TestValidateVPA(t *testing.T) {
 				},
 			},
 			opts:        VPAValidationOptions{IsVPACreate: true, AllowCPUStartupBoost: true},
-			expectError: fmt.Errorf("spec.resourcePolicy.containerPolicies[0].startupBoost.cpu.type: Required value: must be either %s or %s", vpa_types.FactorStartupBoostType, vpa_types.QuantityStartupBoostType),
+			expectError: errors.New("spec.resourcePolicy.containerPolicies[0].startupBoost.cpu.type: Required value: must be Factor, Quantity or Percentage"),
 		},
 		{
 			name: "top-level startupBoost with valid factor",

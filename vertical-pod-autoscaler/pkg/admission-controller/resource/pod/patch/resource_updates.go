@@ -209,6 +209,15 @@ func (*resourcesUpdatesPatchCalculator) calculateBoostedCPUValue(baseCPU resourc
 		quantity := *startupBoost.CPU.Quantity
 		boostedCPUMilli := baseCPU.MilliValue() + quantity.MilliValue()
 		return resource.NewMilliQuantity(boostedCPUMilli, resource.DecimalSI), nil
+	case vpa_types.PercentageStartupBoostType:
+		if startupBoost.CPU.Percentage == nil {
+			return nil, errors.New("startupBoost.CPU.Percentage is required when Type is Percentage")
+		}
+		percentage := *startupBoost.CPU.Percentage
+		if percentage < vpa_types.MinStartupBoostPercentage || percentage > vpa_types.MaxStartupBoostPercentage {
+			return nil, fmt.Errorf("boost percentage must be between %d and %d", vpa_types.MinStartupBoostPercentage, vpa_types.MaxStartupBoostPercentage)
+		}
+		return vpa_api_util.ScaleCPUByPercentage(baseCPU, percentage), nil
 	default:
 		return nil, fmt.Errorf("unsupported startup boost type: %s", startupBoost.CPU.Type)
 	}
