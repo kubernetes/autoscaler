@@ -119,7 +119,7 @@ type machineController struct {
 	autoDiscoverySpecs          []*clusterAPIAutoDiscoveryConfig
 	// stopChannel is used for running the shared informers, and for starting
 	// informers associated with infrastructure machine templates that are
-	// discovered during operation.
+	// discovered during operation. It is the Done channel of the provider context.
 	stopChannel <-chan struct{}
 }
 
@@ -257,6 +257,12 @@ func (c *machineController) run() error {
 	}
 
 	return nil
+}
+
+// shutdown blocks until all informer goroutines started by the factories have exited, stopChannel must be closed first.
+func (c *machineController) shutdown() {
+	c.workloadInformerFactory.Shutdown()
+	c.managementInformerFactory.Shutdown()
 }
 
 func (c *machineController) findScalableResourceByProviderID(providerID normalizedProviderID) (*unstructured.Unstructured, error) {
@@ -467,13 +473,13 @@ func getCAPIVersion() string {
 // Machines, MachinePools, MachineDeployments, and MachineSets as they are added, updated, and deleted on
 // the cluster.
 func newMachineController(
+	ctx context.Context,
 	managementClient dynamic.Interface,
 	managementClientset kubeclient.Interface,
 	workloadClient kubeclient.Interface,
 	managementDiscoveryClient discovery.DiscoveryInterface,
 	managementScaleClient scale.ScalesGetter,
 	discoveryOpts cloudprovider.NodeGroupDiscoveryOptions,
-	stopChannel chan struct{},
 ) (*machineController, error) {
 	workloadInformerFactory := kubeinformers.NewSharedInformerFactory(workloadClient, 0)
 
@@ -485,19 +491,19 @@ func newMachineController(
 	managementInformerFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(managementClient, 0, namespaceToWatch(autoDiscoverySpecs), nil)
 
 	CAPIGroup := getCAPIGroup()
-	CAPIVersion, err := getCAPIGroupPreferredVersion(managementDiscoveryClient, CAPIGroup)
+	CAPIVersion, err := getCAPIGroupPreferredVersion(ctx, managementDiscoveryClient, CAPIGroup)
 	if err != nil {
-		return nil, fmt.Errorf("could not find preferred version for CAPI group %q: %v", CAPIGroup, err)
+		return nil, fmt.Errorf("could not find preferred version for CAPI group %q: %w", CAPIGroup, err)
 	}
 	klog.Infof("Using version %q for API group %q", CAPIVersion, CAPIGroup)
 
 	var gvrMachineDeployment schema.GroupVersionResource
 	var machineDeploymentInformer informers.GenericInformer
 
-	machineDeploymentAvailable, err := groupVersionHasResource(managementDiscoveryClient,
+	machineDeploymentAvailable, err := groupVersionHasResource(ctx, managementDiscoveryClient,
 		fmt.Sprintf("%s/%s", CAPIGroup, CAPIVersion), resourceNameMachineDeployment)
 	if err != nil {
-		return nil, fmt.Errorf("failed to validate if resource %q is available for group %q: %v",
+		return nil, fmt.Errorf("failed to validate if resource %q is available for group %q: %w",
 			resourceNameMachineDeployment, fmt.Sprintf("%s/%s", CAPIGroup, CAPIVersion), err)
 	}
 
@@ -526,10 +532,10 @@ func newMachineController(
 	var gvrMachinePool schema.GroupVersionResource
 	var machinePoolInformer informers.GenericInformer
 
-	machinePoolsAvailable, err := groupVersionHasResource(managementDiscoveryClient,
+	machinePoolsAvailable, err := groupVersionHasResource(ctx, managementDiscoveryClient,
 		fmt.Sprintf("%s/%s", CAPIGroup, CAPIVersion), resourceNameMachinePool)
 	if err != nil {
-		return nil, fmt.Errorf("failed to validate if resource %q is available for group %q: %v",
+		return nil, fmt.Errorf("failed to validate if resource %q is available for group %q: %w",
 			resourceNameMachinePool, fmt.Sprintf("%s/%s", CAPIGroup, CAPIVersion), err)
 	}
 
@@ -597,14 +603,14 @@ func newMachineController(
 		machineResource:             gvrMachine,
 		machineDeploymentResource:   gvrMachineDeployment,
 		machineDeploymentsAvailable: machineDeploymentAvailable,
-		stopChannel:                 stopChannel,
+		stopChannel:                 ctx.Done(),
 	}, nil
 }
 
-func groupVersionHasResource(client discovery.DiscoveryInterface, groupVersion, resourceName string) (bool, error) {
-	resourceList, err := client.ServerResourcesForGroupVersion(groupVersion)
+func groupVersionHasResource(ctx context.Context, client discovery.DiscoveryInterface, groupVersion, resourceName string) (bool, error) {
+	resourceList, err := discovery.ToDiscoveryInterfaceWithContext(client).ServerResourcesForGroupVersionWithContext(ctx, groupVersion)
 	if err != nil {
-		return false, fmt.Errorf("failed to get ServerGroups: %v", err)
+		return false, fmt.Errorf("failed to get ServerGroups: %w", err)
 	}
 
 	for _, r := range resourceList.APIResources {
@@ -616,18 +622,18 @@ func groupVersionHasResource(client discovery.DiscoveryInterface, groupVersion, 
 	return false, nil
 }
 
-func getCAPIGroupPreferredVersion(client discovery.DiscoveryInterface, APIGroup string) (string, error) {
+func getCAPIGroupPreferredVersion(ctx context.Context, client discovery.DiscoveryInterface, APIGroup string) (string, error) {
 	if version := os.Getenv(CAPIVersionEnvVar); version != "" {
 		return version, nil
 	}
 
-	return getAPIGroupPreferredVersion(client, APIGroup)
+	return getAPIGroupPreferredVersion(ctx, client, APIGroup)
 }
 
-func getAPIGroupPreferredVersion(client discovery.DiscoveryInterface, APIGroup string) (string, error) {
-	groupList, err := client.ServerGroups()
+func getAPIGroupPreferredVersion(ctx context.Context, client discovery.DiscoveryInterface, APIGroup string) (string, error) {
+	groupList, err := discovery.ToDiscoveryInterfaceWithContext(client).ServerGroupsWithContext(ctx)
 	if err != nil {
-		return "", fmt.Errorf("failed to get ServerGroups: %v", err)
+		return "", fmt.Errorf("failed to get ServerGroups: %w", err)
 	}
 
 	for _, group := range groupList.Groups {
