@@ -67,7 +67,7 @@ func simpleControllerFetcher() *controllerFetcher {
 	f.kubeClient = fake.NewClientset()
 	f.informersMap = make(map[wellKnownController]cache.SharedIndexInformer)
 	f.scaleSubresourceCacheStorage = newControllerCacheStorage(time.Second, time.Minute, 0.1)
-	f.wellKnownControllerNotFoundCache = utilcache.NewLRUExpireCache(1000)
+	f.ownerLookupFailures = utilcache.NewLRUExpireCache(1000)
 	versioned := map[string][]metav1.APIResource{
 		"Foo": {
 			{Kind: "NotScalingResource", Name: "iCanNotScale", Group: "foo"},
@@ -685,14 +685,17 @@ func TestScaleControllerOwnerUID(t *testing.T) {
 				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "iCanScale"},
 				ApiVersion:    "Foo/Foo", UID: uid,
 			}
-			parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
-			if uid == "deleted-uid" {
-				require.ErrorContains(t, err, "has UID \"scale-uid\", expected \"deleted-uid\"")
-				require.Nil(t, parent)
-				return
+			for range 2 {
+				parent, err := f.FindTopMostWellKnownOrScalable(context.Background(), key)
+				if uid == "deleted-uid" {
+					require.ErrorContains(t, err, "has UID \"scale-uid\", expected \"deleted-uid\"")
+					require.Nil(t, parent)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, key, parent)
 			}
-			require.NoError(t, err)
-			require.Equal(t, key, parent)
+			require.Len(t, f.scaleNamespacer.(*scalefake.FakeScaleClient).Actions(), 1)
 		})
 	}
 }
@@ -819,10 +822,10 @@ func TestScaleControllerRefreshesStaleUID(t *testing.T) {
 		{name: "recreated resource", uid: "new-uid", liveUID: "new-uid", wantGets: 1},
 		{name: "matching cache", uid: "old-uid"},
 		{name: "target reference without UID"},
-		{name: "live UID mismatch", uid: "new-uid", liveUID: "other-uid", wantError: "has UID", wantGets: 2},
+		{name: "live UID mismatch", uid: "new-uid", liveUID: "other-uid", wantError: "has UID", wantGets: 1},
 		{name: "deleted resource", uid: "new-uid", apiErr: apierrors.NewNotFound(gr, "owner"), wantGets: 1},
 		{name: "forbidden", uid: "new-uid", apiErr: apierrors.NewForbidden(gr, "owner", errors.New("denied")), wantError: "forbidden", wantGets: 1},
-		{name: "canceled", uid: "new-uid", apiErr: context.Canceled, wantError: "canceled", wantGets: 1},
+		{name: "canceled", uid: "new-uid", apiErr: context.Canceled, wantError: "canceled", wantGets: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := simpleControllerFetcher()
@@ -865,7 +868,12 @@ func TestScaleControllerRefreshesStaleUID(t *testing.T) {
 				require.Equal(t, key.Name, action.(core.GetAction).GetName())
 				ok, cached, cachedErr := f.scaleSubresourceCacheStorage.Get(key.Namespace, gr, key.Name)
 				require.True(t, ok)
-				require.Equal(t, tc.apiErr, cachedErr)
+				if tc.apiErr == context.Canceled {
+					require.NoError(t, cachedErr)
+					require.Equal(t, old, cached)
+				} else {
+					require.Equal(t, tc.apiErr, cachedErr)
+				}
 				if tc.apiErr == nil {
 					require.Equal(t, tc.liveUID, cached.UID)
 				}
@@ -875,12 +883,104 @@ func TestScaleControllerRefreshesStaleUID(t *testing.T) {
 	}
 }
 
+func TestControllerRecreatedWithNewUID(t *testing.T) {
+	t.Run("stale Job owner", func(t *testing.T) {
+		f := simpleControllerFetcher()
+		key := ControllerKeyWithAPIVersion{
+			ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Job", Name: "owner"},
+			ApiVersion:    "batch/v1", UID: "old",
+		}
+		obj := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "new"}}
+		require.NoError(t, f.informersMap[job].GetStore().Add(obj))
+		client := fake.NewClientset(obj)
+		f.kubeClient = client
+		for range 3 {
+			_, err := f.getParentOfController(t.Context(), key)
+			require.ErrorContains(t, err, "has UID")
+		}
+		key.UID = obj.UID
+		_, err := f.getParentOfController(t.Context(), key)
+		require.NoError(t, err)
+		require.Len(t, client.Actions(), 1)
+	})
+
+	t.Run("cached scale NotFound", func(t *testing.T) {
+		f := simpleControllerFetcher()
+		gr := schema.GroupResource{Group: "Foo", Resource: "iCanScale"}
+		key := ControllerKeyWithAPIVersion{
+			ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "owner"},
+			ApiVersion:    "Foo/Foo", UID: "old",
+		}
+		client := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+		deleted := true
+		cancel := false
+		client.PrependReactor("get", gr.Resource, func(core.Action) (bool, runtime.Object, error) {
+			if cancel {
+				return true, nil, context.Canceled
+			}
+			if deleted {
+				return true, nil, apierrors.NewNotFound(gr, key.Name)
+			}
+			return true, &autoscalingv1.Scale{ObjectMeta: metav1.ObjectMeta{UID: "new"}}, nil
+		})
+		for range 2 {
+			parent, err := f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+			require.NoError(t, err)
+			require.Nil(t, parent)
+		}
+		require.Len(t, client.Actions(), 1)
+		deleted = false
+		old := key
+		key.UID = "new"
+		cancel = true
+		_, err := f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+		require.ErrorIs(t, err, context.Canceled)
+		cancel = false
+		for range 2 {
+			parent, err := f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+			require.NoError(t, err)
+			require.Equal(t, &key, parent)
+		}
+		parent, err := f.FindTopMostWellKnownOrScalable(t.Context(), &old)
+		require.NoError(t, err)
+		require.Nil(t, parent)
+		require.Len(t, client.Actions(), 3)
+	})
+}
+
+func TestNonScalableOwnerMisses(t *testing.T) {
+	f := simpleControllerFetcher()
+	f.scaleSubresourceCacheStorage = newControllerCacheStorage(10*time.Minute, time.Hour, 0)
+	clock := clocktesting.NewFakeClock(time.Now())
+	f.ownerLookupFailures = utilcache.NewLRUExpireCacheWithClock(1000, clock)
+	client := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+	key := ControllerKeyWithAPIVersion{
+		ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "NotScalingResource", Name: "owner"},
+		ApiVersion:    "Foo/Foo", UID: "old",
+	}
+	for _, uid := range []types.UID{"old", "old", "", "new", "old", "new"} {
+		key.UID = uid
+		parent, err := f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+		require.NoError(t, err)
+		require.Nil(t, parent)
+	}
+	require.Len(t, client.Actions(), 2)
+	clock.Step(time.Minute)
+	_, err := f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+	require.NoError(t, err)
+	require.Len(t, client.Actions(), 2)
+	clock.Step(10 * time.Minute)
+	_, err = f.FindTopMostWellKnownOrScalable(t.Context(), &key)
+	require.NoError(t, err)
+	require.Len(t, client.Actions(), 3)
+}
+
 func TestWellKnownControllerNotFoundCache(t *testing.T) {
 	for _, recovery := range []string{"informer arrival", "new UID", "expiry"} {
 		t.Run(recovery, func(t *testing.T) {
 			f := simpleControllerFetcher()
 			clock := clocktesting.NewFakeClock(time.Now())
-			f.wellKnownControllerNotFoundCache = utilcache.NewLRUExpireCacheWithClock(1000, clock)
+			f.ownerLookupFailures = utilcache.NewLRUExpireCacheWithClock(1000, clock)
 			key := ControllerKeyWithAPIVersion{
 				ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "Job", Name: "owner"},
 				ApiVersion:    "batch/v1",
@@ -903,7 +1003,7 @@ func TestWellKnownControllerNotFoundCache(t *testing.T) {
 				key.UID = "new-uid"
 				obj.UID = key.UID
 			case "expiry":
-				clock.Step(wellKnownControllerNotFoundTTL + time.Second)
+				clock.Step(ownerLookupFailureTTL + time.Second)
 			default:
 				t.Fatalf("unknown recovery scenario %q", recovery)
 			}
@@ -1035,4 +1135,25 @@ func TestScaleControllerSingleLookupClassification(t *testing.T) {
 		require.Equal(t, 1, mapper.calls)
 		require.Empty(t, f.scaleNamespacer.(*scalefake.FakeScaleClient).Actions())
 	})
+}
+func TestScaleLookupFailureBeforeMissingMapping(t *testing.T) {
+	f := simpleControllerFetcher()
+	gv := schema.GroupVersion{Group: "Foo", Version: "Foo"}
+	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{gv})
+	mapper.AddSpecific(gv.WithKind("ScalingResource"), gv.WithResource("iCanNotScale"), gv.WithResource("other"), apimeta.RESTScopeNamespace)
+	f.mapper = apimeta.MultiRESTMapper{f.mapper, mapper}
+	key := &ControllerKeyWithAPIVersion{
+		ControllerKey: ControllerKey{Namespace: testNamespace, Kind: "ScalingResource", Name: "owner"},
+		ApiVersion:    "Foo/Foo", UID: "current",
+	}
+	client := f.scaleNamespacer.(*scalefake.FakeScaleClient)
+	failure := apierrors.NewTimeoutError("unavailable", 1)
+	client.PrependReactor("get", "iCanScale", func(core.Action) (bool, runtime.Object, error) {
+		return true, nil, failure
+	})
+	for range 2 {
+		_, err := f.FindTopMostWellKnownOrScalable(t.Context(), key)
+		require.ErrorIs(t, err, failure)
+	}
+	require.Len(t, client.Actions(), 3)
 }

@@ -57,8 +57,8 @@ const (
 
 const (
 	discoveryResetPeriod time.Duration = 5 * time.Minute
-	// Bound repeated reads for absent owners without hiding informer arrivals.
-	wellKnownControllerNotFoundTTL = 30 * time.Second
+	// Bound repeated reads for absent or replaced owners without hiding informer arrivals.
+	ownerLookupFailureTTL = 30 * time.Second
 )
 
 // ErrNodeInvalidOwner is thrown when a Pod is owned by a Node.
@@ -86,12 +86,12 @@ type ControllerFetcher interface {
 }
 
 type controllerFetcher struct {
-	kubeClient                       kube_client.Interface
-	scaleNamespacer                  scale.ScalesGetter
-	mapper                           apimeta.RESTMapper
-	informersMap                     map[wellKnownController]cache.SharedIndexInformer
-	scaleSubresourceCacheStorage     controllerCacheStorage
-	wellKnownControllerNotFoundCache *utilcache.LRUExpireCache
+	kubeClient                   kube_client.Interface
+	scaleNamespacer              scale.ScalesGetter
+	mapper                       apimeta.RESTMapper
+	informersMap                 map[wellKnownController]cache.SharedIndexInformer
+	scaleSubresourceCacheStorage controllerCacheStorage
+	ownerLookupFailures          *utilcache.LRUExpireCache
 }
 
 func (f *controllerFetcher) periodicallyRefreshCache(ctx context.Context, period time.Duration) {
@@ -143,12 +143,12 @@ func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface,
 
 	scaleNamespacer := scale.New(restClient, mapper, dynamic.LegacyAPIPathResolverFunc, resolver)
 	return &controllerFetcher{
-		kubeClient:                       kubeClient,
-		scaleNamespacer:                  scaleNamespacer,
-		mapper:                           mapper,
-		informersMap:                     informersMap,
-		scaleSubresourceCacheStorage:     newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
-		wellKnownControllerNotFoundCache: utilcache.NewLRUExpireCache(1000),
+		kubeClient:                   kubeClient,
+		scaleNamespacer:              scaleNamespacer,
+		mapper:                       mapper,
+		informersMap:                 informersMap,
+		scaleSubresourceCacheStorage: newControllerCacheStorage(betweenRefreshes, lifeTime, jitterFactor),
+		ownerLookupFailures:          utilcache.NewLRUExpireCache(1000),
 	}
 }
 
@@ -172,7 +172,7 @@ func getOwnerController(owners []metav1.OwnerReference, namespace string) *Contr
 }
 
 // getParentOfWellKnownController reads a controller from its informer, falling back
-// to an API GET on a cache miss or UID mismatch. NotFound responses are briefly
+// to an API GET on a cache miss or UID mismatch. NotFound and UID mismatches are briefly
 // cached per owner identity. Matching UIDs establish identity, not metadata
 // freshness. Lookup errors propagate without updating the informer store.
 func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, informer cache.SharedIndexInformer, controllerKey ControllerKeyWithAPIVersion) (*ControllerKeyWithAPIVersion, error) {
@@ -191,7 +191,7 @@ func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, 
 		}
 	}
 	if !exists || (controllerKey.UID != "" && apiObj.GetUID() != controllerKey.UID) {
-		if cachedErr, ok := f.wellKnownControllerNotFoundCache.Get(controllerKey); ok {
+		if cachedErr, ok := f.ownerLookupFailures.Get(controllerKey); ok {
 			return nil, cachedErr.(error)
 		}
 		// The informer may be missing the object or still hold its previous
@@ -199,12 +199,16 @@ func (f *controllerFetcher) getParentOfWellKnownController(ctx context.Context, 
 		apiObj, err = f.getWellKnownController(ctx, controllerKey)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				f.wellKnownControllerNotFoundCache.Add(controllerKey, err, wellKnownControllerNotFoundTTL)
+				f.ownerLookupFailures.Add(controllerKey, err, ownerLookupFailureTTL)
 			}
 			return nil, err
 		}
 	}
-	return getOwnerControllerForObject(apiObj, controllerKey)
+	owner, err := getOwnerControllerForObject(apiObj, controllerKey)
+	if err != nil {
+		f.ownerLookupFailures.Add(controllerKey, err, ownerLookupFailureTTL)
+	}
+	return owner, err
 }
 
 // getOwnerControllerForObject rejects a different UID when the key identifies a
@@ -320,12 +324,26 @@ func (f *controllerFetcher) isWellKnown(key *ControllerKeyWithAPIVersion) bool {
 	}
 }
 
-func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace string, groupResource schema.GroupResource, name string) (controller *autoscalingv1.Scale, err error) {
-	if ok, scale, err := f.scaleSubresourceCacheStorage.Get(namespace, groupResource, name); ok {
-		return scale, err
+type scaleOwnerKey struct {
+	ControllerKeyWithAPIVersion
+	resource schema.GroupResource
+}
+
+func (f *controllerFetcher) readScale(ctx context.Context, key scaleOwnerKey, cached bool) (*autoscalingv1.Scale, error) {
+	scale, err := f.scaleNamespacer.Scales(key.Namespace).Get(ctx, key.resource, key.Name, metav1.GetOptions{})
+	// A canceled or failed request must not replace the last usable entry.
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		return nil, err
 	}
-	scale, err := f.scaleNamespacer.Scales(namespace).Get(ctx, groupResource, name, metav1.GetOptions{})
-	f.scaleSubresourceCacheStorage.Insert(namespace, groupResource, name, scale, err)
+	if cached {
+		f.scaleSubresourceCacheStorage.Refresh(key.Namespace, key.resource, key.Name, scale, err)
+	} else {
+		f.scaleSubresourceCacheStorage.Insert(key.Namespace, key.resource, key.Name, scale, err)
+	}
+	if key.UID != "" && apierrors.IsNotFound(err) {
+		// Preserve the ordinary refresh interval for non-scalable resources.
+		f.ownerLookupFailures.Add(key, err, f.scaleSubresourceCacheStorage.validityTime)
+	}
 	return scale, err
 }
 
@@ -345,27 +363,35 @@ func (f *controllerFetcher) getOwnerForScaleResource(ctx context.Context, groupK
 	}
 	var lastError error
 	for _, mapping := range mappings {
-		groupResource := mapping.Resource.GroupResource()
-		scale, err := f.getScaleForResource(ctx, key.Namespace, groupResource, key.Name)
-		if err == nil && scale != nil && key.UID != "" && scale.UID != key.UID {
-			// A same-name resource may have been recreated since the last
-			// periodic refresh. Refresh once now, then validate the live UID.
-			scale, err = f.scaleNamespacer.Scales(key.Namespace).Get(ctx, groupResource, key.Name, metav1.GetOptions{})
-			f.scaleSubresourceCacheStorage.Refresh(key.Namespace, groupResource, key.Name, scale, err)
+		resource := mapping.Resource.GroupResource()
+		lookup := scaleOwnerKey{key, resource}
+		cached, scale, err := f.scaleSubresourceCacheStorage.Get(key.Namespace, resource, key.Name)
+		// The shared scale cache is keyed by name. A new owner UID can invalidate
+		// either a previous incarnation or a cached NotFound.
+		stale := key.UID != "" && (apierrors.IsNotFound(err) || (err == nil && scale != nil && scale.UID != key.UID))
+		if !cached || stale {
+			if failure, ok := f.ownerLookupFailures.Get(lookup); ok {
+				if apierrors.IsNotFound(failure.(error)) {
+					continue
+				}
+				return nil, false, failure.(error)
+			}
+			scale, err = f.readScale(ctx, lookup, cached)
 		}
 		if err == nil && scale != nil {
 			owner, err := getOwnerControllerForObject(scale, key)
 			if err != nil {
+				f.ownerLookupFailures.Add(lookup, err, f.scaleSubresourceCacheStorage.validityTime)
 				return nil, false, err
 			}
 			return owner, true, nil
 		}
-		lastError = err
-	}
-
-	// nothing found, apparently the resource doesn't support scale (or we lack RBAC)
-	if apierrors.IsNotFound(lastError) {
-		return nil, false, nil
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, false, err
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			lastError = err
+		}
 	}
 	return nil, false, lastError
 }
