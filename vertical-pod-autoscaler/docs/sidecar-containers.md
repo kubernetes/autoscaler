@@ -82,7 +82,7 @@ This annotation is crucial because:
 
 The kube-apiserver calls mutating admission webhooks one after another. It sorts the `MutatingWebhookConfiguration` objects by their object name (`metadata.name`), then calls the webhooks inside each object in the order they are listed. The `name` of an individual webhook does not change the order.
 
-The VPA admission controller registers a `MutatingWebhookConfiguration` named `vpa-webhook-config` that holds one webhook, `vpa.k8s.io`. If you install VPA with the Helm chart in this repository, the chart creates the configuration instead and names it `<release fullname>-webhook-config`.
+The VPA admission controller registers a `MutatingWebhookConfiguration` named `vpa-webhook-config` that holds one webhook, `vpa.k8s.io`. The Helm chart in this repository creates the configuration itself by default (`admissionController.registerWebhook=false`) and names it `<release fullname>-webhook-config`. With `admissionController.registerWebhook=true`, the admission controller registers it and the name is `vpa-webhook-config`.
 
 For example, with these configurations the sidecar injector runs before VPA, because `istio-sidecar-injector` sorts before `vpa-webhook-config`, and `zz-other-injector` runs after VPA:
 
@@ -128,7 +128,7 @@ Without proper handling of sidecar containers, the following problematic sequenc
 
 If you know that you only use sidecar injecting webhooks which _don't_ reconcile Container resources, you can choose to have VPA manage sidecar resources. For this, the VPA webhook has to run after the sidecar injectors, so the name of each injector's `MutatingWebhookConfiguration` must sort before the name of VPA's configuration (see [Webhook Ordering Importance](#webhook-ordering-importance)). Renaming the webhooks inside a configuration has no effect.
 
-When the VPA admission controller registers its webhook itself (`--register-webhook=true`, the default), the configuration name `vpa-webhook-config` is fixed, and the object is deleted and re-created on every start. In that case, change the injector's configuration name if your injector lets you set it:
+When the VPA admission controller registers its webhook itself (`--register-webhook=true`, the default of the binary and of the manifests in `deploy/`), the configuration name `vpa-webhook-config` is fixed, and the object is deleted and re-created on every start. In that case, change the injector's configuration name if your injector lets you set it:
 
 ```yaml
 apiVersion: admissionregistration.k8s.io/v1
@@ -177,7 +177,17 @@ This configuration:
 2. Ensures resource recommendations are applied after all sidecars are injected
 3. Prevents the eviction loop problem
 
-When the VPA admission controller registers its webhook itself (`--register-webhook=true`, the default), it re-creates `vpa-webhook-config` on every start without `reinvocationPolicy`, so a change made by hand is lost on the next restart. To keep it, run the admission controller with `--register-webhook=false` and manage the `MutatingWebhookConfiguration` yourself.
+The snippet shows only the fields that matter here. It is not a complete configuration (it has no `clientConfig`, `sideEffects` or `admissionReviewVersions`, and leaves out VPA's rule for `verticalpodautoscalers`), so do not apply it as is. Keep the existing configuration and change only `reinvocationPolicy`, for example:
+
+```sh
+kubectl patch mutatingwebhookconfiguration vpa-webhook-config --type=json \
+  -p '[{"op": "add", "path": "/webhooks/0/reinvocationPolicy", "value": "IfNeeded"}]'
+```
+
+Whether the change lasts depends on who manages the configuration:
+
+- If the admission controller registers its webhook itself (`--register-webhook=true`, the default of the binary and of the manifests in `deploy/`), it deletes and re-creates `vpa-webhook-config` on every start without `reinvocationPolicy`, so the change is lost on the next restart. To keep it, run the admission controller with `--register-webhook=false` and manage the configuration yourself, including its `caBundle` when the certificate changes.
+- If the Helm chart manages it (the chart's default, `admissionController.registerWebhook=false`), the chart sets `reinvocationPolicy: Never` and has no value to change it, so the next `helm upgrade` undoes the change. To keep it, patch the chart template or use a Helm [post-renderer](https://helm.sh/docs/topics/advanced/#post-rendering).
 
 ## Implementation Examples
 
