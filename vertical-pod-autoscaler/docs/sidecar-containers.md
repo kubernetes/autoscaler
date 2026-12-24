@@ -80,14 +80,37 @@ This annotation is crucial because:
 
 ### Webhook Ordering Importance
 
-The order of webhook execution is determined alphabetically by webhook names. For example:
+The kube-apiserver calls mutating admission webhooks one after another. It sorts the `MutatingWebhookConfiguration` objects by their object name (`metadata.name`), then calls the webhooks inside each object in the order they are listed. The `name` of an individual webhook does not change the order.
+
+The VPA admission controller registers a `MutatingWebhookConfiguration` named `vpa-webhook-config` that holds one webhook, `vpa.k8s.io`. If you install VPA with the Helm chart in this repository, the chart creates the configuration instead and names it `<release fullname>-webhook-config`.
+
+For example, with these configurations the sidecar injector runs before VPA, because `istio-sidecar-injector` sorts before `vpa-webhook-config`, and `zz-other-injector` runs after VPA:
 
 ```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: istio-sidecar-injector  # Executes first
 webhooks:
-- name: a.sidecar-injector.kubernetes.io  # Executes first
-- name: b.vpa.kubernetes.io               # Executes second
-- name: c.another-sidecar.kubernetes.io   # Executes third
+- name: sidecar-injector.istio.io
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: vpa-webhook-config      # Executes second
+webhooks:
+- name: vpa.k8s.io
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: zz-other-injector       # Executes third
+webhooks:
+- name: other-injector.example.com
 ```
+
+> [!NOTE]
+> This order is how the kube-apiserver behaves today; it is not part of the Kubernetes API contract. The Kubernetes documentation advises [not to rely on a specific order of execution](https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/#ordering-idempotence), and webhooks that use `reinvocationPolicy: IfNeeded` can be [reordered and called again](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#reinvocation-policy).
 
 ### The Eviction Loop Problem
 
@@ -103,18 +126,32 @@ Without proper handling of sidecar containers, the following problematic sequenc
 
 ### Option 1: Webhook Ordering
 
-If you know that you only use sidecar injecting webhooks which _don't_ reconcile Container resources, you can choose to have VPA manage sidecar resources. Ensure your webhook names follow this pattern, resulting in the VPA admission-controller webhook to be executed last:
+If you know that you only use sidecar injecting webhooks which _don't_ reconcile Container resources, you can choose to have VPA manage sidecar resources. For this, the VPA webhook has to run after the sidecar injectors, so the name of each injector's `MutatingWebhookConfiguration` must sort before the name of VPA's configuration (see [Webhook Ordering Importance](#webhook-ordering-importance)). Renaming the webhooks inside a configuration has no effect.
+
+When the VPA admission controller registers its webhook itself (`--register-webhook=true`, the default), the configuration name `vpa-webhook-config` is fixed, and the object is deleted and re-created on every start. In that case, change the injector's configuration name if your injector lets you set it:
 
 ```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: sidecar-injector    # Executes first: "sidecar-injector" sorts before "vpa-webhook-config"
 webhooks:
-- name: sidecar-injector.kubernetes.io    # Executes first
-- name: zz.vpa.kubernetes.io              # Executes last
+- name: sidecar-injector.example.com
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: vpa-webhook-config  # Executes last
+webhooks:
+- name: vpa.k8s.io
 ```
 
 This ensures:
 1. Sidecars are injected first
 2. VPA sees the complete pod with all sidecars
 3. The `vpaObservedContainers` annotation includes all containers
+
+To check the order in your cluster, create a pod targeted by a VPA and look at its `vpaObservedContainers` annotation: it lists the sidecar containers only if VPA ran after they were injected.
 
 ### Option 2: Webhook Reinvocation
 
@@ -126,12 +163,12 @@ kind: MutatingWebhookConfiguration
 metadata:
   name: vpa-webhook-config
 webhooks:
-- name: vpa.kubernetes.io
+- name: vpa.k8s.io
   reinvocationPolicy: IfNeeded
   rules:
     - apiGroups: [""]
       apiVersions: ["v1"]
-      operations: ["CREATE", "UPDATE"]
+      operations: ["CREATE"]
       resources: ["pods"]
 ```
 
@@ -139,6 +176,8 @@ This configuration:
 1. Allows the VPA webhook to be called multiple times
 2. Ensures resource recommendations are applied after all sidecars are injected
 3. Prevents the eviction loop problem
+
+When the VPA admission controller registers its webhook itself (`--register-webhook=true`, the default), it re-creates `vpa-webhook-config` on every start without `reinvocationPolicy`, so a change made by hand is lost on the next restart. To keep it, run the admission controller with `--register-webhook=false` and manage the `MutatingWebhookConfiguration` yourself.
 
 ## Implementation Examples
 
@@ -151,17 +190,17 @@ When using Istio, which injects proxy sidecars:
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: istio-sidecar-injector
+  name: istio-sidecar-injector  # Sorts before "vpa-webhook-config", so it runs first
 webhooks:
-- name: a.sidecar-injector.istio.io  # Alphabetically first
-
+- name: sidecar-injector.istio.io
+---
 # VPA webhook configuration
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: vpa-webhook-config
+  name: vpa-webhook-config      # Sorts after "istio-sidecar-injector", so it runs last
 webhooks:
-- name: z.vpa.kubernetes.io          # Alphabetically last
+- name: vpa.k8s.io
   reinvocationPolicy: IfNeeded
 ```
 
