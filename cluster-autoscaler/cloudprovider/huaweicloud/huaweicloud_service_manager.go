@@ -101,6 +101,22 @@ type asgTemplate struct {
 	region string
 	zone   string
 	tags   map[string]string
+
+	// ephemeralStorage is the simulated template node's ephemeral-storage
+	// capacity, parsed from an opt-in AS Group tag (see
+	// extractEphemeralStorageFromTags) because this provider's ECS flavor
+	// lookup (getAsgTemplate, below) has no disk/ephemeral-storage field to
+	// read at all - a flavor backed by a boot-from-volume image (the common
+	// case on this cloud) carries its real root disk size on a separate EVS
+	// volume the flavor API never reports. Without this, every template node
+	// silently has no ephemeral-storage capacity (the key is absent from the
+	// ResourceList, not zero), so a pod requesting any ephemeral-storage
+	// fails NodeResourcesFit against a node group scaled to 0 even though
+	// the real node, once booted, reports its true capacity correctly via
+	// kubelet - only the simulated scale-from-zero template is affected. nil
+	// when the tag isn't set, so behavior for anyone not opting in is
+	// unchanged.
+	ephemeralStorage *resource.Quantity
 }
 
 func newCloudServiceManager(cloudConfig *CloudConfig) *cloudServiceManager {
@@ -592,11 +608,12 @@ func (csm *cloudServiceManager) getAsgTemplate(groupID string) (*asgTemplate, er
 
 			vcpus, _ := strconv.ParseInt(flavor.Vcpus, 10, 64)
 			return &asgTemplate{
-				name: flavor.Name,
-				vcpu: vcpus,
-				ram:  int64(flavor.Ram),
-				zone: az,
-				tags: tags,
+				name:             flavor.Name,
+				vcpu:             vcpus,
+				ram:              int64(flavor.Ram),
+				zone:             az,
+				tags:             tags,
+				ephemeralStorage: extractEphemeralStorageFromTags(tags),
 			}, nil
 		}
 	}
@@ -621,6 +638,9 @@ func (csm *cloudServiceManager) buildNodeFromTemplate(asgName string, template *
 	node.Status.Capacity[apiv1.ResourceCPU] = *resource.NewQuantity(template.vcpu, resource.DecimalSI)
 	node.Status.Capacity[gpu.ResourceNvidiaGPU] = *resource.NewQuantity(template.gpu, resource.DecimalSI)
 	node.Status.Capacity[apiv1.ResourceMemory] = *resource.NewQuantity(template.ram*1024*1024, resource.DecimalSI)
+	if template.ephemeralStorage != nil {
+		node.Status.Capacity[apiv1.ResourceEphemeralStorage] = *template.ephemeralStorage
+	}
 
 	node.Status.Allocatable = node.Status.Capacity
 
@@ -675,6 +695,34 @@ func extractTaintsFromTags(tags map[string]string) []apiv1.Taint {
 	}
 
 	return taints
+}
+
+// extractEphemeralStorageFromTags reads the scale-from-zero template node's
+// ephemeral-storage capacity from an opt-in AS Group tag - see
+// asgTemplate.ephemeralStorage's own comment for why this exists at all.
+// The tag is
+// "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage",
+// value a resource.Quantity string (e.g. "50Gi"), mirroring the taint tags'
+// naming convention above and the AWS provider's equivalent
+// node-template/resources tag, translated to this cloud's tag-key character
+// restrictions the same way the taint tags already are (underscores instead
+// of slashes/dots).
+// Example tag: "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage": "50Gi"
+func extractEphemeralStorageFromTags(tags map[string]string) *resource.Quantity {
+	const tagKey = "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage"
+
+	tagValue, ok := tags[tagKey]
+	if !ok {
+		return nil
+	}
+
+	quantity, err := resource.ParseQuantity(tagValue)
+	if err != nil {
+		klog.Warningf("invalid %s tag value %q, ignoring: %v", tagKey, tagValue, err)
+		return nil
+	}
+
+	return &quantity
 }
 
 func buildGenericLabels(template *asgTemplate, nodeName string) map[string]string {
