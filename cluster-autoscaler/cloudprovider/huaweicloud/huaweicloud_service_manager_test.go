@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	apiv1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
@@ -105,6 +106,67 @@ func Test_extractTaintsFromTags(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := extractTaintsFromTags(tt.args); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("extractTaintsFromTags() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_extractEphemeralStorageFromTags(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]string
+		want *resource.Quantity
+	}{
+		{
+			name: "tag in right format",
+			args: map[string]string{
+				"ca-ephemeral-storage": "50Gi",
+			},
+			want: resource.NewQuantity(50*1024*1024*1024, resource.BinarySI),
+		},
+		{
+			name: "tag not present",
+			args: map[string]string{},
+			want: nil,
+		},
+		{
+			name: "invalid quantity should be ignored",
+			args: map[string]string{
+				"ca-ephemeral-storage": "not-a-quantity",
+			},
+			want: nil,
+		},
+		{
+			name: "unrelated tag should be ignored",
+			args: map[string]string{
+				"some-other-tag": "50Gi",
+			},
+			want: nil,
+		},
+		{
+			name: "negative quantity should be ignored",
+			args: map[string]string{
+				"ca-ephemeral-storage": "-1Gi",
+			},
+			want: nil,
+		},
+		{
+			name: "zero quantity is valid",
+			args: map[string]string{
+				"ca-ephemeral-storage": "0",
+			},
+			want: resource.NewQuantity(0, resource.BinarySI),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractEphemeralStorageFromTags(tt.args)
+			if (got == nil) != (tt.want == nil) {
+				t.Errorf("extractEphemeralStorageFromTags() = %v, want %v", got, tt.want)
+				return
+			}
+			if got != nil && !got.Equal(*tt.want) {
+				t.Errorf("extractEphemeralStorageFromTags() = %v, want %v", got, tt.want)
 			}
 		})
 	}
