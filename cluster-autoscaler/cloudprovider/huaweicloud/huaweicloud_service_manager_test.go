@@ -120,7 +120,7 @@ func Test_extractEphemeralStorageFromTags(t *testing.T) {
 		{
 			name: "tag in right format",
 			args: map[string]string{
-				"k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage": "50Gi",
+				"ca-ephemeral-storage": "50Gi",
 			},
 			want: resource.NewQuantity(50*1024*1024*1024, resource.BinarySI),
 		},
@@ -132,7 +132,7 @@ func Test_extractEphemeralStorageFromTags(t *testing.T) {
 		{
 			name: "invalid quantity should be ignored",
 			args: map[string]string{
-				"k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage": "not-a-quantity",
+				"ca-ephemeral-storage": "not-a-quantity",
 			},
 			want: nil,
 		},

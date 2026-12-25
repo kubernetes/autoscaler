@@ -700,16 +700,17 @@ func extractTaintsFromTags(tags map[string]string) []apiv1.Taint {
 // extractEphemeralStorageFromTags reads the scale-from-zero template node's
 // ephemeral-storage capacity from an opt-in AS Group tag - see
 // asgTemplate.ephemeralStorage's own comment for why this exists at all.
-// The tag is
-// "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage",
-// value a resource.Quantity string (e.g. "50Gi"), mirroring the taint tags'
-// naming convention above and the AWS provider's equivalent
-// node-template/resources tag, translated to this cloud's tag-key character
-// restrictions the same way the taint tags already are (underscores instead
-// of slashes/dots).
-// Example tag: "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage": "50Gi"
+// The tag is "ca-ephemeral-storage", value a resource.Quantity string (e.g.
+// "50Gi"). Deliberately NOT the AWS-style
+// "k8s.io_cluster-autoscaler_node-template_resources_..." convention the
+// taint tags above use: OTC's AS Group tag API enforces a real, confirmed
+// (live `terraform plan`) restriction - keys must match ^[0-9a-zA-Z-_@]+$
+// (no dots) and be <=36 characters - which that longer convention already
+// violates on this cloud. The taint tags above have the same problem and
+// have simply never been exercised against the real API yet.
+// Example tag: "ca-ephemeral-storage": "50Gi"
 func extractEphemeralStorageFromTags(tags map[string]string) *resource.Quantity {
-	const tagKey = "k8s.io_cluster-autoscaler_node-template_resources_ephemeral-storage"
+	const tagKey = "ca-ephemeral-storage"
 
 	tagValue, ok := tags[tagKey]
 	if !ok {
