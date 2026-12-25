@@ -722,6 +722,10 @@ func extractEphemeralStorageFromTags(tags map[string]string) *resource.Quantity 
 		klog.Warningf("invalid %s tag value %q, ignoring: %v", tagKey, tagValue, err)
 		return nil
 	}
+	if quantity.Sign() < 0 {
+		klog.Warningf("negative %s tag value %q, ignoring", tagKey, tagValue)
+		return nil
+	}
 
 	return &quantity
 }

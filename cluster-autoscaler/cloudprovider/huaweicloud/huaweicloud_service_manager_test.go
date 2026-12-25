@@ -143,6 +143,20 @@ func Test_extractEphemeralStorageFromTags(t *testing.T) {
 			},
 			want: nil,
 		},
+		{
+			name: "negative quantity should be ignored",
+			args: map[string]string{
+				"ca-ephemeral-storage": "-1Gi",
+			},
+			want: nil,
+		},
+		{
+			name: "zero quantity is valid",
+			args: map[string]string{
+				"ca-ephemeral-storage": "0",
+			},
+			want: resource.NewQuantity(0, resource.BinarySI),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
