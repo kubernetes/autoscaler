@@ -14,10 +14,18 @@ but it delays or completely blocks the scale-down process rather than ordering i
 
 ## High level proposal
 
-The proposal is to introduce a new user-facing autoscaler-agnostic annotation:
+The proposal is to introduce a new custom resource:
 
-```text
-node-autoscaling.kubernetes.io/disruption-cost
+```yaml
+apiVersion: autoscaling.k8s.io/v1alpha1
+kind: PodDisruptionCost
+metadata:
+  name: long-running
+spec:
+  selector:
+    matchLabels:
+      app: long-running
+  cost: 100
 ```
 
 Node autoscalers will read this annotation from pods, with higher values indicating a higher relative disruption cost. 
@@ -113,6 +121,10 @@ It is consumed by _node autoscalers_ when comparing node removal or consolidatio
 
 Reusing `controller.kubernetes.io/pod-deletion-cost` would overload it with two independent meanings, 
 while separation allows autoscalers to write or derive it for ReplicaSet coordination without overwriting the user-facing disruption preference.
+
+### Choice of API Shape
+
+Typed API podSpec field vs Label vs Annotation
 
 ### Implementation in Cluster Autoscaler
 
