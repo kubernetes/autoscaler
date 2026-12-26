@@ -1302,3 +1302,106 @@ func TestInPlaceModeAllowsRetryForInfeasible(t *testing.T) {
 	err = inplace.InPlaceUpdate(pod, vpa, test.FakeEventRecorder())
 	assert.NoError(t, err, "InPlace mode should allow retry for infeasible pods")
 }
+
+func TestInPlaceOrRecreateCustomResizeTimeouts(t *testing.T) {
+	replicas := int32(3)
+	tolerance := 0.5
+
+	rc := corev1.ReplicationController{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "rc",
+			Namespace: "default",
+		},
+		TypeMeta: metav1.TypeMeta{
+			Kind: "ReplicationController",
+		},
+		Spec: corev1.ReplicationControllerSpec{
+			Replicas: &replicas,
+		},
+	}
+
+	deferred := []corev1.PodCondition{
+		{
+			Type:   corev1.PodResizePending,
+			Status: corev1.ConditionTrue,
+			Reason: corev1.PodReasonDeferred,
+		},
+	}
+	inProgress := []corev1.PodCondition{
+		{
+			Type:   corev1.PodResizeInProgress,
+			Status: corev1.ConditionTrue,
+		},
+	}
+
+	testCases := []struct {
+		name             string
+		podConditions    []corev1.PodCondition
+		timeouts         InPlaceResizeTimeouts
+		elapsed          time.Duration
+		expectedDecision utils.InPlaceDecision
+		expectedCanEvict bool
+	}{
+		{
+			name:             "deferred past a deferred timeout shorter than the default",
+			podConditions:    deferred,
+			timeouts:         InPlaceResizeTimeouts{Deferred: 2 * time.Minute, InProgress: DefaultInPlaceResizeTimeout},
+			elapsed:          3 * time.Minute,
+			expectedDecision: utils.InPlaceEvict,
+			expectedCanEvict: true,
+		},
+		{
+			name:             "deferred within a deferred timeout longer than the default",
+			podConditions:    deferred,
+			timeouts:         InPlaceResizeTimeouts{Deferred: 10 * time.Minute, InProgress: DefaultInPlaceResizeTimeout},
+			elapsed:          6 * time.Minute,
+			expectedDecision: utils.InPlaceDeferred,
+			expectedCanEvict: false,
+		},
+		{
+			name:             "in progress past an in progress timeout shorter than the default",
+			podConditions:    inProgress,
+			timeouts:         InPlaceResizeTimeouts{Deferred: DefaultInPlaceDeferredResizeTimeout, InProgress: 30 * time.Minute},
+			elapsed:          45 * time.Minute,
+			expectedDecision: utils.InPlaceEvict,
+			expectedCanEvict: true,
+		},
+		{
+			name:             "in progress within an in progress timeout longer than the default",
+			podConditions:    inProgress,
+			timeouts:         InPlaceResizeTimeouts{Deferred: DefaultInPlaceDeferredResizeTimeout, InProgress: 2 * time.Hour},
+			elapsed:          90 * time.Minute,
+			expectedDecision: utils.InPlaceDeferred,
+			expectedCanEvict: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := test.Pod().WithName("test-pod").WithCreator(&rc.ObjectMeta, &rc.TypeMeta).
+				WithPodConditions(tc.podConditions).Get()
+			pods := []*corev1.Pod{
+				pod,
+				test.Pod().WithName("test-pod-2").WithCreator(&rc.ObjectMeta, &rc.TypeMeta).Get(),
+				test.Pod().WithName("test-pod-3").WithCreator(&rc.ObjectMeta, &rc.TypeMeta).Get(),
+			}
+
+			lastInPlaceAttempt := time.UnixMilli(0)
+			clock := baseclocktest.NewFakeClock(lastInPlaceAttempt.Add(tc.elapsed))
+			lipatm := map[string]time.Time{getPodID(pod): lastInPlaceAttempt}
+			vpa := getIPORVpa()
+
+			factory, err := getRestrictionFactory(&rc, nil, nil, nil, 2, tolerance, clock, lipatm, GetFakeCalculatorsWithFakeResourceCalc(), false)
+			assert.NoError(t, err)
+			factory.(*PodsRestrictionFactoryImpl).inPlaceResizeTimeouts = tc.timeouts
+			creatorToSingleGroupStatsMap, podToReplicaCreatorMap, err := factory.GetCreatorMaps(pods, vpa)
+			assert.NoError(t, err)
+
+			inplace := factory.NewPodsInPlaceRestriction(creatorToSingleGroupStatsMap, podToReplicaCreatorMap)
+			assert.Equal(t, tc.expectedDecision, inplace.CanInPlaceUpdate(pod, vpa, nil))
+
+			eviction := factory.NewPodsEvictionRestriction(creatorToSingleGroupStatsMap, podToReplicaCreatorMap)
+			assert.Equal(t, tc.expectedCanEvict, eviction.CanEvict(pod))
+		})
+	}
+}
