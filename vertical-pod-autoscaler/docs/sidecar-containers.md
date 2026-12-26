@@ -177,7 +177,7 @@ This configuration:
 2. Ensures resource recommendations are applied after all sidecars are injected
 3. Prevents the eviction loop problem
 
-The snippet shows only the fields that matter here. It is not a complete configuration (it has no `clientConfig`, `sideEffects` or `admissionReviewVersions`, and leaves out VPA's rule for `verticalpodautoscalers`), so do not apply it as is. Keep the existing configuration and change only `reinvocationPolicy`, for example:
+The snippet shows only the fields that matter here. It is not a complete configuration (it has no `clientConfig`, `sideEffects` or `admissionReviewVersions`, and leaves out VPA's rule for `verticalpodautoscalers`), so do not apply it as is. Keep the existing configuration and change only `reinvocationPolicy`. The example below uses `vpa-webhook-config`, the name used when the admission controller registers the webhook itself. If the Helm chart manages the configuration, it is named `<release fullname>-webhook-config` instead: find it with `kubectl get mutatingwebhookconfiguration` and use that name in the command.
 
 ```sh
 kubectl patch mutatingwebhookconfiguration vpa-webhook-config --type=json \
