@@ -1319,6 +1319,45 @@ var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
 		gomega.Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(expectedCPU)).To(gomega.Equal(0))
 	})
 
+	f.It("caps boosted CPU according to container max limit set in LimitRange", framework.WithFeatureGate(features.CPUStartupBoost), func() {
+		d := NewHamsterDeploymentWithResourcesAndLimits(f,
+			ParseQuantityOrDie("100m"), ParseQuantityOrDie("100Mi"),
+			ParseQuantityOrDie("200m"), ParseQuantityOrDie("200Mi"))
+
+		ginkgo.By("Setting up a VPA with a factor-based CPU startup boost policy")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		factor := int32(3)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithContainer(containerName).
+			WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor, nil, 15).
+			AppendRecommendation(
+				test.Recommendation().
+					WithContainer(containerName).
+					WithTarget("100m", "100Mi").
+					GetContainerResources(),
+			).
+			Get()
+		utils.InstallVPA(f, vpaCRD)
+
+		// The boost alone would set the CPU request to 300m and the limit to 600m.
+		// The limit is capped at 400m and the request lowered to 200m to keep the 1:2 ratio.
+		maxCPU := ParseQuantityOrDie("400m")
+		InstallLimitRangeWithMax(f, maxCPU.String(), "1Gi", apiv1.LimitTypeContainer)
+
+		ginkgo.By("Starting the deployment and verifying the boost is capped")
+		podList := utils.StartDeploymentPods(f, d)
+		for i, pod := range podList.Items {
+			podInfo := fmt.Sprintf("pod %s at index %d", pod.Name, i)
+			gomega.Expect(pod.Spec.Containers[0].Resources.Limits.Cpu().MilliValue()).To(gomega.Equal(maxCPU.MilliValue()),
+				"%s: boosted CPU limit isn't capped to max in LimitRange", podInfo)
+			gomega.Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().MilliValue()).To(gomega.Equal(int64(200)),
+				"%s: boosted CPU request doesn't keep the original request to limit ratio", podInfo)
+		}
+	})
+
 	f.It("boosts CPU on pod creation when VPA update mode is Off", framework.WithFeatureGate(features.CPUStartupBoost), func() {
 		initialCPU := ParseQuantityOrDie("100m")
 		expectedCPU := ParseQuantityOrDie("200m")
