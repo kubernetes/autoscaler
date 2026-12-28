@@ -326,7 +326,7 @@ func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, la
 			switch resizePendingCondition.Reason {
 			case corev1.PodReasonDeferred:
 				if clock.Since(lastUpdate) > timeouts.Deferred {
-					klog.V(4).InfoS(fmt.Sprintf("In-place update deferred for more than %v, falling back to eviction", timeouts.Deferred), "pod", klog.KObj(pod))
+					klog.V(4).InfoS("In-place update deferred for too long, falling back to eviction", "pod", klog.KObj(pod), "timeout", timeouts.Deferred)
 					return true
 				}
 			case corev1.PodReasonInfeasible:
@@ -341,7 +341,7 @@ func CanEvictInPlacingPod(pod *corev1.Pod, singleGroupStats singleGroupStats, la
 			if ok {
 				if resizeInProgressCondition.Reason == "" && resizeInProgressCondition.Message == "" {
 					if clock.Since(lastUpdate) > timeouts.InProgress {
-						klog.V(4).InfoS(fmt.Sprintf("In-place update in progress for more than %v, falling back to eviction", timeouts.InProgress), "pod", klog.KObj(pod))
+						klog.V(4).InfoS("In-place update in progress for too long, falling back to eviction", "pod", klog.KObj(pod), "timeout", timeouts.InProgress)
 						return true
 					}
 				} else if resizeInProgressCondition.Reason == corev1.PodReasonError {
