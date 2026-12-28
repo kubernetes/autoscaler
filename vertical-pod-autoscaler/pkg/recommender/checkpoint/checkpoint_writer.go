@@ -170,6 +170,11 @@ func buildAggregateContainerStateMap(vpa *model.Vpa, containers containersAggreg
 	// Note: the memory peak from the current (ongoing) aggregation interval is not included in the
 	// checkpoint to avoid having multiple peaks in the same interval after the state is restored from
 	// the checkpoint. Therefore we are extracting the current peak from containers of unfinished pods.
+	// Finished (Succeeded or Failed) pods keep their current peak in the checkpoint: they produce no
+	// more usage samples, so after a restart nothing adds that peak back and the checkpoint is the only
+	// place it survives.
+	// Known exception: pods evicted by the kubelet are Failed, and after a restart the eviction watch
+	// replays their Evicted events while those still exist, so RecordOOM adds the same peak again.
 	for key := range vpa.AggregationKeys() {
 		state, exists := states[key.ContainerName()]
 		if !exists {
