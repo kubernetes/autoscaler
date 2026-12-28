@@ -53,6 +53,19 @@ func (frp *fakeRecommendationProvider) GetContainersResourcesForPod(pod *corev1.
 	return frp.resources, frp.containerToAnnotations, frp.e
 }
 
+type fakeLimitRangeCalculator struct {
+	containerLimitRange *corev1.LimitRangeItem
+	containerErr        error
+}
+
+func (flrc *fakeLimitRangeCalculator) GetContainerLimitRangeItem(namespace string) (*corev1.LimitRangeItem, error) {
+	return flrc.containerLimitRange, flrc.containerErr
+}
+
+func (*fakeLimitRangeCalculator) GetPodLimitRangeItem(_ string) (*corev1.LimitRangeItem, error) {
+	return nil, nil
+}
+
 func addResourcesPatch(idx int) resource_admission.PatchRecord {
 	return resource_admission.PatchRecord{
 		Op:    "add",
@@ -309,7 +322,7 @@ func TestCalculatePatches_ResourceUpdates(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			frp := fakeRecommendationProvider{tc.recommendResources, tc.recommendAnnotations, tc.recommendError}
-			c := NewResourceUpdatesCalculator(&frp, resource.QuantityValue{})
+			c := NewResourceUpdatesCalculator(&frp, &fakeLimitRangeCalculator{}, resource.QuantityValue{})
 			patches, err := c.CalculatePatches(tc.pod, test.VerticalPodAutoscaler().WithContainer("test").WithName("name").Get())
 			if tc.expectError == nil {
 				assert.NoError(t, err)
@@ -386,7 +399,7 @@ func TestCalculatePatches_InitialDelay(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.VPAInitialDelay, tc.featureEnabled)
 			frp := fakeRecommendationProvider{newRecommendation(), vpa_api_util.ContainerToAnnotationsMap{}, nil}
-			c := NewResourceUpdatesCalculator(&frp, resource.QuantityValue{})
+			c := NewResourceUpdatesCalculator(&frp, &fakeLimitRangeCalculator{}, resource.QuantityValue{})
 			patches, err := c.CalculatePatches(newPod(), vpaBuilder.WithCreationTimestamp(tc.created).Get())
 			assert.NoError(t, err)
 			if assert.Len(t, patches, len(tc.expectPatches), fmt.Sprintf("got %+v, want %+v", patches, tc.expectPatches)) {
@@ -420,7 +433,7 @@ func TestGetPatches_TwoReplacementResources(t *testing.T) {
 	}
 	recommendAnnotations := vpa_api_util.ContainerToAnnotationsMap{}
 	frp := fakeRecommendationProvider{recommendResources, recommendAnnotations, nil}
-	c := NewResourceUpdatesCalculator(&frp, resource.QuantityValue{})
+	c := NewResourceUpdatesCalculator(&frp, &fakeLimitRangeCalculator{}, resource.QuantityValue{})
 	patches, err := c.CalculatePatches(pod, test.VerticalPodAutoscaler().WithName("name").WithContainer("test").Get())
 	assert.NoError(t, err)
 	// Order of updates for cpu and unobtanium depends on order of iterating a map, both possible results are valid.
@@ -1068,7 +1081,7 @@ func TestCalculatePatches_StartupBoost(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.CPUStartupBoost, tc.featureGateEnabled)
 
 			frp := fakeRecommendationProvider{tc.recommendResources, tc.recommendAnnotations, tc.recommendError}
-			c := NewResourceUpdatesCalculator(&frp, tc.maxAllowedCpu)
+			c := NewResourceUpdatesCalculator(&frp, &fakeLimitRangeCalculator{}, tc.maxAllowedCpu)
 			patches, err := c.CalculatePatches(tc.pod, tc.vpa)
 			if tc.expectError == nil {
 				assert.NoError(t, err)
@@ -1082,6 +1095,303 @@ func TestCalculatePatches_StartupBoost(t *testing.T) {
 					assert.Equal(t, tc.expectPatches[i], gotPatch, "patch at position %d", i)
 				}
 			}
+		})
+	}
+}
+
+func TestCalculatePatches_StartupBoostLimitRange(t *testing.T) {
+	factor2 := int32(2)
+	factor3 := int32(3)
+	quantity100m := resource.MustParse("100m")
+	quantity500m := resource.MustParse("500m")
+
+	containerLimitRange := func(maxCPU string) *corev1.LimitRangeItem {
+		return &corev1.LimitRangeItem{
+			Type: corev1.LimitTypeContainer,
+			Max:  corev1.ResourceList{cpu: resource.MustParse(maxCPU)},
+		}
+	}
+	podWithResources := func(requests, limits corev1.ResourceList) *corev1.Pod {
+		return &corev1.Pod{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: "container1",
+						Resources: corev1.ResourceRequirements{
+							Requests: requests,
+							Limits:   limits,
+						},
+					},
+				},
+			},
+		}
+	}
+	cpuList := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{cpu: resource.MustParse(value)}
+	}
+
+	tests := []struct {
+		name               string
+		pod                *corev1.Pod
+		vpa                *vpa_types.VerticalPodAutoscaler
+		recommendResources []vpa_api_util.ContainerResources
+		limitRange         *corev1.LimitRangeItem
+		limitRangeErr      error
+		maxAllowedCpu      resource.QuantityValue
+		expectPatches      []resource_admission.PatchRecord
+		expectError        error
+	}{
+		{
+			name:               "factor boost above LimitRange max is capped",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("120m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "120m"),
+				addResourceLimitPatch(0, cpu, "120m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "factor boost below LimitRange max is unchanged",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("500m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "200m"),
+				addResourceLimitPatch(0, cpu, "200m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "quantity boost above LimitRange max is capped",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.QuantityStartupBoostType, nil, &quantity500m, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("300m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "300m"),
+				addResourceLimitPatch(0, cpu, "300m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "quantity boost below LimitRange max is unchanged",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.QuantityStartupBoostType, nil, &quantity100m, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("300m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "200m"),
+				addResourceLimitPatch(0, cpu, "200m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "capped limit keeps the original request to limit ratio",
+			pod:                podWithResources(cpuList("100m"), cpuList("200m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("200m")}},
+			limitRange:         containerLimitRange("300m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"200m\"}}"),
+				addResourceRequestPatch(0, cpu, "150m"),
+				addResourceLimitPatch(0, cpu, "300m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name: "RequestsOnly without limit: boosted request is capped",
+			pod:  podWithResources(cpuList("100m"), nil),
+			vpa: test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor3, nil, 10).
+				WithControlledValues("container1", vpa_types.ContainerControlledValuesRequestsOnly).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m")}},
+			limitRange:         containerLimitRange("200m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{}}"),
+				addResourceRequestPatch(0, cpu, "200m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request"),
+			},
+		},
+		{
+			name: "RequestsOnly with limit: request stays below the container limit",
+			pod:  podWithResources(cpuList("100m"), cpuList("150m")),
+			vpa: test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).
+				WithControlledValues("container1", vpa_types.ContainerControlledValuesRequestsOnly).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m")}},
+			limitRange:         containerLimitRange("150m"),
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"150m\"}}"),
+				addResourceRequestPatch(0, cpu, "149m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request"),
+			},
+		},
+		{
+			name:               "maxAllowedCPUBoost lower than LimitRange max takes precedence",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor3, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("200m"),
+			maxAllowedCpu:      resource.QuantityValue{Quantity: resource.MustParse("150m")},
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "150m"),
+				addResourceLimitPatch(0, cpu, "150m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "LimitRange max lower than maxAllowedCPUBoost takes precedence",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor3, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange:         containerLimitRange("200m"),
+			maxAllowedCpu:      resource.QuantityValue{Quantity: resource.MustParse("250m")},
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "200m"),
+				addResourceLimitPatch(0, cpu, "200m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "LimitRange without a CPU max does not cap the boost",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRange: &corev1.LimitRangeItem{
+				Type: corev1.LimitTypeContainer,
+				Max:  corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+			},
+			expectPatches: []resource_admission.PatchRecord{
+				GetAddAnnotationPatch(annotations.GetStartupCPUBoostAnnotationKey("container1"), "{\"requests\":{\"cpu\":\"100m\"},\"limits\":{\"cpu\":\"100m\"}}"),
+				addResourceRequestPatch(0, cpu, "200m"),
+				addResourceLimitPatch(0, cpu, "200m"),
+				GetAddAnnotationPatch(ResourceUpdatesAnnotation, "Pod resources updated by name: container 0: cpu request, cpu limit"),
+			},
+		},
+		{
+			name:               "error while getting the LimitRange",
+			pod:                podWithResources(cpuList("100m"), cpuList("100m")),
+			vpa:                test.VerticalPodAutoscaler().WithName("name").WithContainer("container1").WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor2, nil, 10).Get(),
+			recommendResources: []vpa_api_util.ContainerResources{{Requests: cpuList("100m"), Limits: cpuList("100m")}},
+			limitRangeErr:      errors.New("limit range lister failed"),
+			expectError:        errors.New("failed to get container LimitRange for pod /: limit range lister failed"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.CPUStartupBoost, true)
+
+			frp := fakeRecommendationProvider{tc.recommendResources, nil, nil}
+			flrc := fakeLimitRangeCalculator{containerLimitRange: tc.limitRange, containerErr: tc.limitRangeErr}
+			c := NewResourceUpdatesCalculator(&frp, &flrc, tc.maxAllowedCpu)
+			patches, err := c.CalculatePatches(tc.pod, tc.vpa)
+			if tc.expectError == nil {
+				assert.NoError(t, err)
+			} else if assert.Error(t, err) {
+				assert.Equal(t, tc.expectError.Error(), err.Error())
+			}
+			if assert.Len(t, patches, len(tc.expectPatches), fmt.Sprintf("got %+v, want %+v", patches, tc.expectPatches)) {
+				for i, gotPatch := range patches {
+					assert.Equal(t, tc.expectPatches[i], gotPatch, "patch at position %d", i)
+				}
+			}
+		})
+	}
+}
+
+func TestCapStartupBoostToLimitRangeMax(t *testing.T) {
+	cpuList := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{cpu: resource.MustParse(value)}
+	}
+	containerLimitRange := &corev1.LimitRangeItem{
+		Type: corev1.LimitTypeContainer,
+		Max:  cpuList("300m"),
+	}
+
+	tests := []struct {
+		name             string
+		requests         corev1.ResourceList
+		limits           corev1.ResourceList
+		originalRequests corev1.ResourceList
+		originalLimits   corev1.ResourceList
+		limitRange       *corev1.LimitRangeItem
+		expectRequests   corev1.ResourceList
+		expectLimits     corev1.ResourceList
+	}{
+		{
+			name:             "no LimitRange",
+			requests:         cpuList("600m"),
+			limits:           cpuList("600m"),
+			originalRequests: cpuList("100m"),
+			originalLimits:   cpuList("100m"),
+			limitRange:       nil,
+			expectRequests:   cpuList("600m"),
+			expectLimits:     cpuList("600m"),
+		},
+		{
+			name:             "request and limit within max",
+			requests:         cpuList("200m"),
+			limits:           cpuList("300m"),
+			originalRequests: cpuList("100m"),
+			originalLimits:   cpuList("150m"),
+			limitRange:       containerLimitRange,
+			expectRequests:   cpuList("200m"),
+			expectLimits:     cpuList("300m"),
+		},
+		{
+			name:             "limit above max scales the request down proportionally",
+			requests:         cpuList("400m"),
+			limits:           cpuList("800m"),
+			originalRequests: cpuList("100m"),
+			originalLimits:   cpuList("200m"),
+			limitRange:       containerLimitRange,
+			expectRequests:   cpuList("150m"),
+			expectLimits:     cpuList("300m"),
+		},
+		{
+			name:             "request above max without limit",
+			requests:         cpuList("400m"),
+			limits:           nil,
+			originalRequests: cpuList("100m"),
+			originalLimits:   nil,
+			limitRange:       containerLimitRange,
+			expectRequests:   cpuList("300m"),
+			expectLimits:     nil,
+		},
+		{
+			name:             "limit above max without original request",
+			requests:         cpuList("400m"),
+			limits:           cpuList("400m"),
+			originalRequests: nil,
+			originalLimits:   cpuList("100m"),
+			limitRange:       containerLimitRange,
+			expectRequests:   cpuList("300m"),
+			expectLimits:     cpuList("300m"),
+		},
+		{
+			name:             "zero CPU max is ignored",
+			requests:         cpuList("400m"),
+			limits:           cpuList("400m"),
+			originalRequests: cpuList("100m"),
+			originalLimits:   cpuList("100m"),
+			limitRange:       &corev1.LimitRangeItem{Type: corev1.LimitTypeContainer, Max: cpuList("0")},
+			expectRequests:   cpuList("400m"),
+			expectLimits:     cpuList("400m"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			capStartupBoostToLimitRangeMax(tc.requests, tc.limits, tc.originalRequests, tc.originalLimits, tc.limitRange)
+			assert.True(t, tc.expectRequests.Cpu().Equal(*tc.requests.Cpu()), "request: got %s, want %s", tc.requests.Cpu(), tc.expectRequests.Cpu())
+			assert.True(t, tc.expectLimits.Cpu().Equal(*tc.limits.Cpu()), "limit: got %s, want %s", tc.limits.Cpu(), tc.expectLimits.Cpu())
 		})
 	}
 }
