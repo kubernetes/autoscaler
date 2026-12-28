@@ -76,7 +76,7 @@ jobs:
           # Not needed: this job only reads the repo and never pushes.
           persist-credentials: false
       - name: Run helm-docs
-        uses: losisin/helm-docs-github-action@9e0787c426fdec38be6288bb5c0559dcb388412c # v2.0.1
+        uses: losisin/helm-docs-github-action@7a7a0734760b2e7f07d7d9670c5400c4b260291a # v2.1.0
         with:
           fail-on-diff: true
 
