@@ -10,7 +10,7 @@ tool (
 )
 
 require (
-	dario.cat/mergo v1.0.2 // indirect
+	dario.cat/mergo v1.1.0 // indirect
 	github.com/BurntSushi/toml v0.4.1 // indirect
 	github.com/Masterminds/goutils v1.1.1 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
@@ -23,9 +23,9 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-openapi/core/json v0.0.5 // indirect
-	github.com/go-openapi/go-yaml v0.0.8 // indirect
-	github.com/go-openapi/jsonpointer v1.0.4 // indirect
-	github.com/go-openapi/jsonreference v1.0.4 // indirect
+	github.com/go-openapi/go-yaml v0.1.0 // indirect
+	github.com/go-openapi/jsonpointer v1.0.5 // indirect
+	github.com/go-openapi/jsonreference v1.0.5 // indirect
 	github.com/go-openapi/swag v0.31.0 // indirect
 	github.com/go-openapi/swag/cmdutils v0.31.0 // indirect
 	github.com/go-openapi/swag/conv v0.31.0 // indirect
@@ -40,10 +40,10 @@ require (
 	github.com/go-openapi/swag/yamlutils v0.31.0 // indirect
 	github.com/gobuffalo/flect v1.0.3 // indirect
 	github.com/goccy/go-yaml v1.19.2 // indirect
-	github.com/gomarkdown/markdown v0.0.0-20261220192338-9821ae84f0d4 // indirect
+	github.com/gomarkdown/markdown v0.0.0-20261228132006-e4239212c9a4 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/huandu/xstrings v1.6.12 // indirect
+	github.com/huandu/xstrings v1.7.2 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
