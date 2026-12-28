@@ -135,6 +135,11 @@ func (in *GenericStartupBoost) DeepCopyInto(out *GenericStartupBoost) {
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.Percentage != nil {
+		in, out := &in.Percentage, &out.Percentage
+		*out = new(int32)
+		**out = **in
+	}
 	if in.DurationSeconds != nil {
 		in, out := &in.DurationSeconds, &out.DurationSeconds
 		*out = new(int32)

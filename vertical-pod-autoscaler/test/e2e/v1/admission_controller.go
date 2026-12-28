@@ -1319,6 +1319,37 @@ var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
 		gomega.Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(expectedCPU)).To(gomega.Equal(0))
 	})
 
+	f.It("boosts CPU by percentage of the recommendation on pod creation", framework.WithFeatureGate(features.CPUStartupBoost), func() {
+		initialCPU := ParseQuantityOrDie("80m")
+		recommendedCPU := ParseQuantityOrDie("100m")
+		expectedCPU := ParseQuantityOrDie("150m")
+		d := NewHamsterDeploymentWithResources(f, initialCPU, ParseQuantityOrDie("100Mi"))
+
+		ginkgo.By("Setting up a VPA with a 150% startup boost policy")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		percentage := int32(150)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithContainer(containerName).
+			WithCPUStartupBoost(vpa_types.PercentageStartupBoostType, nil, nil, 15).
+			AppendRecommendation(
+				test.Recommendation().
+					WithContainer(containerName).
+					WithTarget(recommendedCPU.String(), "100Mi").
+					GetContainerResources(),
+			).
+			Get()
+		vpaCRD.Spec.StartupBoost.CPU.Percentage = &percentage
+		utils.InstallVPA(f, vpaCRD)
+
+		ginkgo.By("Starting the deployment and verifying the recommendation is boosted by 1.5x")
+		podList := utils.StartDeploymentPods(f, d)
+		pod := podList.Items[0]
+		gomega.Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(expectedCPU)).To(gomega.Equal(0))
+	})
+
 	f.It("boosts CPU on pod creation when VPA update mode is Off", framework.WithFeatureGate(features.CPUStartupBoost), func() {
 		initialCPU := ParseQuantityOrDie("100m")
 		expectedCPU := ParseQuantityOrDie("200m")

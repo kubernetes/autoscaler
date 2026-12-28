@@ -8,6 +8,7 @@
   - [Workflow](#workflow)
   - [API Changes](#api-changes)
     - [Priority of <code>StartupBoost</code>](#priority-of-startupboost)
+  - [Percentage Boost](#percentage-boost)
   - [Validation](#validation)
     - [Static Validation](#static-validation)
     - [Dynamic Validation](#dynamic-validation)
@@ -71,6 +72,10 @@ startup boost behavior for individual containers.
 * To enable only startup boost (if the `StartupBoost` config is present in the
 VPA object) without having to ALSO use the traditional VPA functionality.
 
+* To support a `Percentage` boost in addition to `Factor` and `Quantity`, so
+users can apply a finer-grained multiplier to the CPU request used as the boost
+base.
+
 ## Design Details
 
 ### Workflow
@@ -83,9 +88,11 @@ VPA Admission Controller
 
 1.  The VPA Admission Controller modifies the pod's containers CPU request and
     limits to align with its `StartupBoost` policy, if specified, during the pod
-    creation. The base value for the boost calculation is the VPA recommended CPU
-    request. If the VPA recommendation is not available or is zero, the container's
-    original CPU request from the Pod spec is used as the base.
+    creation. The base for the boost calculation is the applicable
+    VPA-recommended CPU request. If it is unavailable or zero, the container's
+    original CPU request from the pod spec is used as the base. `Factor` applies
+    an integer multiplier to this base; `Percentage` applies a finer-grained
+    percentage multiplier; `Quantity` adds a fixed CPU quantity.
 
     The behavior for CPU limits depends on the `ControlledValues` setting in the
     `ContainerResourcePolicy`:
@@ -132,14 +139,19 @@ The new `StartupBoost` parameter will be added to both:
 Here is the Go struct definition for `CPUStartupBoost`:
 
 ```go
-// +enum
+// +kubebuilder:validation:Enum=Factor;Quantity;Percentage
 type CPUBoostType string
 
 const (
-    FactorType   CPUBoostType = "Factor"
-    QuantityType CPUBoostType = "Quantity"
+    FactorType     CPUBoostType = "Factor"
+    QuantityType   CPUBoostType = "Quantity"
+    PercentageType CPUBoostType = "Percentage"
 )
 
+// +union
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Factor') == has(self.factor)",message="factor is required when type is Factor and forbidden otherwise"
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Quantity') == has(self.quantity)",message="quantity is required when type is Quantity and forbidden otherwise"
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Percentage') == has(self.percentage)",message="percentage is required when type is Percentage and forbidden otherwise"
 type CPUStartupBoost struct {
     // +unionDiscriminator
     // +required
@@ -147,11 +159,18 @@ type CPUStartupBoost struct {
 
     // +unionMember=Factor
     // +optional
+    // +kubebuilder:validation:Minimum=1
     Factor *int32 `json:"factor,omitempty"`
 
     // +unionMember=Quantity
     // +optional
     Quantity *resource.Quantity `json:"quantity,omitempty"`
+
+    // +unionMember=Percentage
+    // +kubebuilder:validation:Minimum=100
+    // +kubebuilder:validation:Maximum=10000
+    // +optional
+    Percentage *int32 `json:"percentage,omitempty"`
 
     // +optional
     DurationSeconds *int32 `json:"durationSeconds,omitempty"`
@@ -167,16 +186,23 @@ type CPUStartupBoost struct {
     * `Quantity`: The `StartupBoost.CPU.Quantity` field will be interpreted as an
     additional CPU resource quantity (e.g., `"500m"`, `"1"`) to be added to the existing CPU
     request or limit during the boost phase.
+    * `Percentage`: The `StartupBoost.CPU.Percentage` field is divided by 100
+    and applied as a multiplier to the base CPU request. For example, `150`
+    multiplies the base by 1.5.
 
     > [!NOTE]
     > For forward compatibility, an unrecognized `StartupBoost.CPU.Type` value will be treated as no boost.
 
-  * [Optional] `StartupBoost.CPU.Factor`: (type: `integer`): The factor to apply to the CPU request. Defaults to 1 if not specified.
-     * If `StartupBoost.CPU.Type`is `Factor`, this field is required.
-     * If `StartupBoost.CPU.Type`is `Quantity`, this field is not allowed.
+  * [Optional] `StartupBoost.CPU.Factor`: (type: `integer`): The factor to apply to the CPU request.
+     * Required when `StartupBoost.CPU.Type` is `Factor` and forbidden otherwise.
   * [Optional] `StartupBoost.CPU.Quantity`: (type: `resource.Quantity`): The additional CPU resource quantity.
-     * If `StartupBoost.CPU.Type`is `Quantity`, this field is required.
-     * If `StartupBoost.CPU.Type`is `Factor`, this field is not allowed.
+     * Required when `StartupBoost.CPU.Type` is `Quantity` and forbidden otherwise.
+  * [Optional] `StartupBoost.CPU.Percentage` (type: `int32`): A percentage-like
+  integer multiplier, divided by 100 and applied to the base CPU request.
+     * `100` represents a 1x multiplier, `150` a 1.5x multiplier, and `200` a
+     2x multiplier.
+     * Ratios below 1x are not permitted. The value must be in `[100, 10000]`.
+     * Required when `StartupBoost.CPU.Type` is `Percentage` and forbidden otherwise.
   * [Optional] `StartupBoost.CPU.DurationSeconds` (type: `integer`): if specified, it
   indicates for how long to keep the pod boosted **after** it goes to `Ready`.
      * It defaults to `0` if not specified.
@@ -209,21 +235,40 @@ beyond [`MaxAllowed`](https://github.com/kubernetes/autoscaler/blob/vertical-pod
 for example, or it will be able to be boosted even if CPU is explicitly
 excluded from [`ControlledResources`](https://github.com/kubernetes/autoscaler/blob/vertical-pod-autoscaler-1.3.0/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1/types.go#L208-L212).
 
+### Percentage Boost
+
+`Percentage` uses the same base CPU request as `Factor` and `Quantity`: the
+applicable VPA recommendation, or the original pod CPU request when the
+recommendation is unavailable or zero. The configured whole-number percentage
+is divided by 100 to calculate the boosted request; for example, `150` applies
+a 1.5x multiplier and `250` applies a 2.5x multiplier. This is a startup boost
+calculation only and does not change the Recommender's CPU target or other
+recommendations.
+
+The value is constrained to `[100, 10000]`, matching the percentage multiplier
+range in [AEP-8515](../8515-support-custom-request-to-limit-ratio/README.md).
+The `100` minimum permits a 1x no-op, consistent with `Factor` value `1`;
+values above `100` increase the base before rounding down to whole millicores
+and applying the existing maximum CPU boost cap and `ControlledValues` rules.
+
 ### Validation
 
 #### Static Validation
 
 * We will check that the `startupBoost` configuration is valid when VPA objects
 are created/updated:
-   * The boost factor value is >= 1 (via CRD validation rules)
+   * The boost factor value is >= 1 (via CRD validation rules).
+   * The CRD requires an integer `percentage` in `[100, 10000]` when `type` is
+   `Percentage` and forbids it for `Factor` and `Quantity`. The `factor` and
+   `quantity` fields are forbidden when `type` is `Percentage`.
    * The [feature enablement](#feature-enablement-and-rollback) flags must be
    on.
 
 
 #### Dynamic Validation
 
-* The boosted CPU value must be greater than the CPU request or limit of the
-  container during the boost phase, otherwise we risk downscaling the container.
+* The boost is not intended to downscale the container. A multiplier of 1x
+  leaves the base CPU request unchanged before applying the existing caps.
 * If `Type` is set to `Factor` and `Value` is set to a value that can't be
   parsed as a `float64` (e.g., `500m`), the API must reject the `startupBoost`
   configuration as invalid.
@@ -332,6 +377,16 @@ scaled back down in-place. We'll also test the following sub-cases:
 * Pod is not evicted if the in-place update fails when scaling the pod back
 down.
 
+For `Percentage`, cover:
+
+* CRD validation accepts `100` and `10000`, and rejects a missing percentage,
+  values outside the range, and fields from another boost type.
+* The Admission Controller divides the percentage by 100 and applies the
+  resulting multiplier to the VPA-recommended CPU request, falling back to the
+  original CPU request when no recommendation is available.
+* `Percentage: 150` produces a 1.5x boost; the maximum CPU boost cap, limit
+  handling, and unboosting behavior remain unchanged.
+
 ## Examples
 
 Here are some examples of the VPA CR incorporating CPU boosting for different
@@ -380,6 +435,10 @@ spec:
 
 #### Startup CPU Boost Enabled & VPA Enabled
 
+This configuration boosts each container's recommended CPU request by 3x.
+If no recommendation is available, the original CPU request is used as the
+base.
+
 ```yaml
 apiVersion: "autoscaling.k8s.io/v1"
 kind: VerticalPodAutoscaler
@@ -396,6 +455,29 @@ spec:
     cpu:
       type: "Factor"
       factor: 3
+      durationSeconds: 10
+```
+
+This configuration boosts each container's recommended CPU request by 50%.
+If no recommendation is available, the original CPU request is used as the
+base.
+
+```yaml
+apiVersion: "autoscaling.k8s.io/v1"
+kind: VerticalPodAutoscaler
+metadata:
+  name: example-vpa
+spec:
+  targetRef:
+    apiVersion: "apps/v1"
+    kind: Deployment
+    name: example
+  updatePolicy:
+    updateMode: "Auto"
+  startupBoost:
+    cpu:
+      type: "Percentage"
+      percentage: 150
       durationSeconds: 10
 ```
 
@@ -496,6 +578,7 @@ spec:
 
 ## Implementation History
 
+* 2026-12-12: Add the `Percentage` CPU startup boost type in addition to the existing "Factor" or "Quantity".
 * 2026-08-11: Replace synchronous unboosting in `RunOnce` with a reactive, event-driven workqueue processed by dedicated boost worker goroutines.
 * 2026-02-02: Change `startupBoost.cpu.duration` to `startupBoost.cpu.durationSeconds` and its type from string to int32 (seconds).
 * 2025-10-04: Update `startupBoost.cpu.type` field to correctly indicate it is a required field, not optional. The field has no default value and must be explicitly set to either "Factor" or "Quantity".
