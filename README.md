@@ -26,7 +26,8 @@ pod replicas across groups of deployments. It was deprecated on 25 Oct 2026 and 
 because it has no active maintainers and has had no functional changes in more than a year (see the
 [repository removal policy](https://github.com/kubernetes/community/blob/master/github-management/kubernetes-repositories.md#grounds-for-removal)).
 See [issue #10499](https://github.com/kubernetes/autoscaler/issues/10499) for details. The last
-version of the code remains available in the git history of this repository.
+version of the code remains available in the git history of this repository, at commit
+[`63cccd2`](https://github.com/kubernetes/autoscaler/tree/63cccd2e708e75b3b92aa96c822725d4b4684f82/balancer).
 
 ## Contact Info
 
