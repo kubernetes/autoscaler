@@ -1,37 +1,38 @@
 # Disruption Cost in Scale-Down Ordering
 
-Author: YurDuiachenko
+Author: Yuri Diachenko (YurDuiachenko)
 
 ## Background
 
 Currently, there is no shared workload-level API for expressing disruption cost of a pod across different node autoscalers:
 
-- Cluster Autoscaler does not consider pod disruption cost in the scale-down process, so it can pick nodes whose removal will be more disruptive than others. 
-- Karpenter uses `controller.kubernetes.io/pod-deletion-cost` for node disruption scoring, but it overloads a ReplicaSet deletion signal with node disruption semantics.
+- Cluster Autoscaler does not consider pod disruption cost in the scale-down process, so it can pick nodes whose removal will be more disruptive than others.
+- Karpenter uses its own `controller.kubernetes.io/pod-deletion-cost` and `karpenter.sh/disruption-cost` annotations for node disruption scoring.
 
 Users can also prevent specific pods from eviction by using autoscaler-specific annotations such as `cluster-autoscaler.kubernetes.io/safe-to-evict` or `karpenter.sh/do-not-disrupt`, 
 but it delays or completely blocks the scale-down process rather than ordering it.
 
 ## High level proposal
 
-The proposal is to introduce a new custom resource:
+The proposal is to introduce a new cluster-scoped custom resource `PodDisruptionCost`:
 
 ```yaml
-apiVersion: autoscaling.k8s.io/v1alpha1
+apiVersion: autoscaling.x-k8s.io/v1alpha1
 kind: PodDisruptionCost
 metadata:
   name: long-running
 spec:
-  selector:
+  namespaceSelector: {}
+  podSelector:
     matchLabels:
       app: long-running
   cost: 100
 ```
 
-Node autoscalers will read this annotation from pods, with higher values indicating a higher relative disruption cost. 
+Node autoscalers will match CRs to pods using label selectors, with higher values indicating a higher relative disruption cost.
 Each autoscaler can use its own algorithms for aggregation and candidate selection.
 
-Cluster Autoscaler, for example, will sum the disruption costs of the pods that need to be rescheduled and use this total to choose which node to remove next.
+Cluster Autoscaler, for example, will sum the disruption costs of the pods that need to be rescheduled and use this total as one of the scoring dimensions in its scale-down strategy.
 
 If there are two removable nodes:
 
@@ -65,9 +66,82 @@ node-b:
 
 ## Detailed design
 
-### Annotation
+### Use cases
 
-The annotation is placed on Pods. In practice, users are expected to set it through workload pod templates.
+#### Case #1: Long-running jobs
+
+Disruption cost of a long-running pods should change over time
+
+
+```yaml
+apiVersion: autoscaling.k8s.io/v1alpha1
+kind: PodDisruptionCost
+metadata:
+  name: training
+spec:
+  namespaceSelector:
+    matchLabels:
+      team: research
+  podSelector:
+    matchLabels:
+      app: training
+  cost: 100
+  maxCost: 1000
+  costChange: 50
+  period: 1h
+```
+
+#### Case #2: Expensive startup
+
+The disruption cost of a pod with an expensive startup should decrease over time.
+
+For example, an inference service may require a considerable amount of time to download model weights and warm up its cache. 
+A user wants to avoid repeated disruptions shortly after the pod starts.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionCost
+metadata:
+  name: inference
+spec:
+  namespaceSelector:
+    matchLabels:
+      team: research
+  podSelector:
+    matchLabels:
+      app: inference
+  cost: 1000
+  minCost: 100
+  costChange: 150
+  period: 5m
+```
+
+In this example, the disruption cost starts at 1000 and decreases by 150 every 5 minutes, reaching its minimum of 100 after 30 minutes.
+
+#### Case #3: Fixed disruption cost across namespaces
+
+A user wants to assign the same disruption cost to a group of pods across multiple namespaces, regardless of how long they have been running.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionCost
+metadata:
+  name: simulation
+spec:
+  namespaceSelector:
+    matchLabels:
+      team: research
+  podSelector:
+    matchLabels:
+      app: simulation
+  cost: 100
+```
+
+All pods labeled `app=simulation` in namespaces labeled `team=research` will have a disruption cost of 100, assuming no other matching resources assign a higher cost.
+
+### PodDisruptionCost CRD
+
+~~The annotation is placed on Pods~~. In practice, users are expected to set it through workload pod templates.
 
 For example:
 
@@ -107,7 +181,30 @@ Examples:
 | `"10.5"`           | invalid, treated as default |
 | overflow           | invalid, treated as default |
 
-### Difference from Pod Deletion Cost
+### Design choices
+
+#### Choice of API Shape
+
+Typed API podSpec field vs Label vs Annotation
+
+The proposed API group is autoscaling.x-k8s.io, consistent with other node autoscaling APIs such as ProvisioningRequest and CapacityBuffer
+
+#### Choice of Scope
+
+On the first sight, it might appear that `PodDisruptionCost` is similar to `PodDisruptionBudget` and its true! 
+But while PBD is namespaced I think PDC should be cluster-wide, heres why:
+
+- PDB stick to pods of specific workload in a specific namespace and bounds there and PDC affect whole cluster even if it stick to the same pods as PDB
+
+#### Choice of Status field
+
+
+### Relationship to existing APIs
+
+#### PriorityClass
+
+
+#### Pod Deletion Cost
 
 Kubernetes already defines the `controller.kubernetes.io/pod-deletion-cost` annotation, so why is it preferred to introduce a new annotation over reusing the existing one?
 
@@ -122,9 +219,8 @@ It is consumed by _node autoscalers_ when comparing node removal or consolidatio
 Reusing `controller.kubernetes.io/pod-deletion-cost` would overload it with two independent meanings, 
 while separation allows autoscalers to write or derive it for ReplicaSet coordination without overwriting the user-facing disruption preference.
 
-### Choice of API Shape
+#### PodDisruptionBudget and WorkloadClass
 
-Typed API podSpec field vs Label vs Annotation
 
 ### Implementation in Cluster Autoscaler
 
@@ -211,6 +307,10 @@ Karpenter-specific scoring, normalization, consolidation behavior, feature gates
 * Pods with `cluster-autoscaler.kubernetes.io/safe-to-evict=false` keep blocking scale-down.
 * Pods with `cluster-autoscaler.kubernetes.io/safe-to-evict=on-completion` keep delaying scale-down until completion.
 
+#### Ownership
+
+## Metrics
+
 ## Testing
 
 The following unit test scenarios should be added:
@@ -224,3 +324,111 @@ The following unit test scenarios should be added:
 * [TC7] Pods that do not require rescheduling, such as DaemonSet pods, are not included in disruption cost calculation.
 * [TC8] Existing behavior is unchanged when the annotation is absent.
 * [TC9] Increasing a pod's disruption cost does not make an otherwise equivalent node more preferred for removal.
+
+
+## Future Work (open question!)
+
+Proposal can be extended, if in addition to Cost semantics we will consider covering hard signals too, such as `cluster-autoscaler.kubernetes.io/safe-to-evict` and `karpenter.sh/do-not-disrupt`. See https://github.com/kubernetes/kubernetes/pull/124800.
+
+If so, we can introduce new well-rounded `PodDisruptionPolicy` CRD. Proposal above will jist move to one of an actions section `action: SetCost`
+
+Similar to any `Policy`, a user could define a set of rules that would be evaluated in order, with the first matching rule determining the disruption behavior for a given pod.
+
+### Example #1: Preventing voluntary disruption
+
+A user wants to prevent critical workloads from being disrupted by node autoscalers during scale-down.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionPolicy
+metadata:
+  name: critical-workloads
+spec:
+  namespaceSelector: {}
+  podSelector:
+    matchLabels:
+      tier: critical
+  rules:
+    - action: Protect
+```
+
+### Example #2: Time-based disruption protection
+
+A user wants to prevent pods from being disrupted during their first 24 hours of execution. Once this period expires, the default autoscaler behavior applies.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionPolicy
+metadata:
+  name: expensive-startup
+spec:
+  namespaceSelector: {}
+  podSelector:
+    matchLabels:
+      app: database
+  rules:
+    - action: Protect
+      duration: 24h
+```
+
+### Example #3: Age-based disruption cost
+
+A user wants to gradually increase the disruption cost of long-running pods as described in this proposal.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionPolicy
+metadata:
+  name: long-running
+spec:
+  namespaceSelector: {}
+  podSelector:
+    matchLabels:
+      app: long-running
+  rules:
+    - action: SetCost
+      cost: 100
+      maxCost: 1000
+      costChange: 50
+      period: 1h
+```
+
+### Example #4: Combining soft and hard disruption controls
+
+A user wants to prevent pods from being disrupted during their first hour of execution and gradually increase their disruption cost afterwards.
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionPolicy
+metadata:
+  name: model-training
+spec:
+  namespaceSelector: {}
+  podSelector:
+    matchLabels:
+      app: training
+  rules:
+    - action: Protect
+      duration: 1h
+    - action: SetCost
+      cost: 100
+      maxCost: 1000
+      costChange: 50
+      period: 1h
+```
+
+For saving `safe-to-evict=true` volunteer disruption semantics `action: Disrupt` can be added like this:
+
+```yaml
+apiVersion: autoscaling.x-k8s.io/v1alpha1
+kind: PodDisruptionPolicy
+metadata:
+  name: model-training
+spec:
+  namespaceSelector: {}
+  podSelector:
+    matchLabels:
+      app: trained
+  rules:
+    - action: Allow
+```
