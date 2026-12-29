@@ -255,3 +255,90 @@ func TestGetPodPrice(t *testing.T) {
 	assert.True(t, math.Abs(price1*2-price2) < 0.001)
 	assert.True(t, price2 > price3)
 }
+
+func TestGetNodePriceC4N(t *testing.T) {
+	priceInfo := NewGcePriceInfo()
+	model := NewGcePriceModel(priceInfo, localssdsize.NewSimpleLocalSSDProvider())
+	bootDiskHourPrice := priceInfo.BootDiskPricePerHour()[DefaultBootDiskType] * float64(DefaultBootDiskSizeGB)
+	now := time.Now()
+
+	cases := []struct {
+		name              string
+		machineType       string
+		vcpus             int64
+		memGiB            int64
+		isSpot            bool
+		expectedBasePrice float64
+		expectExceedsBase bool
+	}{
+		{
+			name:              "c4n-standard-4 on-demand uses family-rate fallback",
+			machineType:       "c4n-standard-4",
+			vcpus:             4,
+			memGiB:            15,
+			isSpot:            false,
+			expectedBasePrice: 4*0.05544 + 15*0.006301,
+		},
+		{
+			name:              "c4n-standard-4 spot uses family-rate fallback with preemptible discount",
+			machineType:       "c4n-standard-4",
+			vcpus:             4,
+			memGiB:            15,
+			isSpot:            true,
+			expectedBasePrice: (4*0.05544 + 15*0.006301) * (0.02107 / 0.05544),
+		},
+		{
+			name:              "c4n-standard-4-lssd on-demand uses explicit bundled LSSD price",
+			machineType:       "c4n-standard-4-lssd",
+			vcpus:             4,
+			memGiB:            15,
+			isSpot:            false,
+			expectedBasePrice: 0.445307,
+			expectExceedsBase: true,
+		},
+		{
+			name:              "c4n-standard-4-lssd spot uses explicit bundled LSSD preemptible price",
+			machineType:       "c4n-standard-4-lssd",
+			vcpus:             4,
+			memGiB:            15,
+			isSpot:            true,
+			expectedBasePrice: 0.171803,
+			expectExceedsBase: true,
+		},
+		{
+			name:              "c4n-highmem-16-lssd on-demand uses explicit bundled LSSD price",
+			machineType:       "c4n-highmem-16-lssd",
+			vcpus:             16,
+			memGiB:            124,
+			isSpot:            false,
+			expectedBasePrice: 1.926429,
+			expectExceedsBase: true,
+		},
+		{
+			name:              "c4n-highmem-16-lssd spot uses explicit bundled LSSD preemptible price",
+			machineType:       "c4n-highmem-16-lssd",
+			vcpus:             16,
+			memGiB:            124,
+			isSpot:            true,
+			expectedBasePrice: 0.737202,
+			expectExceedsBase: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := testNode(t, tc.machineType, tc.machineType, tc.vcpus*1000, tc.memGiB*units.GiB, "", 0, false, tc.isSpot)
+			price, err := model.NodePrice(context.Background(), node, now, now.Add(time.Hour))
+			assert.NoError(t, err)
+			assert.InDelta(t, tc.expectedBasePrice+bootDiskHourPrice, price, 1e-6)
+
+			if tc.expectExceedsBase {
+				computeOnly := float64(tc.vcpus)*0.05544 + float64(tc.memGiB)*0.006301
+				if tc.isSpot {
+					computeOnly *= 0.02107 / 0.05544
+				}
+				assert.Greater(t, price, computeOnly+bootDiskHourPrice)
+			}
+		})
+	}
+}
