@@ -13,10 +13,14 @@ VPA sets container CPU and memory requests based on observed usage. It lives in 
 - `pkg/recommender`: computes recommendations and writes them to the VPA status and checkpoints.
 - `pkg/updater`: evicts pods, or resizes them in place, when their requests drift from the recommendation.
 - `pkg/admission-controller`: webhook that sets requests on new pods.
-- `pkg/apis`: API types. `pkg/features`: feature gates. `pkg/utils`, `pkg/target`: shared by the components.
-- `deploy/` (plain manifests) and `charts/` (Helm chart) both install VPA. A change to RBAC or component args usually needs both.
+- `pkg/apis`: API types.
+- `pkg/features`: feature gates.
+- `pkg/target`: resolves a VPA's `targetRef` to its controller and pod selector.
+- `pkg/utils`: helpers shared by the components.
+- `deploy/`: plain manifests. RBAC and component arg changes usually need the same change in `charts/`.
+- `charts/`: Helm chart.
 - `test/`: e2e, integration and benchmark code, in its own Go module.
-- `enhancements/`: AEPs, the VPA equivalent of KEPs.
+- `enhancements/`: AEPs (Autoscaling Enhancement Proposals), the VPA equivalent of KEPs.
 
 See `docs/components.md` for how the components work together.
 
