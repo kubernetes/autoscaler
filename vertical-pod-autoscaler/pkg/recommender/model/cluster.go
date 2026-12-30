@@ -287,11 +287,39 @@ func (cluster *clusterState) RecordOOM(containerID ContainerID, timestamp time.T
 	if !containerExists {
 		return NewKeyError(containerID.ContainerName)
 	}
+	if cluster.isOOMInLoadedCheckpoint(pod, containerID.ContainerName, timestamp) {
+		klog.V(3).InfoS("Skipping OOM of a finished pod that is already in a loaded checkpoint", "pod", klog.KRef(containerID.Namespace, containerID.PodName), "container", containerID.ContainerName, "timestamp", timestamp)
+		return nil
+	}
 	err := containerState.RecordOOM(timestamp, requestedMemory)
 	if err != nil {
 		return fmt.Errorf("error while recording OOM for %v, Reason: %v", containerID, err)
 	}
 	return nil
+}
+
+// isOOMInLoadedCheckpoint reports whether the OOM of a finished pod is older than the
+// checkpoint loaded at startup for every VPA that uses its aggregation. The checkpoint
+// writer keeps the current memory peak of finished pods, so such an OOM is already in
+// the restored history. After a restart the eviction event watch replays Evicted events
+// that still exist, and recording them again would count the same peak twice.
+func (cluster *clusterState) isOOMInLoadedCheckpoint(pod *PodState, containerName string, timestamp time.Time) bool {
+	if pod.Phase != corev1.PodSucceeded && pod.Phase != corev1.PodFailed {
+		return false
+	}
+	key := cluster.MakeAggregateStateKey(pod, containerName)
+	matched := false
+	for _, vpa := range cluster.vpas {
+		if !vpa.UsesAggregation(key) {
+			continue
+		}
+		state, found := vpa.ContainersInitialAggregateState[containerName]
+		if !found || !timestamp.Before(state.checkpointTime) {
+			return false
+		}
+		matched = true
+	}
+	return matched
 }
 
 // AddOrUpdateVpa adds a new VPA with a given ID to the clusterState if it

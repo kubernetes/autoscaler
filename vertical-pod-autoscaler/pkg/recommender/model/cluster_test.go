@@ -367,6 +367,52 @@ func TestClusterRecordOOM(t *testing.T) {
 	assert.NotEmpty(t, aggregation.AggregateMemoryPeaks)
 }
 
+func TestClusterRecordOOMSkipsOOMInLoadedCheckpoint(t *testing.T) {
+	checkpointTime := time.Unix(1700000000, 0)
+	before := checkpointTime.Add(-time.Minute)
+	after := checkpointTime.Add(time.Minute)
+	otherVpaID := VpaID{"namespace-1", "vpa-2"}
+	testCases := []struct {
+		name                    string
+		phase                   corev1.PodPhase
+		oomTime                 time.Time
+		withCheckpoint          bool
+		addVpaWithoutCheckpoint bool
+		wantRecorded            bool
+	}{
+		{name: "failed pod, OOM older than checkpoint", phase: corev1.PodFailed, oomTime: before, withCheckpoint: true, wantRecorded: false},
+		{name: "succeeded pod, OOM older than checkpoint", phase: corev1.PodSucceeded, oomTime: before, withCheckpoint: true, wantRecorded: false},
+		{name: "failed pod, OOM newer than checkpoint", phase: corev1.PodFailed, oomTime: after, withCheckpoint: true, wantRecorded: true},
+		{name: "running pod, OOM older than checkpoint", phase: corev1.PodRunning, oomTime: before, withCheckpoint: true, wantRecorded: true},
+		{name: "failed pod, no checkpoint", phase: corev1.PodFailed, oomTime: before, withCheckpoint: false, wantRecorded: true},
+		{name: "failed pod, another VPA without checkpoint", phase: corev1.PodFailed, oomTime: before, withCheckpoint: true, addVpaWithoutCheckpoint: true, wantRecorded: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := NewClusterState(testGcPeriod)
+			vpa := addVpa(cluster, testVpaID, testAnnotations, testSelectorStr, testTargetRef)
+			if tc.withCheckpoint {
+				state := NewAggregateContainerState()
+				assert.NoError(t, state.LoadFromCheckpoint(&vpa_types.VerticalPodAutoscalerCheckpointStatus{
+					LastUpdateTime: metav1.NewTime(checkpointTime),
+					Version:        SupportedCheckpointVersion,
+				}))
+				vpa.ContainersInitialAggregateState[testContainerID.ContainerName] = state
+			}
+			if tc.addVpaWithoutCheckpoint {
+				addVpa(cluster, otherVpaID, testAnnotations, testSelectorStr, testTargetRef)
+			}
+			cluster.AddOrUpdatePod(testPodID, testLabels, tc.phase)
+			assert.NoError(t, cluster.AddOrUpdateContainer(testContainerID, testRequest))
+
+			assert.NoError(t, cluster.RecordOOM(testContainerID, tc.oomTime, ResourceAmount(10)))
+
+			aggregation := cluster.findOrCreateAggregateContainerState(testContainerID)
+			assert.Equal(t, tc.wantRecorded, !aggregation.AggregateMemoryPeaks.IsEmpty())
+		})
+	}
+}
+
 // Verifies that AddSample and AddOrUpdateContainer methods return a proper
 // KeyError when referring to a non-existent pod.
 func TestMissingKeys(t *testing.T) {
