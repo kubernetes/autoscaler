@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	goruntime "runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -129,17 +131,6 @@ func TestMergeContainerStateForCheckpointDropsRecentMemoryPeak(t *testing.T) {
 				addMemorySample(id, recentSampleTime, oldPeak)
 			}
 			vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
-			groups := groupContainersByAggregate(cluster)
-			if tc.unusedKey {
-				assert.Len(t, groups, 2)
-			} else {
-				assert.Len(t, groups, 1)
-			}
-			for key, group := range groups {
-				if vpa.UsesAggregation(key) {
-					assert.Len(t, group, tc.replicas)
-				}
-			}
 
 			for _, completed := range []bool{false, true} {
 				name := "current peaks excluded"
@@ -157,13 +148,18 @@ func TestMergeContainerStateForCheckpointDropsRecentMemoryPeak(t *testing.T) {
 							expected.AggregateMemoryPeaks.AddSample(model.BytesFromMemoryAmount(recentPeak), 1, recentSampleTime.Add(interval))
 						}
 					}
-					states := buildAggregateContainerStateMap(vpa, groups, now)
-					state, exists := states[testContainerID1.ContainerName]
-					if !assert.True(t, exists, "missing container history") || !assert.NotNil(t, state) {
-						return
+					podIndex := cluster.BuildCheckpointPodIndex(now)
+					for _, states := range []map[string]*model.AggregateContainerState{
+						buildAggregateContainerStateMap(vpa, cluster, now),
+						buildAggregateContainerStateMapWithIndex(vpa, podIndex, now),
+					} {
+						state, exists := states[testContainerID1.ContainerName]
+						if !assert.True(t, exists, "missing container history") || !assert.NotNil(t, state) {
+							return
+						}
+						assert.True(t, expected.AggregateMemoryPeaks.Equals(state.AggregateMemoryPeaks),
+							"unexpected checkpoint peaks: got %s, want %s", state.AggregateMemoryPeaks, expected.AggregateMemoryPeaks)
 					}
-					assert.True(t, expected.AggregateMemoryPeaks.Equals(state.AggregateMemoryPeaks),
-						"unexpected checkpoint peaks: got %s, want %s", state.AggregateMemoryPeaks, expected.AggregateMemoryPeaks)
 				})
 			}
 		})
@@ -309,4 +305,71 @@ func TestStoreCheckpointsMakesProgressEvenForCancelledContext(t *testing.T) {
 	assert.Equal(t, 4, len(patchedCheckpoints), "Expected 4 checkpoints to be written, but got %d", len(patchedCheckpoints))
 
 	assert.Contains(t, tmpLogBuffer.String(), "context canceled")
+}
+
+func TestCheckpointPodIndexReuseAndParity(t *testing.T) {
+	cluster := model.NewClusterState(testGcPeriod)
+	cluster.AddOrUpdatePod(testPodID1, testLabels, corev1.PodRunning)
+	assert.NoError(t, cluster.AddOrUpdateContainer(testContainerID1, testRequest))
+	container := cluster.GetContainer(testContainerID1)
+
+	now := time.Unix(100, 0)
+	container.AddSample(&model.ContainerUsageSample{
+		MeasureStart: now,
+		Usage:        model.MemoryAmountFromBytes(512 * 1024 * 1024),
+		Resource:     model.ResourceMemory,
+	})
+	vpa := addVpa(t, cluster, testVpaID1, testSelectorStr)
+
+	idx := cluster.BuildCheckpointPodIndexInto(now, nil)
+	got1 := buildAggregateContainerStateMapWithIndex(vpa, idx, now)
+	assert.True(t, got1["container-1"].AggregateMemoryPeaks.IsEmpty())
+
+	// Reuse dst after window expiry: active peak is now retained.
+	later := now.Add(model.GetAggregationsConfig().MemoryAggregationIntervalDuration)
+	idx = cluster.BuildCheckpointPodIndexInto(later, idx)
+	got2 := buildAggregateContainerStateMapWithIndex(vpa, idx, later)
+	assert.False(t, got2["container-1"].AggregateMemoryPeaks.IsEmpty())
+}
+
+func TestStoreCheckpointsResetsPodIndexReferences(t *testing.T) {
+	cluster := model.NewClusterState(testGcPeriod)
+	addVpa(t, cluster, testVpaID1, "app = web-1")
+	addVpa(t, cluster, model.VpaID{Namespace: "namespace-1", VpaName: "vpa-2"}, "app = web-2")
+
+	ephemeralPod := model.PodID{Namespace: "namespace-1", PodName: "ephemeral-pod"}
+	ephemeralContainer := model.ContainerID{PodID: ephemeralPod, ContainerName: "c1"}
+	now := time.Now()
+
+	var weakContainer weak.Pointer[model.ContainerState]
+	func() {
+		// Use a 3-container pod so ContainerState is heap-allocated even when
+		// 1-2 container pods use inline slab storage.
+		cluster.AddOrUpdatePod(ephemeralPod, labels.Set{"app": "unmatched"}, corev1.PodRunning)
+		for _, cname := range []string{"c1", "c2", "c3"} {
+			cid := model.ContainerID{PodID: ephemeralPod, ContainerName: cname}
+			assert.NoError(t, cluster.AddOrUpdateContainer(cid, testRequest))
+			assert.True(t, cluster.GetContainer(cid).AddSample(&model.ContainerUsageSample{
+				MeasureStart: now,
+				Usage:        model.MemoryAmountFromBytes(128 * 1024 * 1024),
+				Resource:     model.ResourceMemory,
+			}))
+		}
+		weakContainer = weak.Make(cluster.GetContainer(ephemeralContainer))
+	}()
+
+	writer := NewCheckpointWriter(cluster, &fakeautoscalingv1.FakeAutoscalingV1{Fake: &core.Fake{}}).(*checkpointWriter)
+	writer.StoreCheckpoints(context.Background(), 2)
+	assert.NotNil(t, writer.podIndex, "StoreCheckpoints should allocate reusable podIndex when len(vpas) > 1")
+
+	// Delete the pod and expire/GC its aggregate state without running another
+	// StoreCheckpoints pass; writer.podIndex.Reset() must have cleared all
+	// *ContainerState and *AggregateContainerState pointers on return.
+	cluster.DeletePod(ephemeralPod)
+	cluster.RateLimitedGarbageCollectAggregateCollectionStates(context.Background(), now.Add(10*24*time.Hour), nil)
+
+	for range 4 {
+		goruntime.GC()
+	}
+	assert.Nil(t, weakContainer.Value(), "StoreCheckpoints retained deleted ContainerState in writer.podIndex")
 }

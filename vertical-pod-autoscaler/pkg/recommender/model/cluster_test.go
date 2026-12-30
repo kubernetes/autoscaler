@@ -151,14 +151,14 @@ func TestClusterGCAggregateContainerStateDeletesOld(t *testing.T) {
 	assert.NoError(t, cluster.AddSample(usageSample))
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	// AggregateContainerState are valid for 8 days since last sample
 	cluster.garbageCollectAggregateCollectionStates(ctx, usageSample.MeasureStart.Add(9*24*time.Hour), testControllerFetcher)
 
 	// AggregateContainerState should be deleted from both cluster and vpa
 	assert.Empty(t, cluster.aggregateStateMap)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 }
 
 func TestClusterGCAggregateContainerStateDeletesOldEmpty(t *testing.T) {
@@ -173,7 +173,7 @@ func TestClusterGCAggregateContainerStateDeletesOldEmpty(t *testing.T) {
 	// No usage samples added.
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	assert.Len(t, cluster.aggregateStateMap, 1)
 	var creationTime time.Time
@@ -184,14 +184,14 @@ func TestClusterGCAggregateContainerStateDeletesOldEmpty(t *testing.T) {
 	// Verify empty aggregate states are not removed right away.
 	cluster.garbageCollectAggregateCollectionStates(ctx, creationTime.Add(1*time.Minute), testControllerFetcher) // AggregateContainerState should be deleted from both cluster and vpa
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	// AggregateContainerState are valid for 8 days since creation
 	cluster.garbageCollectAggregateCollectionStates(ctx, creationTime.Add(9*24*time.Hour), testControllerFetcher)
 
 	// AggregateContainerState should be deleted from both cluster and vpa
 	assert.Empty(t, cluster.aggregateStateMap)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 }
 
 func TestClusterGCAggregateContainerStateDeletesEmptyInactiveWithoutController(t *testing.T) {
@@ -211,13 +211,13 @@ func TestClusterGCAggregateContainerStateDeletesEmptyInactiveWithoutController(t
 	// No usage samples added.
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
 
 	// AggregateContainerState should not be deleted as the pod is still active.
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	cluster.pods[pod.ID].Phase = corev1.PodSucceeded
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
@@ -225,7 +225,7 @@ func TestClusterGCAggregateContainerStateDeletesEmptyInactiveWithoutController(t
 	// AggregateContainerState should be empty as the pod is no longer active, controller is not alive
 	// and there are no usage samples.
 	assert.Empty(t, cluster.aggregateStateMap)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 }
 
 func TestClusterGCAggregateContainerStateLeavesEmptyInactiveWithController(t *testing.T) {
@@ -242,20 +242,20 @@ func TestClusterGCAggregateContainerStateLeavesEmptyInactiveWithController(t *te
 	// No usage samples added.
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
 
 	// AggregateContainerState should not be deleted as the pod is still active.
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	cluster.pods[pod.ID].Phase = corev1.PodSucceeded
 	cluster.garbageCollectAggregateCollectionStates(ctx, testTimestamp, controller)
 
 	// AggregateContainerState should not be deleted as the controller is still alive.
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 }
 
 func TestClusterGCAggregateContainerStateLeavesValid(t *testing.T) {
@@ -273,13 +273,13 @@ func TestClusterGCAggregateContainerStateLeavesValid(t *testing.T) {
 	assert.NoError(t, cluster.AddSample(usageSample))
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	// AggregateContainerState are valid for 8 days since last sample
 	cluster.garbageCollectAggregateCollectionStates(ctx, usageSample.MeasureStart.Add(7*24*time.Hour), testControllerFetcher)
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 }
 
 func TestAddSampleAfterAggregateContainerStateGCed(t *testing.T) {
@@ -298,17 +298,17 @@ func TestAddSampleAfterAggregateContainerStateGCed(t *testing.T) {
 	assert.NoError(t, cluster.AddSample(usageSample))
 
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	aggregateStateKey := cluster.aggregateStateKeyForContainerID(testContainerID)
-	assert.Contains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.True(t, vpa.UsesAggregation(aggregateStateKey))
 
 	// AggregateContainerState are invalid after 8 days since last sample
 	gcTimestamp := usageSample.MeasureStart.Add(10 * 24 * time.Hour)
 	cluster.garbageCollectAggregateCollectionStates(ctx, gcTimestamp, testControllerFetcher)
 
 	assert.Empty(t, cluster.aggregateStateMap)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 	assert.Contains(t, pod.Containers, testContainerID.ContainerName)
 
 	newUsageSample := &ContainerUsageSampleWithKey{ContainerUsageSample{
@@ -319,7 +319,7 @@ func TestAddSampleAfterAggregateContainerStateGCed(t *testing.T) {
 	// Add usage sample to the container again.
 	assert.NoError(t, cluster.AddSample(newUsageSample))
 
-	assert.Contains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.True(t, vpa.UsesAggregation(aggregateStateKey))
 }
 
 func TestClusterGCRateLimiting(t *testing.T) {
@@ -339,18 +339,18 @@ func TestClusterGCRateLimiting(t *testing.T) {
 	// Add a usage sample to the container.
 	assert.NoError(t, cluster.AddSample(usageSample))
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	// Sample is expired but this run doesn't remove it yet, because less than testGcPeriod
 	// elapsed since the previous run.
 	cluster.RateLimitedGarbageCollectAggregateCollectionStates(ctx, sampleExpireTime.Add(testGcPeriod/2), testControllerFetcher)
 	assert.NotEmpty(t, cluster.aggregateStateMap)
-	assert.NotEmpty(t, vpa.aggregateContainerStates)
+	assert.NotZero(t, vpa.aggregationCount())
 
 	// AggregateContainerState should be deleted from both cluster and vpa
 	cluster.RateLimitedGarbageCollectAggregateCollectionStates(ctx, sampleExpireTime.Add(2*testGcPeriod), testControllerFetcher)
 	assert.Empty(t, cluster.aggregateStateMap)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 }
 
 func TestClusterRecordOOM(t *testing.T) {
@@ -437,11 +437,11 @@ func addTestContainer(t *testing.T, cluster ClusterState) *ContainerState {
 func TestAddVpaThenAddPod(t *testing.T) {
 	cluster := NewClusterState(testGcPeriod)
 	vpa := addTestVpa(cluster)
-	assert.Empty(t, vpa.aggregateContainerStates)
+	assert.Zero(t, vpa.aggregationCount())
 	addTestPod(cluster)
 	addTestContainer(t, cluster)
 	aggregateStateKey := cluster.aggregateStateKeyForContainerID(testContainerID)
-	assert.Contains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.True(t, vpa.UsesAggregation(aggregateStateKey))
 }
 
 // Creates a pod followed by a matching VPA. Verifies that the links between
@@ -452,7 +452,7 @@ func TestAddPodThenAddVpa(t *testing.T) {
 	addTestContainer(t, cluster)
 	vpa := addTestVpa(cluster)
 	aggregateStateKey := cluster.aggregateStateKeyForContainerID(testContainerID)
-	assert.Contains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.True(t, vpa.UsesAggregation(aggregateStateKey))
 }
 
 // Creates a VPA and a matching pod, then change the pod labels such that it is
@@ -464,11 +464,11 @@ func TestChangePodLabels(t *testing.T) {
 	addTestPod(cluster)
 	addTestContainer(t, cluster)
 	aggregateStateKey := cluster.aggregateStateKeyForContainerID(testContainerID)
-	assert.Contains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.True(t, vpa.UsesAggregation(aggregateStateKey))
 	// Update Pod labels to no longer match the VPA.
 	cluster.AddOrUpdatePod(testPodID, emptyLabels, corev1.PodRunning)
 	aggregateStateKey = cluster.aggregateStateKeyForContainerID(testContainerID)
-	assert.NotContains(t, vpa.aggregateContainerStates, aggregateStateKey)
+	assert.False(t, vpa.UsesAggregation(aggregateStateKey))
 }
 
 // Creates a VPA and verifies that annotation updates work properly.
@@ -498,15 +498,15 @@ func TestUpdatePodSelector(t *testing.T) {
 
 	// Update the VPA selector such that it still matches the Pod.
 	vpa := addVpa(cluster, testVpaID, testAnnotations, "label-1 in (value-1,value-2)", testTargetRef)
-	assert.Contains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(testContainerID))
+	assert.True(t, vpa.UsesAggregation(cluster.aggregateStateKeyForContainerID(testContainerID)))
 
 	// Update the VPA selector to no longer match the Pod.
 	vpa = addVpa(cluster, testVpaID, testAnnotations, "label-1 = value-2", testTargetRef)
-	assert.NotContains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(testContainerID))
+	assert.False(t, vpa.UsesAggregation(cluster.aggregateStateKeyForContainerID(testContainerID)))
 
 	// Update the VPA selector to match the Pod again.
 	vpa = addVpa(cluster, testVpaID, testAnnotations, "label-1 = value-1", testTargetRef)
-	assert.Contains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(testContainerID))
+	assert.True(t, vpa.UsesAggregation(cluster.aggregateStateKeyForContainerID(testContainerID)))
 }
 
 // Test setting ResourcePolicy and UpdatePolicy on adding or updating VPA object
@@ -673,10 +673,10 @@ func TestAddOrUpdateVPAPolicies(t *testing.T) {
 				if !assert.Contains(t, cluster.vpas, testVpaID) {
 					t.FailNow()
 				}
-				assert.Len(t, oldVpa.aggregateContainerStates, 1, "Expected one container aggregation in VPA %v", testVpaID)
-				for containerName, aggregation := range oldVpa.aggregateContainerStates {
+				assert.Equal(t, 1, oldVpa.aggregationCount(), "Expected one container aggregation in VPA %v", testVpaID)
+				oldVpa.forEachAggregation(func(containerName string, aggregation *AggregateContainerState) {
 					assert.Equal(t, &scalingModeAuto, aggregation.GetScalingMode(), "Unexpected scaling mode for container %s", containerName)
-				}
+				})
 			}
 			tc.newVpa.Spec.ResourcePolicy = tc.resourcePolicy
 			addVpaObject(cluster, testVpaID, tc.newVpa, testSelectorStr)
@@ -685,11 +685,11 @@ func TestAddOrUpdateVPAPolicies(t *testing.T) {
 				t.FailNow()
 			}
 			assert.Equal(t, tc.expectedUpdateMode, vpa.UpdateMode)
-			assert.Len(t, vpa.aggregateContainerStates, 1, "Expected one container aggregation in VPA %v", testVpaID)
-			for containerName, aggregation := range vpa.aggregateContainerStates {
+			assert.Equal(t, 1, vpa.aggregationCount(), "Expected one container aggregation in VPA %v", testVpaID)
+			vpa.forEachAggregation(func(containerName string, aggregation *AggregateContainerState) {
 				assert.Equal(t, tc.expectedUpdateMode, aggregation.UpdateMode, "Unexpected update mode for container %s", containerName)
 				assert.Equal(t, tc.expectedScalingMode, aggregation.GetScalingMode(), "Unexpected scaling mode for container %s", containerName)
-			}
+			})
 			assert.Equal(t, tc.expectedAPIVersion, vpa.APIVersion)
 		})
 	}
@@ -763,8 +763,8 @@ func TestEmptySelector(t *testing.T) {
 	assert.NoError(t, cluster.AddOrUpdateContainer(containerID2, testRequest))
 
 	// Both pods should be matched by the VPA.
-	assert.Contains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(containerID1))
-	assert.Contains(t, vpa.aggregateContainerStates, cluster.aggregateStateKeyForContainerID(containerID2))
+	assert.True(t, vpa.UsesAggregation(cluster.aggregateStateKeyForContainerID(containerID1)))
+	assert.True(t, vpa.UsesAggregation(cluster.aggregateStateKeyForContainerID(containerID2)))
 }
 
 func TestRecordRecommendation(t *testing.T) {
