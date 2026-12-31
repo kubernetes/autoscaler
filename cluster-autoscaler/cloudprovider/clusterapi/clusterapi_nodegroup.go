@@ -628,12 +628,6 @@ func newNodeGroupFromScalableResource(controller *machineController, unstructure
 		return nil, err
 	}
 
-	// Ensure that if the nodegroup has 0 replicas it is capable
-	// of scaling before adding it.
-	if found && replicas == 0 && !scalableResource.CanScaleFromZero() {
-		return nil, nil
-	}
-
 	// Ensure the node group would have the capacity to scale
 	// allow MinSize = 0
 	// allow MaxSize = MinSize
@@ -641,6 +635,12 @@ func newNodeGroupFromScalableResource(controller *machineController, unstructure
 	// don't allow MaxSize = MinSize = 0
 	if scalableResource.MaxSize()-scalableResource.MinSize() < 0 || scalableResource.MaxSize() == 0 {
 		klog.V(4).Infof("nodegroup %s has no scaling capacity, skipping", scalableResource.Name())
+		return nil, nil
+	}
+
+	// Ensure that if the nodegroup has 0 replicas it is capable
+	// of scaling before adding it.
+	if found && replicas == 0 && !scalableResource.CanScaleFromZero() {
 		return nil, nil
 	}
 
