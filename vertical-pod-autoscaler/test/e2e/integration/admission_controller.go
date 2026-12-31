@@ -23,11 +23,13 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/kubernetes/test/e2e/framework"
 	podsecurity "k8s.io/pod-security-admission/api"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/test/e2e/utils"
 )
 
@@ -35,6 +37,10 @@ import (
 // to register its webhook. It covers the admission controller's fixed 10s
 // registration delay plus some slack.
 const webhookRegistrationTimeout = 2 * time.Minute
+
+// podDeletionTimeout is how long to wait for the admission controller pods to
+// stop after their deployment is deleted.
+const podDeletionTimeout = 2 * time.Minute
 
 var _ = utils.AdmissionControllerE2eDescribe("Flags", func() {
 	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
@@ -52,10 +58,15 @@ var _ = utils.AdmissionControllerE2eDescribe("Flags", func() {
 		// the framework namespace set to utils.VpaNamespace. Restore it so
 		// that the framework deletes the test namespace.
 		f.Namespace.Name = hamsterNamespace
-		ignoreNotFound(f.ClientSet.AppsV1().Deployments(utils.VpaNamespace).Delete(context.TODO(), utils.AdmissionControllerDeploymentName, metav1.DeleteOptions{}))
+		foreground := metav1.DeletePropagationForeground
+		ignoreNotFound(f.ClientSet.AppsV1().Deployments(utils.VpaNamespace).Delete(context.TODO(), utils.AdmissionControllerDeploymentName, metav1.DeleteOptions{PropagationPolicy: &foreground}))
+		// A pod that is still running can register the webhook or renew its
+		// status lease again, so remove those only once its pods are gone.
+		waitForAdmissionControllerPodsGone(f)
 		// No webhook service runs in the integration cluster, so remove the
 		// registered webhook to keep it away from other tests.
 		ignoreNotFound(f.ClientSet.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(context.TODO(), utils.AdmissionControllerWebhookConfigName, metav1.DeleteOptions{}))
+		ignoreNotFound(f.ClientSet.CoordinationV1().Leases(utils.VpaNamespace).Delete(context.TODO(), status.AdmissionControllerStatusName, metav1.DeleteOptions{}))
 		ignoreNotFound(f.ClientSet.CoreV1().Secrets(utils.VpaNamespace).Delete(context.TODO(), utils.AdmissionControllerCertsSecretName, metav1.DeleteOptions{}))
 	})
 
@@ -104,6 +115,19 @@ func waitForWebhookConfiguration(f *framework.Framework) *admissionregistrationv
 		return err
 	}, webhookRegistrationTimeout, 5*time.Second).Should(gomega.Succeed())
 	return webhookConfig
+}
+
+// waitForAdmissionControllerPodsGone waits until no admission controller pod
+// is left in utils.VpaNamespace.
+func waitForAdmissionControllerPodsGone(f *framework.Framework) {
+	selector := "app=" + utils.AdmissionControllerDeploymentName
+	gomega.Eventually(func() ([]corev1.Pod, error) {
+		pods, err := f.ClientSet.CoreV1().Pods(utils.VpaNamespace).List(context.TODO(), metav1.ListOptions{LabelSelector: selector})
+		if err != nil {
+			return nil, err
+		}
+		return pods.Items, nil
+	}, podDeletionTimeout, 2*time.Second).Should(gomega.BeEmpty(), "admission controller pods are still running")
 }
 
 // ignoreNotFound fails the test on a cleanup error, except when the object was
