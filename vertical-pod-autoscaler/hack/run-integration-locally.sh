@@ -64,6 +64,7 @@ function print_help {
   echo "ERROR! Usage: $BASE_NAME <suite>"
   echo "<suite> should be one of:"
   echo " - recommender"
+  echo " - admission-controller"
 }
 
 if [ $# -eq 0 ]; then
@@ -106,7 +107,7 @@ then
 fi
 
 case ${SUITE} in
-  recommender)
+  recommender|admission-controller)
     COMPONENTS="${SUITE}"
     ;;
   *)
@@ -153,10 +154,10 @@ done
 export GO111MODULE=on
 
 case ${SUITE} in
-  recommender)
+  recommender|admission-controller)
 
     export KUBECONFIG=$HOME/.kube/config
-    pushd ${SCRIPT_ROOT}/e2e
+    pushd ${SCRIPT_ROOT}/test/e2e
     go test ./integration/*go -v --test.timeout=10m --args --ginkgo.v=true --ginkgo.focus="\[VPA\] \[${SUITE}\]" --disable-log-dump --ginkgo.timeout=10m
     INTEGRATION_RESULT=$?
     popd
