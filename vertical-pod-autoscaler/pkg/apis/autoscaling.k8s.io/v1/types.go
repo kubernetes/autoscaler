@@ -338,6 +338,11 @@ type ContainerResourcePolicy struct {
 	// this struct, except for ContainerName and ControlledValues.
 	// +optional
 	StartupBoost *StartupBoost `json:"startupBoost,omitempty"`
+
+	// RequestToLimit specifies how the resource limit should be derived from
+	// the resource request for this container.
+	// +optional
+	RequestToLimit *RequestToLimit `json:"requestToLimit,omitempty"`
 }
 
 const (
@@ -369,6 +374,66 @@ const (
 	// ContainerControlledValuesRequestsOnly means only requested resource is autoscaled.
 	ContainerControlledValuesRequestsOnly ContainerControlledValues = "RequestsOnly"
 )
+
+// RequestToLimitType defines the policy type for deriving a limit from a request.
+// +kubebuilder:validation:Enum=Percentage;Quantity
+type RequestToLimitType string
+
+const (
+	// PercentageRequestToLimitType specifies that a percentage-like integer is used to determine the limit.
+	PercentageRequestToLimitType RequestToLimitType = "Percentage"
+	// QuantityRequestToLimitType specifies that a fixed quantity is added
+	// to the request to determine the limit.
+	QuantityRequestToLimitType RequestToLimitType = "Quantity"
+)
+
+// RequestToLimit defines the request-to-limit policy.
+type RequestToLimit struct {
+	// CPU specifies the request-to-limit policy for the CPU resource.
+	// If this field is not set, the request-to-limit policy for CPU is determined
+	// from the Pod spec.
+	// +optional
+	CPU *RequestToLimitPolicy `json:"cpu,omitempty"`
+
+	// Memory specifies the request-to-limit policy for the memory resource.
+	// If this field is not set, the request-to-limit policy for memory is determined
+	// from the Pod spec.
+	// +optional
+	Memory *RequestToLimitPolicy `json:"memory,omitempty"`
+}
+
+// RequestToLimitPolicy defines the request-to-limit policy for a resource.
+// +union
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Percentage') == has(self.percentage)",message="percentage is required when type is Percentage and forbidden otherwise"
+// +kubebuilder:validation:XValidation:rule="(self.type == 'Quantity') == has(self.quantity)",message="quantity is required when type is Quantity and forbidden otherwise"
+// +kubebuilder:validation:XValidation:rule="!has(self.quantity) || quantity(string(self.quantity)).isGreaterThan(quantity('0'))",message="quantity must be greater than zero; use type: Percentage with percentage: 100 if the limit should equal the request"
+// +kubebuilder:validation:XValidation:rule=`!has(self.quantity) || quantity(string(self.quantity)).compareTo(quantity('4Ei')) <= 0`,message="quantity must not exceed 4Ei"
+type RequestToLimitPolicy struct {
+	// Type specifies the type of request-to-limit policy to apply.
+	// New values may be added in future releases; unrecognized values result in no request-to-limit policy being applied.
+	// +unionDiscriminator
+	// +required
+	Type RequestToLimitType `json:"type"`
+
+	// Percentage specifies the request-to-limit policy as a percentage-like integer.
+	// The value is divided by 100 to determine the multiplier applied to the
+	// recommended resource request to calculate the new limit.
+	// This field is required when Type is "Percentage".
+	// +unionMember=Percentage
+	// +optional
+	// +kubebuilder:validation:Minimum=100
+	// +kubebuilder:validation:Maximum=10000
+	Percentage *int32 `json:"percentage,omitempty"`
+
+	// Quantity specifies the absolute resource quantity
+	// to add to the recommended resource request to determine the new limit.
+	// This field is required when Type is "Quantity".
+	// +unionMember=Quantity
+	// +optional
+	// +kubebuilder:validation:MaxLength=30
+	// +kubebuilder:validation:XIntOrString
+	Quantity *resource.Quantity `json:"quantity,omitempty"`
+}
 
 // VerticalPodAutoscalerStatus describes the runtime state of the autoscaler.
 type VerticalPodAutoscalerStatus struct {
