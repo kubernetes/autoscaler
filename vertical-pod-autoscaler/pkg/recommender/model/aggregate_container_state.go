@@ -109,6 +109,9 @@ type AggregateContainerState struct {
 	LastSampleStart   time.Time
 	TotalSamplesCount int
 	CreationTime      time.Time
+	// checkpointTime is the LastUpdateTime of the checkpoint this state was loaded from.
+	// It is zero for states that were not loaded from a checkpoint.
+	checkpointTime time.Time
 
 	// Following fields are needed to correctly report quality metrics
 	// for VPA. When we record a new sample in an AggregateContainerState
@@ -292,6 +295,7 @@ func (a *AggregateContainerState) LoadFromCheckpoint(checkpoint *vpa_types.Verti
 	a.TotalSamplesCount = checkpoint.TotalSamplesCount
 	a.FirstSampleStart = checkpoint.FirstSampleStart.Time
 	a.LastSampleStart = checkpoint.LastSampleStart.Time
+	a.checkpointTime = checkpoint.LastUpdateTime.Time
 	err := a.AggregateMemoryPeaks.LoadFromCheckpoint(&checkpoint.MemoryHistogram)
 	if err != nil {
 		return err
