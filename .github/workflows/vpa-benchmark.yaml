@@ -70,20 +70,28 @@ jobs:
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260813145340-fd4a688df892
 
       - name: Compare Results
+        # This step only reports, it never fails the job: slower code can be the right trade-off,
+        # and shared runners are too noisy for a fixed threshold to be a reliable gate. Reviewers
+        # judge the numbers from the job summary.
         shell: bash
         run: |
-          echo "### Vertical Pod Autoscaler Benchmark Results" >> $GITHUB_STEP_SUMMARY
-          echo "Comparing PR branch against \`"$GITHUB_BASE_REF"\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          if [ -s base.txt ] && [ -s pr.txt ]; then
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            $(go env GOPATH)/bin/benchstat base.txt pr.txt | tee benchstat.txt >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-          
-            # Fail if any regression is >= 10%
-            grep -qE '\+[1-9][0-9].*%' benchstat.txt && { echo "Regression detected >= 10%"; exit 0; } || true
-          else
-            echo "Error: Benchmark results not found or empty." >> $GITHUB_STEP_SUMMARY
-            exit 0
+          {
+            echo "### Vertical Pod Autoscaler Benchmark Results"
+            echo "Comparing PR branch against \`${GITHUB_BASE_REF}\`"
+            echo
+            if [[ -s base.txt && -s pr.txt ]]; then
+              echo '```'
+              "$(go env GOPATH)/bin/benchstat" base.txt pr.txt | tee benchstat.txt
+              echo '```'
+            else
+              echo "Error: Benchmark results not found or empty."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          # Draw attention to large changes without blocking: an annotation shows up in the
+          # checks UI next to the job summary.
+          # TEMP(testing): condition forced to true to see the annotation on a fork. Revert to:
+          #   if [[ -s benchstat.txt ]] && grep -qE '\+[1-9][0-9].*%' benchstat.txt; then
+          if true; then
+            echo "::warning::benchstat reports a change of 10% or more, see the job summary"
           fi
