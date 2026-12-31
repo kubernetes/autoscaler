@@ -19,9 +19,12 @@ limitations under the License.
 package utils
 
 import (
+	"context"
 	"crypto/x509"
 	"os"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/keyutil"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -37,6 +40,12 @@ type certContext struct {
 // SetupWebhookCert sets up the server cert. For example, user, apiservers and admission webhooks
 // can use the cert to prove their identity to the kube-apiserver.
 func SetupWebhookCert(namespaceName string) *certContext {
+	return setupServerCert(WebhookServiceName + "." + namespaceName + ".svc")
+}
+
+// setupServerCert creates a CA and a server certificate signed by it, valid
+// for the given DNS name.
+func setupServerCert(dnsName string) *certContext {
 	certDir, err := os.MkdirTemp("", "test-e2e-server-cert")
 	if err != nil {
 		framework.Failf("Failed to create a temp dir for cert generation %v", err)
@@ -63,8 +72,8 @@ func SetupWebhookCert(namespaceName string) *certContext {
 	}
 	signedCert, err := utils.NewSignedCert(
 		&cert.Config{
-			CommonName: WebhookServiceName + "." + namespaceName + ".svc",
-			AltNames:   cert.AltNames{DNSNames: []string{WebhookServiceName + "." + namespaceName + ".svc"}},
+			CommonName: dnsName,
+			AltNames:   cert.AltNames{DNSNames: []string{dnsName}},
 			Usages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		},
 		key, signingCert, signingKey,
@@ -95,4 +104,25 @@ func SetupWebhookCert(namespaceName string) *certContext {
 		key:         privateKeyPEM,
 		signingCert: utils.EncodeCertPEM(signingCert),
 	}
+}
+
+// CreateAdmissionControllerCertsSecret creates the
+// AdmissionControllerCertsSecretName secret in the given namespace, with the
+// file names that the VPA admission controller reads by default. The
+// certificate is valid for the vpa-webhook service in that namespace.
+func CreateAdmissionControllerCertsSecret(f *framework.Framework, namespace string) {
+	certCtx := setupServerCert("vpa-webhook." + namespace + ".svc")
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      AdmissionControllerCertsSecretName,
+			Namespace: namespace,
+		},
+		Data: map[string][]byte{
+			"caCert.pem":     certCtx.signingCert,
+			"serverCert.pem": certCtx.cert,
+			"serverKey.pem":  certCtx.key,
+		},
+	}
+	_, err := f.ClientSet.CoreV1().Secrets(namespace).Create(context.TODO(), secret, metav1.CreateOptions{})
+	framework.ExpectNoError(err, "creating secret %s in namespace %s", AdmissionControllerCertsSecretName, namespace)
 }
