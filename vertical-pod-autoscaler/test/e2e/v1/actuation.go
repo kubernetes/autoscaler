@@ -257,7 +257,7 @@ var _ = ActuationSuiteE2eDescribe("Actuation", func() {
 				}
 			}
 			return nil
-		}, restriction.DeferredResizeUpdateTimeout, 10*time.Second).Should(gomega.Succeed())
+		}, restriction.DefaultInPlaceDeferredResizeTimeout, 10*time.Second).Should(gomega.Succeed())
 
 		ginkgo.By("Waiting for pods to be evicted")
 		err = WaitForPodsEvicted(f, podList)

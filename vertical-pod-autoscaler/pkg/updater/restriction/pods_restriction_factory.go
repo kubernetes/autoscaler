@@ -70,10 +70,11 @@ type PodsRestrictionFactoryImpl struct {
 	lastInPlaceAttemptTimeMap   map[string]time.Time
 	patchCalculators            []patch.Calculator
 	inPlaceSkipDisruptionBudget bool
+	inPlaceResizeTimeouts       InPlaceResizeTimeouts
 }
 
 // NewPodsRestrictionFactory creates a new PodsRestrictionFactory.
-func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory informers.SharedInformerFactory, minReplicas int, evictionToleranceFraction float64, patchCalculators []patch.Calculator, inPlaceSkipDisruptionBudget bool) PodsRestrictionFactory {
+func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory informers.SharedInformerFactory, minReplicas int, evictionToleranceFraction float64, patchCalculators []patch.Calculator, inPlaceSkipDisruptionBudget bool, inPlaceResizeTimeouts InPlaceResizeTimeouts) PodsRestrictionFactory {
 	return &PodsRestrictionFactoryImpl{
 		client:                      client,
 		informerFactory:             informerFactory,
@@ -83,6 +84,7 @@ func NewPodsRestrictionFactory(client kube_client.Interface, informerFactory inf
 		lastInPlaceAttemptTimeMap:   make(map[string]time.Time),
 		patchCalculators:            patchCalculators,
 		inPlaceSkipDisruptionBudget: inPlaceSkipDisruptionBudget,
+		inPlaceResizeTimeouts:       inPlaceResizeTimeouts,
 	}
 }
 
@@ -248,6 +250,7 @@ func (f *PodsRestrictionFactoryImpl) NewPodsEvictionRestriction(creatorToSingleG
 		creatorToSingleGroupStatsMap: creatorToSingleGroupStatsMap,
 		clock:                        f.clock,
 		lastInPlaceAttemptTimeMap:    f.lastInPlaceAttemptTimeMap,
+		inPlaceResizeTimeouts:        f.inPlaceResizeTimeouts,
 	}
 }
 
@@ -261,6 +264,7 @@ func (f *PodsRestrictionFactoryImpl) NewPodsInPlaceRestriction(creatorToSingleGr
 		lastInPlaceAttemptTimeMap:    f.lastInPlaceAttemptTimeMap,
 		patchCalculators:             f.patchCalculators,
 		inPlaceSkipDisruptionBudget:  f.inPlaceSkipDisruptionBudget,
+		inPlaceResizeTimeouts:        f.inPlaceResizeTimeouts,
 	}
 }
 

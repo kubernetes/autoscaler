@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/autoscaler/vertical-pod-autoscaler/common"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/updater/restriction"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 )
 
@@ -44,6 +45,8 @@ type UpdaterConfig struct {
 	Address                      string
 	UseAdmissionControllerStatus bool
 	InPlaceSkipDisruptionBudget  bool
+	InPlaceDeferredResizeTimeout time.Duration
+	InPlaceResizeTimeout         time.Duration
 
 	AdmissionControllerStatusLeaseName      string
 	AdmissionControllerStatusLeaseNamespace string
@@ -69,6 +72,8 @@ func DefaultUpdaterConfig() *UpdaterConfig {
 		Address:                      ":8943",
 		UseAdmissionControllerStatus: true,
 		InPlaceSkipDisruptionBudget:  false,
+		InPlaceDeferredResizeTimeout: restriction.DefaultInPlaceDeferredResizeTimeout,
+		InPlaceResizeTimeout:         restriction.DefaultInPlaceResizeTimeout,
 
 		AdmissionControllerStatusLeaseName:      status.AdmissionControllerStatusName,
 		AdmissionControllerStatusLeaseNamespace: "",
@@ -95,6 +100,8 @@ func InitUpdaterFlags() *UpdaterConfig {
 	flag.StringVar(&config.Address, "address", config.Address, "The address to expose Prometheus metrics.")
 	flag.BoolVar(&config.UseAdmissionControllerStatus, "use-admission-controller-status", config.UseAdmissionControllerStatus, "If true, updater will only evict pods when admission controller status is valid.")
 	flag.BoolVar(&config.InPlaceSkipDisruptionBudget, "in-place-skip-disruption-budget", config.InPlaceSkipDisruptionBudget, "[BETA] If true, VPA updater skips disruption budget checks for in-place pod updates when all containers have NotRequired resize policy (or no policy defined) for both CPU and memory resources. Disruption budgets are still respected when any container has RestartContainer resize policy for any resource.")
+	flag.DurationVar(&config.InPlaceDeferredResizeTimeout, "in-place-deferred-resize-timeout", config.InPlaceDeferredResizeTimeout, "How long an in-place resize can stay deferred by the kubelet before the updater falls back to eviction. Applies to any pod with an in-place resize in progress, except in the InPlace update mode, which never falls back to eviction.")
+	flag.DurationVar(&config.InPlaceResizeTimeout, "in-place-resize-timeout", config.InPlaceResizeTimeout, "How long an in-place resize can stay in progress before the updater falls back to eviction. Applies to any pod with an in-place resize in progress, except in the InPlace update mode, which never falls back to eviction.")
 
 	flag.StringVar(&config.AdmissionControllerStatusLeaseName, "admission-controller-status-lease-name", config.AdmissionControllerStatusLeaseName, "The name of the Lease object used to check the admission controller status. Must match the admission controller's --status-lease-name flag.")
 	flag.StringVar(&config.AdmissionControllerStatusLeaseNamespace, "admission-controller-status-lease-namespace", config.AdmissionControllerStatusLeaseNamespace, "The namespace of the Lease object used to check the admission controller status. Defaults to the value of the NAMESPACE environment variable, or "+status.AdmissionControllerStatusNamespace+" if that is also unset. Must match the admission controller's --status-lease-namespace flag.")
@@ -129,6 +136,16 @@ func ValidateUpdaterConfig(config *UpdaterConfig) {
 
 	if config.AdmissionControllerStatusLeaseTimeout <= 0 {
 		klog.ErrorS(nil, "--admission-controller-status-lease-timeout must be positive.")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
+	if config.InPlaceDeferredResizeTimeout <= 0 {
+		klog.ErrorS(nil, "--in-place-deferred-resize-timeout must be positive.")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
+	if config.InPlaceResizeTimeout <= 0 {
+		klog.ErrorS(nil, "--in-place-resize-timeout must be positive.")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 }

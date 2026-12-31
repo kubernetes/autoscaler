@@ -50,6 +50,7 @@ type PodsEvictionRestrictionImpl struct {
 	creatorToSingleGroupStatsMap map[podReplicaCreator]singleGroupStats
 	clock                        clock.Clock
 	lastInPlaceAttemptTimeMap    map[string]time.Time
+	inPlaceResizeTimeouts        InPlaceResizeTimeouts
 }
 
 // CanEvict checks if pod can be safely evicted
@@ -66,7 +67,7 @@ func (e *PodsEvictionRestrictionImpl) CanEvict(pod *corev1.Pod) bool {
 				return false
 			}
 			if isInPlaceUpdating(pod) {
-				return CanEvictInPlacingPod(pod, singleGroupStats, e.lastInPlaceAttemptTimeMap, e.clock)
+				return CanEvictInPlacingPod(pod, singleGroupStats, e.lastInPlaceAttemptTimeMap, e.clock, e.inPlaceResizeTimeouts)
 			}
 			return singleGroupStats.isPodDisruptable()
 		}

@@ -599,7 +599,7 @@ func TestRunOnce_MultipleVPAs(t *testing.T) {
 	limitRangeCalculator := limitrange.NewNoopLimitsCalculator()
 	recommendationProvider := recommendation.NewProvider(limitRangeCalculator, vpa_api_util.NewCappingRecommendationProcessor(limitRangeCalculator))
 	calculators := []patch.Calculator{inplace.NewResourceInPlaceUpdatesCalculator(recommendationProvider)}
-	restrictionFactory := restriction.NewPodsRestrictionFactory(kubeClient, informerFactory, 0, 0, calculators, false)
+	restrictionFactory := restriction.NewPodsRestrictionFactory(kubeClient, informerFactory, 0, 0, calculators, false, restriction.DefaultInPlaceResizeTimeouts())
 
 	podLister := &test.PodListerMock{}
 	podLister.On("List").Return([]*corev1.Pod{pod}, nil)
