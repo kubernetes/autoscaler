@@ -18,6 +18,7 @@ package oom
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +29,8 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 )
+
+const maxObservedOomsCapacity = 5000
 
 // OomInfo contains data of the OOM event occurrence
 type OomInfo struct {
@@ -43,20 +46,127 @@ type Observer interface {
 	cache.ResourceEventHandler
 }
 
+// OOMDrainer is an optional interface implemented by Observer implementations
+// that support draining observed OOM events directly without allocating a
+// fixed-size channel buffer upfront.
+type OOMDrainer interface {
+	DrainObservedOoms(fn func(OomInfo))
+}
+
 // observer can observe pod resource update and collect OOM events.
+// Events are buffered in a dynamically grown bounded ring queue (capped at
+// maxObservedOomsCapacity with blocking backpressure) so an idle observer
+// retains 0 B instead of a pre-allocated 5000-element channel (~400 KiB).
+// Calling GetObservedOomsChannel lazily materializes a 5000-element channel
+// and flushes any buffered events in FIFO order without spawning goroutines.
 type observer struct {
+	mu                  sync.Mutex
+	notFull             *sync.Cond
+	buf                 []OomInfo
+	head                int
+	count               int
 	observedOomsChannel chan OomInfo
 }
 
 // NewObserver returns new instance of the observer.
 func NewObserver() *observer {
-	return &observer{
-		observedOomsChannel: make(chan OomInfo, 5000),
+	o := &observer{}
+	o.notFull = sync.NewCond(&o.mu)
+	return o
+}
+
+func (o *observer) push(info OomInfo) {
+	o.mu.Lock()
+	for o.observedOomsChannel == nil && o.count >= maxObservedOomsCapacity {
+		if o.notFull == nil {
+			o.notFull = sync.NewCond(&o.mu)
+		}
+		o.notFull.Wait()
+	}
+	if ch := o.observedOomsChannel; ch != nil {
+		o.mu.Unlock()
+		ch <- info
+		return
+	}
+	if o.count == len(o.buf) {
+		newCap := len(o.buf) * 2
+		if newCap == 0 {
+			newCap = 8
+		} else if newCap > maxObservedOomsCapacity {
+			newCap = maxObservedOomsCapacity
+		}
+		next := make([]OomInfo, newCap)
+		if o.count > 0 {
+			n := copy(next, o.buf[o.head:])
+			if n < o.count {
+				copy(next[n:], o.buf[:o.count-n])
+			}
+		}
+		o.buf = next
+		o.head = 0
+	}
+	o.buf[(o.head+o.count)%len(o.buf)] = info
+	o.count++
+	o.mu.Unlock()
+}
+
+// DrainObservedOoms drains all currently buffered OOM events in FIFO order and
+// releases the temporary ring backing array once drained.
+func (o *observer) DrainObservedOoms(fn func(OomInfo)) {
+	o.mu.Lock()
+	if ch := o.observedOomsChannel; ch != nil {
+		o.mu.Unlock()
+		for {
+			select {
+			case info := <-ch:
+				fn(info)
+			default:
+				return
+			}
+		}
+	}
+	if o.count == 0 {
+		o.mu.Unlock()
+		return
+	}
+	buf := o.buf
+	head := o.head
+	count := o.count
+	o.buf = nil
+	o.head = 0
+	o.count = 0
+	if o.notFull != nil {
+		o.notFull.Broadcast()
+	}
+	o.mu.Unlock()
+
+	n := len(buf)
+	for i := range count {
+		fn(buf[(head+i)%n])
 	}
 }
 
 func (o *observer) GetObservedOomsChannel() chan OomInfo {
-	return o.observedOomsChannel
+	o.mu.Lock()
+	if o.observedOomsChannel == nil {
+		ch := make(chan OomInfo, maxObservedOomsCapacity)
+		if o.count > 0 {
+			n := len(o.buf)
+			for i := 0; i < o.count; i++ {
+				ch <- o.buf[(o.head+i)%n]
+			}
+			o.buf = nil
+			o.head = 0
+			o.count = 0
+		}
+		o.observedOomsChannel = ch
+		if o.notFull != nil {
+			o.notFull.Broadcast()
+		}
+	}
+	ch := o.observedOomsChannel
+	o.mu.Unlock()
+	return ch
 }
 
 func parseEvictionEvent(event *corev1.Event) []OomInfo {
@@ -110,7 +220,7 @@ func parseEvictionEvent(event *corev1.Event) []OomInfo {
 func (o *observer) OnEvent(event *corev1.Event) {
 	klog.V(1).InfoS("OOM Observer processing event", "event", event)
 	for _, oomInfo := range parseEvictionEvent(event) {
-		o.observedOomsChannel <- oomInfo
+		o.push(oomInfo)
 	}
 }
 
@@ -203,7 +313,7 @@ func (o *observer) OnUpdate(oldObj, newObj any) {
 				ContainerName: containerStatus.Name,
 			},
 		}
-		o.observedOomsChannel <- oomInfo
+		o.push(oomInfo)
 	}
 }
 

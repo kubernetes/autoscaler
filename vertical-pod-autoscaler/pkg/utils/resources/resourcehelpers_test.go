@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	metrics_resources "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/resources"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 )
 
@@ -478,4 +479,47 @@ func TestRecommendationHasLowerResource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestContainerCPUAndMemoryRequestsNilSafetyAndPrecedence(t *testing.T) {
+	container := &corev1.Container{
+		Name: "app",
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("250m"),
+				corev1.ResourceMemory: resource.MustParse("128Mi"),
+			},
+		},
+	}
+
+	// Nil pod or nil container must not panic and must return zeroes without incrementing counts.
+	var counts metrics_resources.SourceCounts
+	cpu, mem := ContainerCPUAndMemoryRequests(nil, container, 0, false, &counts)
+	assert.Zero(t, cpu)
+	assert.Zero(t, mem)
+	cpu, mem = ContainerCPUAndMemoryRequests(&corev1.Pod{}, nil, 0, false, &counts)
+	assert.Zero(t, cpu)
+	assert.Zero(t, mem)
+	RecordInitContainerResourceSource(nil, container, 0, &counts)
+	RecordInitContainerResourceSource(&corev1.Pod{}, nil, 0, &counts)
+	assert.Equal(t, metrics_resources.SourceCounts{}, counts)
+
+	// ContainerStatus.Resources takes precedence over PodSpec when non-nil.
+	podWithStatus := &corev1.Pod{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{*container}},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app",
+				Resources: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+				},
+			}},
+		},
+	}
+	cpu, mem = ContainerCPUAndMemoryRequests(podWithStatus, container, 0, false, &counts)
+	assert.Equal(t, int64(500), cpu)
+	assert.Equal(t, int64(256*1024*1024), mem)
 }

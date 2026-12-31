@@ -50,3 +50,21 @@ func TestGetPodSpecsReturnsSpecs(t *testing.T) {
 		assert.Contains(t, tc.podSpecs, podSpec, "One of returned BasicPodSpec is different than expected")
 	}
 }
+
+func TestInternResourcesRefreshesOnCapSaturation(t *testing.T) {
+	client := NewSpecClient(nil).(*specClient)
+	for i := range maxInternedResourceEntries {
+		_ = client.internResources(int64(i+1), 1024)
+	}
+	assert.Len(t, client.internedResources, maxInternedResourceEntries)
+
+	// Inserting one more distinct pair clears the saturated table and caches the new pair.
+	fresh := client.internResources(999_999, 2048)
+	assert.Len(t, client.internedResources, 1)
+
+	allocs := testing.AllocsPerRun(50, func() {
+		got := client.internResources(999_999, 2048)
+		assert.Equal(t, fresh, got)
+	})
+	assert.Equal(t, float64(0), allocs)
+}

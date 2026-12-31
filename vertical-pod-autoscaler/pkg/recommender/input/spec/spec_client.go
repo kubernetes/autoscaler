@@ -17,13 +17,23 @@ limitations under the License.
 package spec
 
 import (
+	"sync"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
+	metrics_resources "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/resources"
 	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 )
+
+const maxInternedResourceEntries = 2048
+
+type resourcePairKey struct {
+	cpu model.ResourceAmount
+	mem model.ResourceAmount
+}
 
 // BasicPodSpec contains basic information defining a pod and its containers.
 type BasicPodSpec struct {
@@ -55,84 +65,146 @@ type SpecClient interface {
 	GetPodSpecs() ([]*BasicPodSpec, error)
 }
 
+// PodSpecStreamer is an optional interface implemented by SpecClient so
+// LoadPods can stream raw *corev1.Pod objects directly into clusterState
+// without allocating intermediate BasicPodSpec/BasicContainerSpec structs.
+type PodSpecStreamer interface {
+	ListPods() ([]*corev1.Pod, error)
+	ExtractContainerResources(pod *corev1.Pod, container *corev1.Container, containerIdx int, isInit bool, counts *metrics_resources.SourceCounts) model.Resources
+}
+
 type specClient struct {
-	podLister listersv1.PodLister
+	podLister         listersv1.PodLister
+	internMu          sync.RWMutex
+	internedResources map[resourcePairKey]model.Resources
 }
 
 // NewSpecClient creates new client which can be used to get basic information about pods specification
 // It requires PodLister which is a data source for this client.
 func NewSpecClient(podLister listersv1.PodLister) SpecClient {
 	return &specClient{
-		podLister: podLister,
+		podLister:         podLister,
+		internedResources: make(map[resourcePairKey]model.Resources, 64),
 	}
 }
 
-func (client *specClient) GetPodSpecs() ([]*BasicPodSpec, error) {
-	var podSpecs []*BasicPodSpec
+func (client *specClient) ListPods() ([]*corev1.Pod, error) {
+	return client.podLister.List(labels.Everything())
+}
 
+func (client *specClient) internResources(cpuMillicores, memoryBytes int64) model.Resources {
+	key := resourcePairKey{
+		cpu: model.ResourceAmount(cpuMillicores),
+		mem: model.ResourceAmount(memoryBytes),
+	}
+	client.internMu.RLock()
+	if res, ok := client.internedResources[key]; ok {
+		client.internMu.RUnlock()
+		return res
+	}
+	client.internMu.RUnlock()
+
+	res := model.Resources{
+		model.ResourceCPU:    key.cpu,
+		model.ResourceMemory: key.mem,
+	}
+	client.internMu.Lock()
+	if existing, ok := client.internedResources[key]; ok {
+		client.internMu.Unlock()
+		return existing
+	}
+	if client.internedResources == nil {
+		client.internedResources = make(map[resourcePairKey]model.Resources, 64)
+	} else if len(client.internedResources) >= maxInternedResourceEntries {
+		clear(client.internedResources)
+	}
+	client.internedResources[key] = res
+	client.internMu.Unlock()
+	return res
+}
+
+func (client *specClient) ExtractContainerResources(pod *corev1.Pod, container *corev1.Container, containerIdx int, isInit bool, counts *metrics_resources.SourceCounts) model.Resources {
+	cpuMillicores, memoryBytes := resourcehelpers.ContainerCPUAndMemoryRequests(pod, container, containerIdx, isInit, counts)
+	return client.internResources(cpuMillicores, memoryBytes)
+}
+
+func (client *specClient) GetPodSpecs() ([]*BasicPodSpec, error) {
 	pods, err := client.podLister.List(labels.Everything())
 	if err != nil {
 		return nil, err
 	}
+	if len(pods) == 0 {
+		return nil, nil
+	}
+
+	totalContainers := 0
+	totalInitContainers := 0
 	for _, pod := range pods {
-		basicPodSpec := newBasicPodSpec(pod)
-		podSpecs = append(podSpecs, basicPodSpec)
+		totalContainers += len(pod.Spec.Containers)
+		totalInitContainers += len(pod.Spec.InitContainers)
 	}
+
+	podSpecs := make([]*BasicPodSpec, len(pods))
+	podSpecSlab := make([]BasicPodSpec, len(pods))
+	var containerSlab []BasicContainerSpec
+	if totalContainers > 0 {
+		containerSlab = make([]BasicContainerSpec, totalContainers)
+	}
+	var initContainerSlab []BasicContainerSpec
+	if totalInitContainers > 0 {
+		initContainerSlab = make([]BasicContainerSpec, totalInitContainers)
+	}
+
+	var counts metrics_resources.SourceCounts
+	cOffset := 0
+	icOffset := 0
+	for i, pod := range pods {
+		pID := podID(pod)
+		var containerSpecs []BasicContainerSpec
+		if n := len(pod.Spec.Containers); n > 0 {
+			containerSpecs = containerSlab[cOffset : cOffset+n : cOffset+n]
+			cOffset += n
+			for j := range pod.Spec.Containers {
+				c := &pod.Spec.Containers[j]
+				containerSpecs[j] = BasicContainerSpec{
+					ID: model.ContainerID{
+						PodID:         pID,
+						ContainerName: c.Name,
+					},
+					Image:   c.Image,
+					Request: client.ExtractContainerResources(pod, c, j, false, &counts),
+				}
+			}
+		}
+
+		var initContainerSpecs []BasicContainerSpec
+		if n := len(pod.Spec.InitContainers); n > 0 {
+			initContainerSpecs = initContainerSlab[icOffset : icOffset+n : icOffset+n]
+			icOffset += n
+			for j := range pod.Spec.InitContainers {
+				c := &pod.Spec.InitContainers[j]
+				initContainerSpecs[j] = BasicContainerSpec{
+					ID: model.ContainerID{
+						PodID:         pID,
+						ContainerName: c.Name,
+					},
+					Image:   c.Image,
+					Request: client.ExtractContainerResources(pod, c, j, true, &counts),
+				}
+			}
+		}
+
+		podSpecSlab[i] = BasicPodSpec{
+			ID:             pID,
+			PodLabels:      pod.Labels,
+			Containers:     containerSpecs,
+			InitContainers: initContainerSpecs,
+			Phase:          pod.Status.Phase,
+		}
+		podSpecs[i] = &podSpecSlab[i]
+	}
+	counts.Flush()
 	return podSpecs, nil
-}
-
-func newBasicPodSpec(pod *corev1.Pod) *BasicPodSpec {
-	containerSpecs := newContainerSpecs(pod, pod.Spec.Containers, false /* isInitContainer */)
-	initContainerSpecs := newContainerSpecs(pod, pod.Spec.InitContainers, true /* isInitContainer */)
-
-	basicPodSpec := &BasicPodSpec{
-		ID:             podID(pod),
-		PodLabels:      pod.Labels,
-		Containers:     containerSpecs,
-		InitContainers: initContainerSpecs,
-		Phase:          pod.Status.Phase,
-	}
-	return basicPodSpec
-}
-
-func newContainerSpecs(pod *corev1.Pod, containers []corev1.Container, isInitContainer bool) []BasicContainerSpec {
-	var containerSpecs []BasicContainerSpec
-	for _, container := range containers {
-		containerSpec := newContainerSpec(pod, container, isInitContainer)
-		containerSpecs = append(containerSpecs, containerSpec)
-	}
-	return containerSpecs
-}
-
-func newContainerSpec(pod *corev1.Pod, container corev1.Container, isInitContainer bool) BasicContainerSpec {
-	containerSpec := BasicContainerSpec{
-		ID: model.ContainerID{
-			PodID:         podID(pod),
-			ContainerName: container.Name,
-		},
-		Image:   container.Image,
-		Request: calculateRequestedResources(pod, container, isInitContainer),
-	}
-	return containerSpec
-}
-
-func calculateRequestedResources(pod *corev1.Pod, container corev1.Container, isInitContainer bool) model.Resources {
-	requestsAndLimitsFn := resourcehelpers.ContainerRequestsAndLimits
-	if isInitContainer {
-		requestsAndLimitsFn = resourcehelpers.InitContainerRequestsAndLimits
-	}
-	requests, _ := requestsAndLimitsFn(container.Name, pod)
-
-	cpuQuantity := requests[corev1.ResourceCPU]
-	cpuMillicores := cpuQuantity.MilliValue()
-
-	memoryQuantity := requests[corev1.ResourceMemory]
-	memoryBytes := memoryQuantity.Value()
-
-	return model.Resources{
-		model.ResourceCPU:    model.ResourceAmount(cpuMillicores),
-		model.ResourceMemory: model.ResourceAmount(memoryBytes),
-	}
 }
 
 func podID(pod *corev1.Pod) model.PodID {
