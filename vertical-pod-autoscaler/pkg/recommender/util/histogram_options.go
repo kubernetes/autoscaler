@@ -66,8 +66,27 @@ func NewExponentialHistogramOptions(
 		return nil, errors.New(
 			"maxValue, firstBucketSize and epsilon must be > 0.0, ratio must be > 1.0")
 	}
-	numBuckets := int(math.Ceil(log(ratio, maxValue*(ratio-1)/firstBucketSize+1))) + 1
-	return &exponentialHistogramOptions{numBuckets, firstBucketSize, ratio, epsilon}, nil
+	logRatio := math.Log(ratio)
+	ratioMinusOne := ratio - 1
+	numBuckets := int(math.Ceil(math.Log(maxValue*ratioMinusOne/firstBucketSize+1)/logRatio)) + 1
+	var bucketStarts []float64
+	if numBuckets <= 4096 {
+		bucketStarts = make([]float64, numBuckets)
+		for i := 1; i < numBuckets; i++ {
+			bucketStarts[i] = firstBucketSize * (math.Pow(ratio, float64(i)) - 1) / ratioMinusOne
+		}
+	}
+	opts := &exponentialHistogramOptions{
+		numBuckets:      numBuckets,
+		firstBucketSize: firstBucketSize,
+		ratio:           ratio,
+		ratioMinusOne:   ratioMinusOne,
+		logRatio:        logRatio,
+		epsilon:         epsilon,
+		bucketStarts:    bucketStarts,
+	}
+	opts.initFindBucketLUT()
+	return opts, nil
 }
 
 type linearHistogramOptions struct {
@@ -80,7 +99,76 @@ type exponentialHistogramOptions struct {
 	numBuckets      int
 	firstBucketSize float64
 	ratio           float64
+	ratioMinusOne   float64
+	logRatio        float64
 	epsilon         float64
+	bucketStarts    []float64
+	// Calibrated exact FindBucket thresholds and IEEE-754 top-bit lookup table
+	// (indexed by int(math.Float64bits(v)>>47) - lutMinKey) for branch-minimal,
+	// bit-exact FindBucket without math.Log.
+	exactStarts     []float64
+	bucketHint      []uint16
+	firstExactStart float64
+	lastExactStart  float64
+	lutMinKey       int
+}
+
+func (o *exponentialHistogramOptions) initFindBucketLUT() {
+	if o.numBuckets < 2 || len(o.bucketStarts) != o.numBuckets {
+		return
+	}
+	exactStarts := make([]float64, o.numBuckets)
+	for i := 1; i < o.numBuckets; i++ {
+		s := o.bucketStarts[i]
+		if s < o.firstBucketSize {
+			s = o.firstBucketSize
+		}
+		steps := 0
+		for o.findBucketLog(s) < i {
+			next := math.Nextafter(s, math.Inf(1))
+			if next == s || math.IsInf(next, 1) || steps >= 64 {
+				return
+			}
+			s = next
+			steps++
+		}
+		steps = 0
+		for s > o.firstBucketSize && steps < 64 {
+			prev := math.Nextafter(s, 0)
+			if o.findBucketLog(prev) < i {
+				break
+			}
+			s = prev
+			steps++
+		}
+		if o.findBucketLog(s) != i || math.IsInf(s, 0) || math.IsNaN(s) || s <= 0 || (i > 1 && s <= exactStarts[i-1]) {
+			return
+		}
+		exactStarts[i] = s
+	}
+	firstExact := exactStarts[1]
+	lastExact := exactStarts[o.numBuckets-1]
+	minKey := int(math.Float64bits(firstExact) >> 47)
+	maxKey := int(math.Float64bits(lastExact) >> 47)
+	lutSpan := maxKey - minKey + 1
+	if lutSpan <= 0 || lutSpan > 4096 {
+		return
+	}
+	hint := make([]uint16, lutSpan)
+	b := 0
+	maxHint := o.numBuckets - 2
+	for k := range lutSpan {
+		vLo := math.Float64frombits(uint64(minKey+k) << 47)
+		for b < maxHint && exactStarts[b+1] <= vLo {
+			b++
+		}
+		hint[k] = uint16(b)
+	}
+	o.exactStarts = exactStarts
+	o.bucketHint = hint
+	o.firstExactStart = firstExact
+	o.lastExactStart = lastExact
+	o.lutMinKey = minKey
 }
 
 func (o *linearHistogramOptions) NumBuckets() int {
@@ -118,10 +206,35 @@ func (o *exponentialHistogramOptions) NumBuckets() int {
 //
 //	bucket(value) = floor(log(value/firstBucketSize*(ratio-1)+1) / log(ratio))
 func (o *exponentialHistogramOptions) FindBucket(value float64) int {
-	if value < o.firstBucketSize {
+	if len(o.bucketHint) > 0 {
+		return o.findBucketDirect(value)
+	}
+	return o.findBucketLog(value)
+}
+
+func (o *exponentialHistogramOptions) findBucketDirect(value float64) int {
+	if !(value >= o.firstExactStart) {
 		return 0
 	}
-	bucket := int(log(o.ratio, value*(o.ratio-1)/o.firstBucketSize+1))
+	if value >= o.lastExactStart {
+		return o.numBuckets - 1
+	}
+	b := int(o.bucketHint[int(math.Float64bits(value)>>47)-o.lutMinKey])
+	starts := o.exactStarts
+	for value >= starts[b+1] {
+		b++
+	}
+	return b
+}
+
+func (o *exponentialHistogramOptions) findBucketLog(value float64) int {
+	if !(value >= o.firstBucketSize) {
+		return 0
+	}
+	if math.IsInf(value, 1) {
+		return o.numBuckets - 1
+	}
+	bucket := int(math.Log(value*o.ratioMinusOne/o.firstBucketSize+1) / o.logRatio)
 	if bucket >= o.numBuckets {
 		return o.numBuckets - 1
 	}
@@ -135,17 +248,15 @@ func (o *exponentialHistogramOptions) GetBucketStart(bucket int) float64 {
 	if bucket < 0 || bucket >= o.numBuckets {
 		panic(fmt.Sprintf("index %d out of range [0..%d]", bucket, o.numBuckets-1))
 	}
+	if len(o.bucketStarts) == o.numBuckets {
+		return o.bucketStarts[bucket]
+	}
 	if bucket == 0 {
 		return 0.0
 	}
-	return o.firstBucketSize * (math.Pow(o.ratio, float64(bucket)) - 1) / (o.ratio - 1)
+	return o.firstBucketSize * (math.Pow(o.ratio, float64(bucket)) - 1) / o.ratioMinusOne
 }
 
 func (o *exponentialHistogramOptions) Epsilon() float64 {
 	return o.epsilon
-}
-
-// Returns the logarithm of x to given base, so that: base^log(base, x) == x.
-func log(base, x float64) float64 {
-	return math.Log(x) / math.Log(base)
 }
