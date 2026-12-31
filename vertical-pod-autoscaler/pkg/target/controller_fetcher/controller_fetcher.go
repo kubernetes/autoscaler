@@ -99,6 +99,11 @@ func (f *controllerFetcher) periodicallyRefreshCache(ctx context.Context, period
 			klog.V(5).InfoS("Starting to refresh entries in controllerFetchers scaleSubresourceCacheStorage")
 			for _, item := range keysToRefresh {
 				scale, err := f.scaleNamespacer.Scales(item.namespace).Get(context.TODO(), item.groupResource, item.name, metav1.GetOptions{})
+				if !isDefinitiveScaleResult(err) {
+					// Keep the last definitive answer; retry on the next refresh.
+					klog.V(4).InfoS("Keeping cached scale subresource after transient refresh error", "namespace", item.namespace, "groupResource", item.groupResource, "name", item.name, "err", err)
+					continue
+				}
 				f.scaleSubresourceCacheStorage.Refresh(item.namespace, item.groupResource, item.name, scale, err)
 			}
 			klog.V(5).InfoS("Finished refreshing entries in controllerFetchers scaleSubresourceCacheStorage", "refreshed", len(keysToRefresh))
@@ -243,8 +248,19 @@ func (f *controllerFetcher) getScaleForResource(ctx context.Context, namespace s
 		return scale, err
 	}
 	scale, err := f.scaleNamespacer.Scales(namespace).Get(ctx, groupResource, name, metav1.GetOptions{})
-	f.scaleSubresourceCacheStorage.Insert(namespace, groupResource, name, scale, err)
+	if isDefinitiveScaleResult(err) {
+		f.scaleSubresourceCacheStorage.Insert(namespace, groupResource, name, scale, err)
+	}
 	return scale, err
+}
+
+// isDefinitiveScaleResult reports whether a scale lookup result may be cached.
+// Only success and NotFound describe the object. Other errors (canceled request,
+// client throttling, timeout, forbidden, server error) are transient and must not
+// be cached: the admission controller and updater never refresh their cache, so a
+// cached transient error would stick until the process restarts.
+func isDefinitiveScaleResult(err error) bool {
+	return err == nil || apierrors.IsNotFound(err)
 }
 
 func (f *controllerFetcher) isWellKnownOrScalable(ctx context.Context, key *ControllerKeyWithAPIVersion) bool {
