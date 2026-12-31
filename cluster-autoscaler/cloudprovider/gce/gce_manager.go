@@ -311,7 +311,6 @@ func (m *gceManagerImpl) Refresh(ctx context.Context) error {
 	m.cache.InvalidateAllMigInstances(ctx)
 	m.cache.InvalidateAllMigTargetSizes(ctx)
 	m.cache.InvalidateAllMigIsStable(ctx)
-	m.cache.InvalidateAllMigBasenames()
 	m.cache.InvalidateAllListManagedInstancesResults()
 	m.cache.InvalidateAllMigInstanceTemplateNames(ctx)
 	m.cache.InvalidateMigListingErrors()
@@ -325,6 +324,7 @@ func (m *gceManagerImpl) Refresh(ctx context.Context) error {
 
 	migs := m.migLister.GetMigs()
 	m.cache.DropInstanceTemplatesForMissingMigs(ctx, migs)
+	m.cache.DropMigBasenamesForUnregisteredMigs()
 	return nil
 }
 

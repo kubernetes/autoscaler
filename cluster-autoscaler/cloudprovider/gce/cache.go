@@ -19,6 +19,7 @@ package gce
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,6 +42,25 @@ type InstanceTemplateName struct {
 	Regional bool
 }
 
+type migBasenameKey struct {
+	project  string
+	zone     string
+	basename string
+}
+
+type migZoneKey struct {
+	project string
+	zone    string
+}
+
+type migBasenameFallbackState uint8
+
+const (
+	migBasenameFallbackNotRun migBasenameFallbackState = iota
+	migBasenameFallbackComplete
+	migBasenameFallbackIncomplete
+)
+
 // GceCache is used for caching cluster resources state.
 //
 // It is needed to:
@@ -56,8 +76,8 @@ type InstanceTemplateName struct {
 // itself - it just provides an interface enabling access to this data.
 //
 // The caches maintained here differ in terms of expected lifetime. Mig instance,
-// basename, target size and instance template name caches need to be refreshed
-// each loop to guarantee their freshness. Other values like Migs and instance
+// target size and instance template name caches need to be refreshed each loop
+// to guarantee their freshness. Other values like Migs, basenames and instance
 // templates are cached for longer periods of time and are refreshed either
 // periodically or in response to detecting cluster state changes.
 type GceCache struct {
@@ -85,6 +105,15 @@ type GceCache struct {
 	// migInfoCacheWarm tracks whether listing all MIGs to populate the MIG info caches has been
 	// attempted since any of them was last invalidated as a whole, see IsMigInfoCacheWarm.
 	migInfoCacheWarm bool
+
+	// basenameToMigsCache maps (project, zone, basename) to MIG refs for fast instance-to-MIG lookup.
+	basenameToMigsCache map[migBasenameKey][]GceRef
+
+	// migBasenameFallbackState tracks per-(project, zone) whether the fallback scan
+	// populating missing MIG basenames has been attempted since the last loop
+	// refresh, basename invalidation, or new MIG registration in that project and
+	// zone, and whether it completed without non-404 errors.
+	migBasenameFallbackState map[migZoneKey]migBasenameFallbackState
 }
 
 // NewGceCache creates empty GceCache.
@@ -106,6 +135,8 @@ func NewGceCache() *GceCache {
 		instanceTemplatesCache:           map[GceRef]*gce.InstanceTemplate{},
 		kubeEnvCache:                     map[GceRef]KubeEnv{},
 		migListingErrors:                 map[string]error{},
+		basenameToMigsCache:              map[migBasenameKey][]GceRef{},
+		migBasenameFallbackState:         map[migZoneKey]migBasenameFallbackState{},
 	}
 }
 
@@ -115,17 +146,20 @@ func (gc *GceCache) RegisterMig(ctx context.Context, newMig Mig) bool {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
 
-	oldMig, found := gc.migs[newMig.GceRef()]
+	migRef := newMig.GceRef()
+	oldMig, found := gc.migs[migRef]
 	if found {
 		if !reflect.DeepEqual(oldMig, newMig) {
-			gc.migs[newMig.GceRef()] = newMig
-			logger.V(4).Info("Updated mig", "mig", newMig.GceRef())
+			gc.migs[migRef] = newMig
+			logger.V(4).Info("Updated mig", "mig", migRef)
 			return true
 		}
 		return false
 	}
-	logger.V(1).Info("Registering mig", "mig", newMig.GceRef())
-	gc.migs[newMig.GceRef()] = newMig
+	logger.V(1).Info("Registering mig", "mig", migRef)
+	gc.removeMigBasenameLocked(migRef)
+	gc.migs[migRef] = newMig
+	delete(gc.migBasenameFallbackState, migZoneKey{project: migRef.Project, zone: migRef.Zone})
 	return true
 }
 
@@ -135,11 +169,13 @@ func (gc *GceCache) UnregisterMig(ctx context.Context, toBeRemoved Mig) bool {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
 
-	_, found := gc.migs[toBeRemoved.GceRef()]
+	migRef := toBeRemoved.GceRef()
+	_, found := gc.migs[migRef]
 	if found {
-		logger.V(1).Info("Unregistered mig", "mig", toBeRemoved.GceRef())
-		delete(gc.migs, toBeRemoved.GceRef())
-		gc.removeMigInstances(toBeRemoved.GceRef())
+		logger.V(1).Info("Unregistered mig", "mig", migRef)
+		delete(gc.migs, migRef)
+		gc.removeMigInstances(migRef)
+		gc.removeMigBasenameLocked(migRef)
 		return true
 	}
 	return false
@@ -202,6 +238,24 @@ func (gc *GceCache) IsMigInstancesCacheEmpty(migRef GceRef) bool {
 	return !found
 }
 
+// GetMigsByBasename returns registered MIG GceRefs for a given project, zone, and basename.
+func (gc *GceCache) GetMigsByBasename(project, zone, basename string) []GceRef {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+
+	migs := gc.basenameToMigsCache[migBasenameKey{project: project, zone: zone, basename: basename}]
+	if len(migs) == 0 {
+		return nil
+	}
+	result := make([]GceRef, 0, len(migs))
+	for _, migRef := range migs {
+		if _, found := gc.migs[migRef]; found {
+			result = append(result, migRef)
+		}
+	}
+	return result
+}
+
 // GetMigForInstance returns the cached MIG for instance GceRef
 func (gc *GceCache) GetMigForInstance(ctx context.Context, instanceRef GceRef) (GceRef, bool) {
 	logger := klog.FromContext(ctx)
@@ -257,7 +311,8 @@ func (gc *GceCache) MarkInstanceMigUnknown(instanceRef GceRef) {
 	gc.instancesFromUnknownMig[instanceRef] = true
 }
 
-// InvalidateAllMigInstances clears the mig instances cache
+// InvalidateAllMigInstances clears the mig instances cache and resets the
+// basename fallback gate for all (project, zone) pairs.
 func (gc *GceCache) InvalidateAllMigInstances(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	gc.cacheMutex.Lock()
@@ -265,6 +320,7 @@ func (gc *GceCache) InvalidateAllMigInstances(ctx context.Context) {
 	logger.V(5).Info("Mig instances cache invalidated")
 	gc.instances = make(map[GceRef][]GceInstance)
 	gc.instancesUpdateTime = make(map[GceRef]time.Time)
+	gc.migBasenameFallbackState = make(map[migZoneKey]migBasenameFallbackState)
 }
 
 // InvalidateMigInstances clears the mig instances cache for a given Mig
@@ -620,7 +676,17 @@ func (gc *GceCache) InvalidateAllMachines() {
 func (gc *GceCache) SetMigBasename(migRef GceRef, basename string) {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
+	if oldBasename, found := gc.migBaseNameCache[migRef]; found {
+		if oldBasename == basename {
+			return
+		}
+		gc.removeMigBasenameLocked(migRef)
+	}
 	gc.migBaseNameCache[migRef] = basename
+	if basename != "" {
+		key := migBasenameKey{project: migRef.Project, zone: migRef.Zone, basename: basename}
+		gc.basenameToMigsCache[key] = append(gc.basenameToMigsCache[key], migRef)
+	}
 }
 
 // GetMigBasename get basename for given mig from cache.
@@ -631,20 +697,114 @@ func (gc *GceCache) GetMigBasename(migRef GceRef) (basename string, found bool) 
 	return
 }
 
-// InvalidateMigBasename invalidates basename entry for given mig.
+// tryStartMigBasenameFallback atomically checks whether the fallback scan
+// populating missing MIG basenames for the given project and zone has already
+// been attempted since the last loop refresh, basename invalidation, or new MIG
+// registration in that project and zone. If not, it marks the scan as complete
+// (which can be downgraded to incomplete if a non-404 error occurs) and returns true.
+func (gc *GceCache) tryStartMigBasenameFallback(project, zone string) bool {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	key := migZoneKey{project: project, zone: zone}
+	if gc.migBasenameFallbackState[key] != migBasenameFallbackNotRun {
+		return false
+	}
+	gc.migBasenameFallbackState[key] = migBasenameFallbackComplete
+	return true
+}
+
+// markMigBasenameFallbackIncomplete records that the current basename fallback
+// scan for (project, zone) did not populate all missing basenames (e.g. due to
+// rate limiting or transient errors). Only transitions Complete -> Incomplete
+// so it never clobbers a concurrent reset back to NotRun.
+func (gc *GceCache) markMigBasenameFallbackIncomplete(project, zone string) {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	key := migZoneKey{project: project, zone: zone}
+	if gc.migBasenameFallbackState[key] == migBasenameFallbackComplete {
+		gc.migBasenameFallbackState[key] = migBasenameFallbackIncomplete
+	}
+}
+
+// isMigBasenameFallbackComplete reports whether the basename fallback scan for
+// (project, zone) ran and populated all missing basenames without non-404
+// errors since the last reset. Callers must serialize with
+// populateMissingBasenames (e.g. via migInstanceMutex), because
+// tryStartMigBasenameFallback transitions NotRun -> Complete before the scan finishes.
+func (gc *GceCache) isMigBasenameFallbackComplete(project, zone string) bool {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	return gc.migBasenameFallbackState[migZoneKey{project: project, zone: zone}] == migBasenameFallbackComplete
+}
+
+// resetMigBasenameFallback clears the basename fallback gate for the given
+// project and zone so the next lookup can attempt it again.
+func (gc *GceCache) resetMigBasenameFallback(project, zone string) {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	delete(gc.migBasenameFallbackState, migZoneKey{project: project, zone: zone})
+}
+
+// InvalidateMigBasename invalidates the basename entry for the given mig and
+// resets the basename fallback gate for its project and zone.
 func (gc *GceCache) InvalidateMigBasename(migRef GceRef) {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
+	gc.removeMigBasenameLocked(migRef)
+	delete(gc.migBasenameFallbackState, migZoneKey{project: migRef.Project, zone: migRef.Zone})
+}
+
+// evictMigBasename removes the cached basename for a MIG that no longer exists
+// without resetting the basename fallback gate.
+func (gc *GceCache) evictMigBasename(migRef GceRef) {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	gc.removeMigBasenameLocked(migRef)
+}
+
+// DropMigBasenamesForUnregisteredMigs prunes orphaned basename cache entries
+// for MIGs that are no longer registered in the cache.
+func (gc *GceCache) DropMigBasenamesForUnregisteredMigs() {
+	gc.cacheMutex.Lock()
+	defer gc.cacheMutex.Unlock()
+	for migRef := range gc.migBaseNameCache {
+		if _, found := gc.migs[migRef]; !found {
+			gc.removeMigBasenameLocked(migRef)
+		}
+	}
+}
+
+// removeMigBasenameLocked removes migRef from the basename caches without
+// resetting the fallback gate. Caller must hold gc.cacheMutex.
+func (gc *GceCache) removeMigBasenameLocked(migRef GceRef) {
+	basename, found := gc.migBaseNameCache[migRef]
+	if !found {
+		return
+	}
 	delete(gc.migBaseNameCache, migRef)
+	if basename == "" {
+		return
+	}
+
+	key := migBasenameKey{project: migRef.Project, zone: migRef.Zone, basename: basename}
+	migs := slices.DeleteFunc(gc.basenameToMigsCache[key], func(m GceRef) bool { return m == migRef })
+	if len(migs) == 0 {
+		delete(gc.basenameToMigsCache, key)
+	} else {
+		gc.basenameToMigsCache[key] = migs
+	}
 }
 
 // InvalidateAllMigBasenames invalidates all basename entries.
-// It also marks the MIG info cache as cold, see IsMigInfoCacheWarm.
+// It also marks the MIG info cache as cold (see IsMigInfoCacheWarm) and resets
+// the basename fallback gate for all (project, zone) pairs.
 func (gc *GceCache) InvalidateAllMigBasenames() {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
 	gc.migBaseNameCache = make(map[GceRef]string)
+	gc.basenameToMigsCache = make(map[migBasenameKey][]GceRef)
 	gc.migInfoCacheWarm = false
+	gc.migBasenameFallbackState = make(map[migZoneKey]migBasenameFallbackState)
 }
 
 // SetListManagedInstancesResults sets listManagedInstancesResults for a given mig in cache
@@ -693,9 +853,10 @@ func (gc *GceCache) InvalidateMigInstancesStateCount() {
 	gc.migInstancesStateCountCache = make(map[GceRef]map[cloudprovider.InstanceState]int64)
 }
 
-// SetMigListingError records the error from listing MIGs in a zone. The error
-// is kept until InvalidateMigListingErrors is called, so that the zone is not
-// listed (or its MIGs fetched individually) again within the same loop.
+// SetMigListingError records a MIG listing error (or a rate-limit error from a
+// single-MIG fetch) for a zone. The error is kept until
+// InvalidateMigListingErrors is called, so that the zone is not listed (or its
+// MIGs fetched individually) again within the same loop.
 func (gc *GceCache) SetMigListingError(zone string, err error) {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
@@ -703,8 +864,9 @@ func (gc *GceCache) SetMigListingError(zone string, err error) {
 	gc.migListingErrors[zone] = err
 }
 
-// GetMigListingError returns the cached MIG listing error for a zone, or nil
-// if listing the zone did not fail since the last InvalidateMigListingErrors.
+// GetMigListingError returns the cached MIG listing error (or single-MIG fetch
+// rate-limit error) for a zone, or nil if no error was recorded since the last
+// InvalidateMigListingErrors.
 func (gc *GceCache) GetMigListingError(zone string) error {
 	gc.cacheMutex.Lock()
 	defer gc.cacheMutex.Unlock()
