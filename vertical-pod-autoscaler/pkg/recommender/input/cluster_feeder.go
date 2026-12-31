@@ -27,7 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	kube_client "k8s.io/client-go/kubernetes"
 	listersv1 "k8s.io/client-go/listers/core/v1"
@@ -49,8 +49,8 @@ import (
 )
 
 const (
-	evictionWatchRetryWait    = 10 * time.Second
-	evictionWatchJitterFactor = 0.5
+	// evictionMinWatchTimeout is the shortest watch the eviction event informer asks for.
+	evictionMinWatchTimeout = 30 * time.Minute
 	// DefaultRecommenderName recommender name explicitly (and so implicitly specify that the default recommender should handle them)
 	DefaultRecommenderName = "default"
 )
@@ -117,56 +117,59 @@ func (m ClusterStateFeederFactory) Make() *clusterStateFeeder {
 	}
 }
 
-// WatchEvictionEventsWithRetries watches new Events with reason=Evicted and passes them to the observer.
+// WatchEvictionEventsWithRetries passes each Event with reason=Evicted to the observer once.
+//
+// It uses an informer, which lists the events and then watches from the list's
+// resource version. When a watch ends, the informer watches again from the last
+// resource version it saw; if that version is too old ("410 Gone"), it reads all
+// events again. A watch started again without a resource version would begin
+// with an "Added" event for every stored eviction event, and each of them would
+// be recorded as an OOM again. An event the informer already has reaches the
+// handler as an update, which is ignored unless the event's UID changed: then
+// it was deleted and created again under the same name, which is a new eviction.
 func WatchEvictionEventsWithRetries(ctx context.Context, kubeClient kube_client.Interface, observer oom.Observer, namespace string) {
-	go func() {
-		options := metav1.ListOptions{
-			FieldSelector: "reason=Evicted",
-		}
-
-		watchEvictionEventsOnce := func() {
-			watchInterface, err := kubeClient.CoreV1().Events(namespace).Watch(ctx, options)
-			if err != nil {
-				klog.ErrorS(err, "Cannot initialize watching events")
-				return
-			}
-			defer watchInterface.Stop()
-			watchEvictionEvents(watchInterface.ResultChan(), observer)
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				watchEvictionEventsOnce()
-				// Wait between attempts, retrying too often breaks API server.
-				waitTime := wait.Jitter(evictionWatchRetryWait, evictionWatchJitterFactor)
-				klog.V(1).InfoS("An attempt to watch eviction events finished", "waitTime", waitTime)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(waitTime):
-				}
-			}
-		}
-	}()
-}
-
-func watchEvictionEvents(evictedEventChan <-chan watch.Event, observer oom.Observer) {
-	for {
-		evictedEvent, ok := <-evictedEventChan
-		if !ok {
-			klog.V(3).InfoS("Eviction event chan closed")
-			return
-		}
-		if evictedEvent.Type == watch.Added {
-			evictedEvent, ok := evictedEvent.Object.(*corev1.Event)
-			if !ok {
-				continue
-			}
-			observer.OnEvent(evictedEvent)
-		}
+	tweak := func(options *metav1.ListOptions) {
+		options.FieldSelector = fields.OneTermEqualSelector("reason", "Evicted").String()
 	}
+	events := kubeClient.CoreV1().Events(namespace)
+	listWatch := cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			tweak(&options)
+			return events.List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			tweak(&options)
+			return events.Watch(ctx, options)
+		},
+	}, kubeClient)
+	_, controller := cache.NewInformerWithOptions(cache.InformerOptions{
+		ObjectType:    &corev1.Event{},
+		ListerWatcher: listWatch,
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {
+				if event, ok := obj.(*corev1.Event); ok {
+					observer.OnEvent(event)
+				}
+			},
+			UpdateFunc: func(oldObj, newObj any) {
+				oldEvent, ok := oldObj.(*corev1.Event)
+				if !ok {
+					return
+				}
+				if event, ok := newObj.(*corev1.Event); ok && event.UID != oldEvent.UID {
+					observer.OnEvent(event)
+				}
+			},
+		},
+		// Events are served from etcd (no watch cache), so an idle watch gets no
+		// bookmarks and its resource version is soon compacted away; the next
+		// watch then ends in "410 Gone" and a full read. Keeping each watch open
+		// as long as the API server's default keeps full reads to about one per
+		// 30 to 60 minutes.
+		MinWatchTimeout: evictionMinWatchTimeout,
+		Transform:       client.StripManagedFields,
+	})
+	go controller.RunWithContext(ctx)
 }
 
 // Creates clients watching pods: PodLister (listing only not terminated pods).
@@ -207,8 +210,22 @@ func newPodClients(kubeClient kube_client.Interface, resourceEventHandler cache.
 func NewPodListerAndOOMObserver(ctx context.Context, kubeClient kube_client.Interface, namespace string, stopCh <-chan struct{}) (listersv1.PodLister, oom.Observer) {
 	oomObserver := oom.NewObserver()
 	podLister := newPodClients(kubeClient, oomObserver, namespace, stopCh)
-	WatchEvictionEventsWithRetries(ctx, kubeClient, oomObserver, namespace)
+	watchEvictionEventsUntil(ctx, stopCh, kubeClient, oomObserver, namespace)
 	return podLister, oomObserver
+}
+
+// watchEvictionEventsUntil runs WatchEvictionEventsWithRetries until ctx ends
+// or stopCh, which stops the pod informer, is closed.
+func watchEvictionEventsUntil(ctx context.Context, stopCh <-chan struct{}, kubeClient kube_client.Interface, observer oom.Observer, namespace string) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		select {
+		case <-stopCh:
+		case <-ctx.Done():
+		}
+	}()
+	WatchEvictionEventsWithRetries(ctx, kubeClient, observer, namespace)
 }
 
 type clusterStateFeeder struct {
