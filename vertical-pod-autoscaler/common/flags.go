@@ -19,10 +19,13 @@ limitations under the License.
 package common
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 )
 
@@ -55,7 +58,7 @@ func InitCommonFlags() *CommonFlags {
 	flag.Float64Var(&cf.KubeApiQps, "kube-api-qps", cf.KubeApiQps, "QPS limit when making requests to Kubernetes apiserver")
 	flag.Float64Var(&cf.KubeApiBurst, "kube-api-burst", cf.KubeApiBurst, "QPS burst limit when making requests to Kubernetes apiserver")
 	flag.BoolVar(&cf.EnableProfiling, "profiling", cf.EnableProfiling, "Enable the debug/pprof endpoint")
-	flag.StringVar(&cf.VpaObjectNamespace, "vpa-object-namespace", cf.VpaObjectNamespace, "Specifies the namespace to search for VPA objects. Leave empty to include all namespaces. If provided, the garbage collector will only clean this namespace.")
+	flag.StringVar(&cf.VpaObjectNamespace, "vpa-object-namespace", cf.VpaObjectNamespace, "Comma-separated list of namespaces to search for VPA objects and watch pods in. Leave empty to include all namespaces. If provided, the garbage collector will only clean these namespaces.")
 	flag.StringVar(&cf.IgnoredVpaObjectNamespaces, "ignored-vpa-object-namespaces", cf.IgnoredVpaObjectNamespaces, "A comma-separated list of namespaces to ignore when searching for VPA objects. Leave empty to avoid ignoring any namespaces. These namespaces will not be cleaned by the garbage collector.")
 	return cf
 }
@@ -72,10 +75,66 @@ func (cf *CommonFlags) IgnoredNamespaces() []string {
 	return namespaces
 }
 
+// ParseVpaObjectNamespaces parses a comma-separated list of namespaces. It
+// returns the valid, de-duplicated entries in input order, and an error that
+// describes every rejected entry. An empty value returns the one-entry list
+// containing corev1.NamespaceAll.
+func ParseVpaObjectNamespaces(value string) ([]string, error) {
+	if value == "" {
+		return []string{corev1.NamespaceAll}, nil
+	}
+	var namespaces []string
+	var errs []error
+	seen := map[string]bool{}
+	for ns := range strings.SplitSeq(value, ",") {
+		ns = strings.TrimSpace(ns)
+		if ns == "" {
+			errs = append(errs, errors.New("empty namespace entry"))
+			continue
+		}
+		if msgs := validation.IsDNS1123Label(ns); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("invalid namespace %q: %s", ns, strings.Join(msgs, "; ")))
+			continue
+		}
+		if seen[ns] {
+			errs = append(errs, fmt.Errorf("duplicate namespace %q", ns))
+			continue
+		}
+		seen[ns] = true
+		namespaces = append(namespaces, ns)
+	}
+	return namespaces, errors.Join(errs...)
+}
+
+// AllNamespaces reports whether namespaces selects all namespaces. That is the
+// case for an empty list and for the one-entry list containing
+// corev1.NamespaceAll.
+func AllNamespaces(namespaces []string) bool {
+	return len(namespaces) == 0 || (len(namespaces) == 1 && namespaces[0] == corev1.NamespaceAll)
+}
+
+// VpaObjectNamespaces returns the namespaces to search for VPA objects. Invalid
+// entries are logged and dropped. Returns the one-entry list containing
+// corev1.NamespaceAll when no valid entries remain.
+func (cf *CommonFlags) VpaObjectNamespaces() []string {
+	namespaces, err := ParseVpaObjectNamespaces(cf.VpaObjectNamespace)
+	if err != nil {
+		klog.ErrorS(err, "Invalid --vpa-object-namespace entries ignored")
+	}
+	if len(namespaces) == 0 {
+		return []string{corev1.NamespaceAll}
+	}
+	return namespaces
+}
+
 // ValidateCommonConfig performs validation of the common flags
 func ValidateCommonConfig(config *CommonFlags) {
 	if len(config.VpaObjectNamespace) > 0 && len(config.IgnoredNamespaces()) > 0 {
 		klog.ErrorS(nil, "--vpa-object-namespace and --ignored-vpa-object-namespaces are mutually exclusive and can't be set together.")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+	if _, err := ParseVpaObjectNamespaces(config.VpaObjectNamespace); err != nil {
+		klog.ErrorS(err, "Invalid --vpa-object-namespace")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 }

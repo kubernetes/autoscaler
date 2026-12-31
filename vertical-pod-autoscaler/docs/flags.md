@@ -51,7 +51,7 @@ This document is auto-generated from the flag definitions in the VPA admission-c
 | `tls-private-key` | string | "/etc/tls-certs/serverKey.pem" | Path to server certificate key PEM file. |
 | `v` | Level | 4 | set the log level verbosity |
 | `vmodule` | moduleSpec |  | comma-separated list of pattern=N settings for file-filtered logging |
-| `vpa-object-namespace` | string |  | Specifies the namespace to search for VPA objects. Leave empty to include all namespaces. If provided, the garbage collector will only clean this namespace. |
+| `vpa-object-namespace` | string |  | Comma-separated list of namespaces to search for VPA objects and watch pods in. Leave empty to include all namespaces. If provided, the garbage collector will only clean these namespaces. |
 | `webhook-address` | string |  | Address under which webhook is registered. Used when --register-by-url is set to true. |
 | `webhook-failure-policy-fail` | bool | false | If set to true, will configure the admission webhook failurePolicy to "Fail". Use with caution. |
 | `webhook-labels` | string |  | Comma separated list of labels to add to the webhook object. Format: key1:value1,key2:value2 |
@@ -147,7 +147,7 @@ This document is auto-generated from the flag definitions in the VPA recommender
 | `username` | string |  | The username used in the Prometheus server basic auth. Can also be set via the PROMETHEUS_USERNAME environment variable |
 | `v` | Level | 4 | set the log level verbosity |
 | `vmodule` | moduleSpec |  | comma-separated list of pattern=N settings for file-filtered logging |
-| `vpa-object-namespace` | string |  | Specifies the namespace to search for VPA objects. Leave empty to include all namespaces. If provided, the garbage collector will only clean this namespace. |
+| `vpa-object-namespace` | string |  | Comma-separated list of namespaces to search for VPA objects and watch pods in. Leave empty to include all namespaces. If provided, the garbage collector will only clean these namespaces. |
 
 # What are the parameters to VPA updater?
 This document is auto-generated from the flag definitions in the VPA updater code.
@@ -197,5 +197,5 @@ This document is auto-generated from the flag definitions in the VPA updater cod
 | `use-admission-controller-status` | bool | true | If true, updater will only evict pods when admission controller status is valid. |
 | `v` | Level | 4 | set the log level verbosity |
 | `vmodule` | moduleSpec |  | comma-separated list of pattern=N settings for file-filtered logging |
-| `vpa-object-namespace` | string |  | Specifies the namespace to search for VPA objects. Leave empty to include all namespaces. If provided, the garbage collector will only clean this namespace. |
+| `vpa-object-namespace` | string |  | Comma-separated list of namespaces to search for VPA objects and watch pods in. Leave empty to include all namespaces. If provided, the garbage collector will only clean these namespaces. |
 

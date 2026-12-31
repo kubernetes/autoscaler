@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/common"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	vpa_api "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/typed/autoscaling.k8s.io/v1"
 	vpa_lister "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/listers/autoscaling.k8s.io/v1"
@@ -46,6 +47,7 @@ import (
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/client"
 	metrics_recommender "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/recommender"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 )
 
 const (
@@ -93,7 +95,7 @@ type ClusterStateFeederFactory struct {
 	ControllerFetcher   controllerfetcher.ControllerFetcher
 	RecommenderName     string
 	IgnoredNamespaces   []string
-	VpaObjectNamespace  string
+	VpaObjectNamespaces []string
 	podsToDelete        []model.PodID
 }
 
@@ -112,7 +114,7 @@ func (m ClusterStateFeederFactory) Make() *clusterStateFeeder {
 		controllerFetcher:   m.ControllerFetcher,
 		recommenderName:     m.RecommenderName,
 		ignoredNamespaces:   m.IgnoredNamespaces,
-		vpaObjectNamespace:  m.VpaObjectNamespace,
+		vpaObjectNamespaces: m.VpaObjectNamespaces,
 		podsToDelete:        m.podsToDelete,
 	}
 }
@@ -169,8 +171,8 @@ func watchEvictionEvents(evictedEventChan <-chan watch.Event, observer oom.Obser
 	}
 }
 
-// Creates clients watching pods: PodLister (listing only not terminated pods).
-func newPodClients(kubeClient kube_client.Interface, resourceEventHandler cache.ResourceEventHandler, namespace string, stopCh <-chan struct{}) listersv1.PodLister {
+// Creates a client watching pods in one namespace: an Indexer holding only not terminated pods.
+func newPodClients(kubeClient kube_client.Interface, resourceEventHandler cache.ResourceEventHandler, namespace string, stopCh <-chan struct{}) cache.Indexer {
 	// We are interested in pods which are Running or Unknown (in case the pod is
 	// running but there are some transient errors we don't want to delete it from
 	// our model).
@@ -195,20 +197,24 @@ func newPodClients(kubeClient kube_client.Interface, resourceEventHandler cache.
 		klog.ErrorS(nil, "Expected Indexer, but got a Store that does not implement Indexer")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
-	podLister := listersv1.NewPodLister(indexer)
 	go controller.Run(stopCh)
 	if !cache.WaitForCacheSync(stopCh, controller.HasSynced) {
 		klog.ErrorS(nil, "Failed to sync Pod cache during initialization")
 	}
-	return podLister
+	return indexer
 }
 
 // NewPodListerAndOOMObserver creates pair of pod lister and OOM observer.
-func NewPodListerAndOOMObserver(ctx context.Context, kubeClient kube_client.Interface, namespace string, stopCh <-chan struct{}) (listersv1.PodLister, oom.Observer) {
+// It starts one pod informer and one eviction event watch per namespace.
+// Use []string{corev1.NamespaceAll} to select all namespaces.
+func NewPodListerAndOOMObserver(ctx context.Context, kubeClient kube_client.Interface, namespaces []string, stopCh <-chan struct{}) (listersv1.PodLister, oom.Observer) {
 	oomObserver := oom.NewObserver()
-	podLister := newPodClients(kubeClient, oomObserver, namespace, stopCh)
-	WatchEvictionEventsWithRetries(ctx, kubeClient, oomObserver, namespace)
-	return podLister, oomObserver
+	indexers := make(map[string]cache.Indexer, len(namespaces))
+	for _, namespace := range namespaces {
+		indexers[namespace] = newPodClients(kubeClient, oomObserver, namespace, stopCh)
+		WatchEvictionEventsWithRetries(ctx, kubeClient, oomObserver, namespace)
+	}
+	return listersv1.NewPodLister(multinamespace.NewIndexer(indexers)), oomObserver
 }
 
 type clusterStateFeeder struct {
@@ -224,7 +230,7 @@ type clusterStateFeeder struct {
 	controllerFetcher   controllerfetcher.ControllerFetcher
 	recommenderName     string
 	ignoredNamespaces   []string
-	vpaObjectNamespace  string
+	vpaObjectNamespaces []string
 	podsToDelete        []model.PodID
 }
 
@@ -312,10 +318,10 @@ func (feeder *clusterStateFeeder) GarbageCollectCheckpoints(ctx context.Context)
 	var errs error
 	for _, checkpoint := range checkpointList {
 		// Skip the checkpoint if any of the following conditions are true:
-		// 1. `vpaObjectNamespace` is set and doesn't match the checkpoint's namespace.
+		// 1. `vpaObjectNamespaces` is set, does not select all namespaces, and doesn't match the checkpoint's namespace.
 		// 2. `ignoredNamespaces` is set and contains the checkpoint's namespace.
 		if feeder.shouldIgnoreNamespace(checkpoint.Namespace) {
-			klog.V(3).InfoS("Skipping checkpoint; its namespace does not meet cleanup criteria", "checkpoint", klog.KObj(checkpoint), "vpaObjectNamespace", feeder.vpaObjectNamespace, "ignoredNamespaces", feeder.ignoredNamespaces)
+			klog.V(3).InfoS("Skipping checkpoint; its namespace does not meet cleanup criteria", "checkpoint", klog.KObj(checkpoint), "vpaObjectNamespaces", feeder.vpaObjectNamespaces, "ignoredNamespaces", feeder.ignoredNamespaces)
 			continue
 		}
 		vpaID := model.VpaID{Namespace: checkpoint.Namespace, VpaName: checkpoint.Spec.VPAObjectName}
@@ -331,8 +337,8 @@ func (feeder *clusterStateFeeder) GarbageCollectCheckpoints(ctx context.Context)
 }
 
 func (feeder *clusterStateFeeder) shouldIgnoreNamespace(namespace string) bool {
-	// 1. `vpaObjectNamespace` is set but doesn't match the current namespace.
-	if feeder.vpaObjectNamespace != "" && namespace != feeder.vpaObjectNamespace {
+	// 1. `vpaObjectNamespaces` is set, does not select all namespaces, and doesn't contain the current namespace.
+	if !common.AllNamespaces(feeder.vpaObjectNamespaces) && !slices.Contains(feeder.vpaObjectNamespaces, namespace) {
 		return true
 	}
 	// 2. `ignoredNamespaces` is set, and the current namespace is in the list.

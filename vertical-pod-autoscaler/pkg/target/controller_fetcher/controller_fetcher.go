@@ -34,13 +34,14 @@ import (
 	"k8s.io/client-go/discovery"
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/informers"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/cache"
 	klog "k8s.io/klog/v2"
+
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 )
 
 type wellKnownController string
@@ -112,7 +113,7 @@ func (f *controllerFetcher) Start(ctx context.Context, loopPeriod time.Duration)
 }
 
 // NewControllerFetcher returns a new instance of controllerFetcher
-func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface, factory informers.SharedInformerFactory, betweenRefreshes, lifeTime time.Duration, jitterFactor float64, stopCh <-chan struct{}) *controllerFetcher {
+func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface, factories *multinamespace.Factories, betweenRefreshes, lifeTime time.Duration, jitterFactor float64, stopCh <-chan struct{}) *controllerFetcher {
 	discoveryClient, err := discovery.NewDiscoveryClientForConfig(config)
 	if err != nil {
 		klog.ErrorS(err, "Could not create discoveryClient")
@@ -127,13 +128,13 @@ func NewControllerFetcher(config *rest.Config, kubeClient kube_client.Interface,
 	}, discoveryResetPeriod, stopCh)
 
 	informersMap := map[wellKnownController]cache.SharedIndexInformer{
-		daemonSet:             factory.Apps().V1().DaemonSets().Informer(),
-		deployment:            factory.Apps().V1().Deployments().Informer(),
-		replicaSet:            factory.Apps().V1().ReplicaSets().Informer(),
-		statefulSet:           factory.Apps().V1().StatefulSets().Informer(),
-		replicationController: factory.Core().V1().ReplicationControllers().Informer(),
-		job:                   factory.Batch().V1().Jobs().Informer(),
-		cronJob:               factory.Batch().V1().CronJobs().Informer(),
+		daemonSet:             factories.Informer(multinamespace.DaemonSets),
+		deployment:            factories.Informer(multinamespace.Deployments),
+		replicaSet:            factories.Informer(multinamespace.ReplicaSets),
+		statefulSet:           factories.Informer(multinamespace.StatefulSets),
+		replicationController: factories.Informer(multinamespace.ReplicationControllers),
+		job:                   factories.Informer(multinamespace.Jobs),
+		cronJob:               factories.Informer(multinamespace.CronJobs),
 	}
 
 	scaleNamespacer := scale.New(restClient, mapper, dynamic.LegacyAPIPathResolverFunc, resolver)

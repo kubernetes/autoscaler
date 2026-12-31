@@ -29,6 +29,7 @@ import (
 	typedadmregv1 "k8s.io/client-go/kubernetes/typed/admissionregistration/v1"
 	"k8s.io/klog/v2"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/common"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/config"
 )
 
@@ -126,7 +127,7 @@ func selfRegistration(clientset kubernetes.Interface, caCert []byte, webHookDela
 	registerClientConfig.CABundle = caCert
 
 	ignoredNamespaces := cfg.CommonFlags.IgnoredNamespaces()
-	selectedNamespace := cfg.CommonFlags.VpaObjectNamespace
+	selectedNamespaces := cfg.CommonFlags.VpaObjectNamespaces()
 	var namespaceSelector metav1.LabelSelector
 	if len(ignoredNamespaces) > 0 {
 		namespaceSelector = metav1.LabelSelector{
@@ -138,13 +139,13 @@ func selfRegistration(clientset kubernetes.Interface, caCert []byte, webHookDela
 				},
 			},
 		}
-	} else if len(selectedNamespace) > 0 {
+	} else if !common.AllNamespaces(selectedNamespaces) {
 		namespaceSelector = metav1.LabelSelector{
 			MatchExpressions: []metav1.LabelSelectorRequirement{
 				{
 					Key:      "kubernetes.io/metadata.name",
 					Operator: metav1.LabelSelectorOpIn,
-					Values:   []string{selectedNamespace},
+					Values:   selectedNamespaces,
 				},
 			},
 		}

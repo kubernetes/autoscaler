@@ -87,7 +87,7 @@ func TestNewPrometheusHistoryProviderConfig(t *testing.T) {
 				CtrPodNameLabel:        "container_pod",
 				CtrNameLabel:           "container",
 				CadvisorMetricsJobName: "cadvisor-job",
-				Namespace:              "vpa-namespace",
+				Namespaces:             []string{"vpa-namespace"},
 				CPUMetricName:          "custom_cpu_metric",
 				MemoryMetricName:       "custom_memory_metric",
 				Authentication: history.PrometheusCredentials{

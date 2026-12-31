@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/informers"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -54,6 +53,7 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/updater/restriction"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/updater/utils"
 	metrics_updater "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics/updater"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
@@ -116,8 +116,8 @@ type updater struct {
 func NewUpdater(
 	kubeClient kube_client.Interface,
 	vpaClient *vpa_clientset.Clientset,
-	kubeInformerFactory informers.SharedInformerFactory,
-	podInformerFactory informers.SharedInformerFactory,
+	kubeInformerFactory *multinamespace.Factories,
+	podInformerFactory *multinamespace.Factories,
 	minReplicasForEviction int,
 	evictionRateLimit float64,
 	evictionRateBurst int,
@@ -135,7 +135,7 @@ func NewUpdater(
 	selectorFetcher target.VpaTargetSelectorFetcher,
 	controllerFetcher controllerfetcher.ControllerFetcher,
 	priorityProcessor priority.PriorityProcessor,
-	namespace string,
+	namespaces []string,
 	ignoredNamespaces []string,
 	patchCalculators []patch.Calculator,
 ) (Updater, error) {
@@ -151,10 +151,11 @@ func NewUpdater(
 		inPlaceSkipDisruptionBudget,
 	)
 
-	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), namespace)
+	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), namespaces)
+	podInformer := podInformerFactory.Informer(multinamespace.Pods)
 	u := &updater{
 		vpaIndexer:                   vpaIndexer,
-		podLister:                    podInformerFactory.Core().V1().Pods().Lister(),
+		podLister:                    listersv1.NewPodLister(podInformer.GetIndexer()),
 		eventRecorder:                newEventRecorder(kubeClient),
 		restrictionFactory:           factory,
 		recommendationProcessor:      recommendationProcessor,
@@ -178,7 +179,7 @@ func NewUpdater(
 		evictAfterOOMThreshold:     evictAfterOOMThreshold,
 	}
 	if features.Enabled(features.CPUStartupBoost) {
-		u.podInformer = podInformerFactory.Core().V1().Pods().Informer()
+		u.podInformer = podInformer
 		u.cpuStartupBoostQueue = workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](100*time.Millisecond, 1000*time.Second),
 			workqueue.TypedRateLimitingQueueConfig[string]{

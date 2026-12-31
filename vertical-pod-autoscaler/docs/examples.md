@@ -132,9 +132,11 @@ Note that this doesn't prevent scaling down entirely, as Pods may get recreated 
  By default the VPA will run against all namespaces. You can limit that behaviour by setting the following options:
 
 1. `ignored-vpa-object-namespaces` - A comma separated list of namespaces to ignore
-1. `vpa-object-namespace` - A single namespace to monitor
+1. `vpa-object-namespace` - A comma-separated list of namespaces to monitor
 
 These options cannot be used together and are mutually exclusive.
+
+Each namespace in `vpa-object-namespace` adds one list/watch per resource type in each component. With many namespaces, a cluster-wide install with `--ignored-vpa-object-namespaces` can be cheaper.
 
 ## Setting the webhook failurePolicy
 

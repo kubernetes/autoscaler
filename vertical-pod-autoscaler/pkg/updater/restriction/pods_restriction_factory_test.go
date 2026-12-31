@@ -37,6 +37,7 @@ import (
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/updater/utils"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/annotations"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
@@ -773,7 +774,7 @@ func getRestrictionFactory(rc *corev1.ReplicationController, rs *appsv1.ReplicaS
 
 	return &PodsRestrictionFactoryImpl{
 		client:                      kubeClient,
-		informerFactory:             informerFactory,
+		informerFactory:             multinamespace.FromFactory(informerFactory),
 		minReplicas:                 minReplicas,
 		evictionToleranceFraction:   evictionToleranceFraction,
 		clock:                       clock,

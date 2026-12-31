@@ -45,6 +45,7 @@ import (
 	recommender_config "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/config"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/routines"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/metrics"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/multinamespace"
 )
 
 func loadCRDs(path string) ([]*apiextensionsv1.CustomResourceDefinition, error) {
@@ -169,7 +170,7 @@ func recommenderSetup(t *testing.T, recommenderConfig *recommender_config.Recomm
 		config,
 		clientSet,
 		vpaClient,
-		informers,
+		multinamespace.FromFactory(informers),
 		recommenderConfig,
 		healthCheck,
 		stopCh,
