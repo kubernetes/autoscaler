@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -181,22 +182,27 @@ func TestNodeGroup_IncreaseSize(t *testing.T) {
 }
 
 func TestNodeGroup_DecreaseTargetSize(t *testing.T) {
-	t.Run("successful decrease", func(t *testing.T) {
+	t.Run("decrease to existing nodes uses current pool size", func(t *testing.T) {
 		client := new(mockClient)
-		pool := scalewaygo.Pool{
-			ID:        "pool-1",
-			ClusterID: "test-cluster",
-			Size:      5,
-			MinSize:   1,
-			MaxSize:   10,
-			Status:    scalewaygo.PoolStatusReady,
+		ctx := t.Context()
+		pool := createTestPool("pool-1", true, 5, 1, 10)
+		current := createTestPool(pool.ID, true, 6, 1, 10)
+		other := createTestPool("pool-2", true, 2, 1, 10)
+		nodes := []scalewaygo.Node{
+			{PoolID: pool.ID, Status: scalewaygo.NodeStatusReady},
+			{PoolID: pool.ID, Status: scalewaygo.NodeStatusReady},
+			{PoolID: pool.ID, Status: scalewaygo.NodeStatusStarting},
+			{PoolID: pool.ID, Status: scalewaygo.NodeStatusDeleted},
+			{PoolID: other.ID, Status: scalewaygo.NodeStatusReady},
 		}
 
-		updatedPool := pool
+		updatedPool := current
 		updatedPool.Size = 3
 		updatedPool.Status = scalewaygo.PoolStatusScaling
 
-		client.On("UpdatePool", mock.Anything, "pool-1", 3).Return(updatedPool, nil)
+		client.On("ListPools", ctx, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Pool{other, current}, nil)
+		client.On("ListNodes", ctx, pool.ClusterID).Return(time.Duration(0), nodes, nil)
+		client.On("UpdatePool", ctx, "pool-1", 3).Return(updatedPool, nil)
 
 		ng := &NodeGroup{
 			Client: client,
@@ -204,11 +210,35 @@ func TestNodeGroup_DecreaseTargetSize(t *testing.T) {
 			nodes:  make(map[string]*scalewaygo.Node),
 		}
 
-		err := ng.DecreaseTargetSize(context.Background(), -2)
+		err := ng.DecreaseTargetSize(ctx, -3)
 		require.NoError(t, err)
 		assert.Equal(t, 3, ng.pool.Size)
 		assert.Equal(t, scalewaygo.PoolStatusScaling, ng.pool.Status)
 
+		client.AssertExpectations(t)
+	})
+
+	t.Run("timed out scale up partially fulfilled", func(t *testing.T) {
+		client := new(mockClient)
+		client.Test(t)
+		pool := createTestPool("pool-1", true, 8, 1, 10)
+		nodes := make([]scalewaygo.Node, 7)
+		for i := range nodes {
+			nodes[i] = createTestNode(fmt.Sprintf("node-%d", i), pool.ID, fmt.Sprintf("scaleway://fr-par-1/%d", i), scalewaygo.NodeStatusReady)
+		}
+
+		// The scale-up request still holds the group from before the last two nodes joined.
+		ng := &NodeGroup{Client: client, pool: pool, nodes: make(map[string]*scalewaygo.Node)}
+		for _, node := range nodes[:5] {
+			ng.nodes[node.ProviderID] = &node
+		}
+		client.On("ListPools", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Pool{pool}, nil)
+		client.On("ListNodes", mock.Anything, pool.ClusterID).Return(time.Duration(0), nodes, nil)
+
+		err := ng.DecreaseTargetSize(t.Context(), -3)
+
+		require.ErrorContains(t, err, "7 existing nodes")
+		assert.Equal(t, pool, ng.pool)
 		client.AssertExpectations(t)
 	})
 
@@ -240,47 +270,67 @@ func TestNodeGroup_DecreaseTargetSize(t *testing.T) {
 		assert.Contains(t, err.Error(), "delta must be strictly negative")
 	})
 
-	t.Run("below min size", func(t *testing.T) {
-		ng := &NodeGroup{
-			pool: scalewaygo.Pool{
-				Size:    5,
-				MinSize: 3,
-				MaxSize: 10,
-			},
-		}
+	for _, tc := range []struct {
+		name    string
+		pools   []scalewaygo.Pool
+		wantErr string
+	}{
+		{
+			name:    "below current min size",
+			pools:   []scalewaygo.Pool{createTestPool("pool-1", true, 5, 3, 10)},
+			wantErr: "size decrease is too large",
+		},
+		{
+			name:    "negative target size",
+			pools:   []scalewaygo.Pool{createTestPool("pool-1", true, 2, 0, 10)},
+			wantErr: "size cannot be negative",
+		},
+		{
+			name:    "pool missing",
+			pools:   []scalewaygo.Pool{createTestPool("pool-2", true, 5, 1, 10)},
+			wantErr: "pool pool-1 not found",
+		},
+		{
+			name:    "autoscaling disabled",
+			pools:   []scalewaygo.Pool{createTestPool("pool-1", false, 5, 1, 10)},
+			wantErr: "autoscaling is disabled",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := new(mockClient)
+			pool := createTestPool("pool-1", true, 5, 1, 10)
+			client.On("ListPools", mock.Anything, pool.ClusterID).Return(time.Duration(0), tc.pools, nil)
+			ng := &NodeGroup{Client: client, pool: pool}
 
-		// 5 + (-3) = 2, which is below min (3) but not negative
-		err := ng.DecreaseTargetSize(context.Background(), -3)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "size decrease is too large")
+			require.ErrorContains(t, ng.DecreaseTargetSize(t.Context(), -3), tc.wantErr)
+			client.AssertExpectations(t)
+		})
+	}
+
+	t.Run("pool lookup failed", func(t *testing.T) {
+		client := new(mockClient)
+		pool := createTestPool("pool-1", true, 5, 1, 10)
+		client.On("ListPools", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Pool{}, scalewaygo.ErrServerSide)
+		ng := &NodeGroup{Client: client, pool: pool}
+
+		require.ErrorIs(t, ng.DecreaseTargetSize(t.Context(), -2), scalewaygo.ErrServerSide)
 	})
 
-	t.Run("negative target size", func(t *testing.T) {
-		ng := &NodeGroup{
-			pool: scalewaygo.Pool{
-				Size:    2,
-				MinSize: 0,
-				MaxSize: 10,
-			},
-		}
+	t.Run("node lookup failed", func(t *testing.T) {
+		client := new(mockClient)
+		pool := createTestPool("pool-1", true, 5, 1, 10)
+		client.On("ListPools", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Pool{pool}, nil)
+		client.On("ListNodes", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Node{}, scalewaygo.ErrServerSide)
+		ng := &NodeGroup{Client: client, pool: pool}
 
-		// Attempting to decrease by more than current size would result in negative
-		// 2 + (-5) = -3
-		err := ng.DecreaseTargetSize(context.Background(), -5)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "size cannot be negative")
+		require.ErrorIs(t, ng.DecreaseTargetSize(t.Context(), -2), scalewaygo.ErrServerSide)
 	})
 
 	t.Run("API error", func(t *testing.T) {
 		client := new(mockClient)
-		pool := scalewaygo.Pool{
-			ID:        "pool-1",
-			ClusterID: "test-cluster",
-			Size:      5,
-			MinSize:   1,
-			MaxSize:   10,
-		}
-
+		pool := createTestPool("pool-1", true, 5, 1, 10)
+		client.On("ListPools", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Pool{pool}, nil)
+		client.On("ListNodes", mock.Anything, pool.ClusterID).Return(time.Duration(0), []scalewaygo.Node{}, nil)
 		client.On("UpdatePool", mock.Anything, "pool-1", 3).Return(
 			scalewaygo.Pool{},
 			fmt.Errorf("API error"),
