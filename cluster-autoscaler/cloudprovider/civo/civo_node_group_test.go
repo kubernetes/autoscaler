@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	apiv1 "k8s.io/api/core/v1"
 	civocloud "k8s.io/autoscaler/cluster-autoscaler/cloudprovider/civo/civo-cloud-sdk-go"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
@@ -196,11 +197,15 @@ func TestNodeGroup_DecreaseTargetSize(t *testing.T) {
 		).Once()
 
 		ng := testNodeGroup(client, &civocloud.KubernetesPool{
+			ID:    "1",
 			Count: numberOfNodes,
 		}, 1, 10)
 
 		delta := -2
 
+		client.On("ListKubernetesClusterPools", ng.clusterID).Return(
+			[]civocloud.KubernetesPool{*ng.nodePool}, nil,
+		).Once()
 		newCount := numberOfNodes + delta
 		client.On("UpdateKubernetesClusterPool",
 			ng.clusterID,
@@ -272,14 +277,92 @@ func TestNodeGroup_DecreaseTargetSize(t *testing.T) {
 		).Once()
 
 		ng := testNodeGroup(client, &civocloud.KubernetesPool{
+			ID:    "1",
 			Count: numberOfNodes,
 		}, 1, 5)
 
+		client.On("ListKubernetesClusterPools", ng.clusterID).Return(
+			[]civocloud.KubernetesPool{*ng.nodePool}, nil,
+		).Once()
 		exp := fmt.Errorf("size decrease is too small. current: %d desired: %d min: %d",
 			numberOfNodes, numberOfNodes+delta, ng.MinSize(context.Background()))
 		err := ng.DecreaseTargetSize(context.Background(), delta)
 		assert.EqualError(t, err, exp.Error(), "size decrease is too small")
 	})
+
+	t.Run("decrease to existing nodes", func(t *testing.T) {
+		client := &civoClientMock{}
+		client.On("FindInstanceSizes", "").Return(
+			&civocloud.InstanceSize{
+				Name:     "small",
+				CPUCores: 1,
+			}, nil,
+		).Once()
+
+		ng := testNodeGroup(client, &civocloud.KubernetesPool{
+			ID:        "1",
+			Count:     8,
+			Instances: activeInstances(5),
+		}, 1, 10)
+
+		client.On("ListKubernetesClusterPools", ng.clusterID).Return(
+			[]civocloud.KubernetesPool{
+				{ID: "1", Count: 8, Instances: activeInstances(7)},
+			}, nil,
+		).Once()
+		client.On("UpdateKubernetesClusterPool",
+			ng.clusterID,
+			ng.id,
+			&civocloud.KubernetesClusterPoolUpdateConfig{
+				Count:  7,
+				Region: "test",
+			},
+		).Return(
+			&civocloud.KubernetesPool{Count: 7},
+			nil,
+		).Once()
+
+		err := ng.DecreaseTargetSize(context.Background(), -1)
+		assert.NoError(t, err)
+		assert.Equal(t, 7, ng.nodePool.Count)
+	})
+
+	t.Run("decrease below existing nodes", func(t *testing.T) {
+		client := &civoClientMock{}
+		client.On("FindInstanceSizes", "").Return(
+			&civocloud.InstanceSize{
+				Name:     "small",
+				CPUCores: 1,
+			}, nil,
+		).Once()
+
+		// Snapshot taken right after a +3 scale-up, before the new
+		// instances showed up.
+		ng := testNodeGroup(client, &civocloud.KubernetesPool{
+			ID:        "1",
+			Count:     8,
+			Instances: activeInstances(5),
+		}, 1, 10)
+
+		// Two of the three requested nodes have joined since then.
+		client.On("ListKubernetesClusterPools", ng.clusterID).Return(
+			[]civocloud.KubernetesPool{
+				{ID: "1", Count: 8, Instances: activeInstances(7)},
+			}, nil,
+		).Once()
+
+		err := ng.DecreaseTargetSize(context.Background(), -3)
+		assert.EqualError(t, err, "attempt to delete existing nodes. current: 8 desired: 5 existing: 7")
+		client.AssertNotCalled(t, "UpdateKubernetesClusterPool", mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func activeInstances(n int) []civocloud.KubernetesInstance {
+	instances := make([]civocloud.KubernetesInstance, n)
+	for i := range instances {
+		instances[i] = civocloud.KubernetesInstance{ID: fmt.Sprintf("instance-%d", i), Status: "ACTIVE"}
+	}
+	return instances
 }
 
 func TestNodeGroup_DeleteNodes(t *testing.T) {
