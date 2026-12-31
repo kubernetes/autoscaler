@@ -421,6 +421,21 @@ func TestControllerFetcher(t *testing.T) {
 			} else {
 				assert.Equal(t, tc.expectedError, err)
 			}
+
+			if tc.key != nil {
+				valTop, found, valErr := f.FindTopMostWellKnownOrScalableValue(context.Background(), *tc.key)
+				if tc.expectedKey == nil {
+					assert.False(t, found)
+				} else {
+					assert.True(t, found)
+					assert.Equal(t, *tc.expectedKey, valTop)
+				}
+				if tc.expectedError == nil {
+					assert.NoError(t, valErr)
+				} else {
+					assert.Equal(t, tc.expectedError, valErr)
+				}
+			}
 		})
 	}
 }
