@@ -66,12 +66,13 @@ func TestAddEvictedPod(t *testing.T) {
 
 func TestInitCountersAreZero(t *testing.T) {
 	testCases := []struct {
-		desc         string
-		vpaSize      int
-		mode         vpa_types.UpdateMode
-		log2         string
-		vpaName      string
-		vpaNamespace string
+		desc                   string
+		vpaSize                int
+		mode                   vpa_types.UpdateMode
+		log2                   string
+		vpaName                string
+		vpaNamespace           string
+		wantInfeasibleSkipInit bool
 	}{
 		{
 			desc:         "VPA size 5, mode Recreate",
@@ -89,12 +90,30 @@ func TestInitCountersAreZero(t *testing.T) {
 			vpaName:      "vpa-10",
 			vpaNamespace: "vpa-ns-10",
 		},
+		{
+			desc:         "VPA size 4, mode InPlaceOrRecreate",
+			vpaSize:      4,
+			mode:         vpa_types.UpdateModeInPlaceOrRecreate,
+			log2:         "2",
+			vpaName:      "vpa-4",
+			vpaNamespace: "vpa-ns-4",
+		},
+		{
+			desc:                   "VPA size 8, mode InPlace",
+			vpaSize:                8,
+			mode:                   vpa_types.UpdateModeInPlace,
+			log2:                   "3",
+			vpaName:                "vpa-8",
+			vpaNamespace:           "vpa-ns-8",
+			wantInfeasibleSkipInit: true,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
 			t.Cleanup(evictedCount.Reset)
 			t.Cleanup(inPlaceUpdatedCount.Reset)
+			t.Cleanup(inPlaceInfeasibleCachedCount.Reset)
 			InitCounters(tc.vpaSize, tc.vpaName, tc.vpaNamespace, tc.mode)
 
 			evictedVal := testutil.ToFloat64(evictedCount.WithLabelValues(tc.log2, string(tc.mode), tc.vpaName, tc.vpaNamespace))
@@ -105,6 +124,20 @@ func TestInitCountersAreZero(t *testing.T) {
 			inPlaceVal := testutil.ToFloat64(inPlaceUpdatedCount.WithLabelValues(tc.log2, tc.vpaName, tc.vpaNamespace))
 			if inPlaceVal != 0 {
 				t.Errorf("Expected inPlaceUpdatedCount to be 0 after init got %v", inPlaceVal)
+			}
+
+			wantSeries := 0
+			if tc.wantInfeasibleSkipInit {
+				wantSeries = 1
+			}
+			if gotSeries := testutil.CollectAndCount(inPlaceInfeasibleCachedCount); gotSeries != wantSeries {
+				t.Errorf("Expected %d inPlaceInfeasibleCachedCount series after init, got %d", wantSeries, gotSeries)
+			}
+			if tc.wantInfeasibleSkipInit {
+				infeasibleSkipVal := testutil.ToFloat64(inPlaceInfeasibleCachedCount.WithLabelValues(tc.log2, tc.vpaName, tc.vpaNamespace))
+				if infeasibleSkipVal != 0 {
+					t.Errorf("Expected inPlaceInfeasibleCachedCount to be 0 after init got %v", infeasibleSkipVal)
+				}
 			}
 		})
 	}

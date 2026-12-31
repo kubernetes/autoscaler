@@ -252,6 +252,9 @@ func InitCounters(vpaSize int, vpaName string, vpaNamespace string, mode vpa_typ
 	log2 := strconv.Itoa(metrics.GetVpaSizeLog2(vpaSize))
 	evictedCount.WithLabelValues(log2, string(mode), vpaName, vpaNamespace).Add(0)
 	inPlaceUpdatedCount.WithLabelValues(log2, vpaName, vpaNamespace).Add(0)
+	if mode == vpa_types.UpdateModeInPlace {
+		inPlaceInfeasibleCachedCount.WithLabelValues(log2, vpaName, vpaNamespace).Add(0)
+	}
 }
 
 // RecordFailedEviction increases the counter of failed eviction attempts by given VPA size, name, namespace, update mode and reason
