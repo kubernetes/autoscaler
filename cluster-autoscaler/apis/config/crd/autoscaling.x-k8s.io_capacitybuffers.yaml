@@ -177,8 +177,11 @@ spec:
             properties:
               conditions:
                 description: |-
-                  Conditions provide a standard mechanism for reporting the buffer's state,
-                  including its health and provisioning lifecycle.
+                  Conditions provide a standard mechanism for reporting the buffer's state.
+                  The "Active" condition indicates if the buffer is valid and can be served
+                  as configured. The "Provisioned" condition indicates if all of the capacity
+                  the buffer asks for is ready. Implementations may set other conditions of
+                  their own.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -261,8 +264,10 @@ spec:
                   utilized.
                 type: string
               readyReplicas:
-                description: ReadyReplicas is the number of buffer chunks schedulable
-                  on existing nodes.
+                description: |-
+                  ReadyReplicas is the number of buffer chunks that fit on ready capacity, as
+                  defined by the buffer's provisioning strategy. For the active-capacity
+                  strategy, that is nodes that are initialized and ready to run pods.
                 format: int32
                 type: integer
               replicas:
