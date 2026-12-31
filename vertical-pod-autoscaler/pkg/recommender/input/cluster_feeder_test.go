@@ -519,6 +519,26 @@ func TestClusterStateFeeder_LoadPods_ContainerTracking(t *testing.T) {
 	assert.Equal(t, len(feeder.clusterState.Pods()[podWithoutInitContainersID].InitContainers), 0)
 }
 
+func TestClusterStateFeeder_LoadPods_ExtraNodeAllocatable(t *testing.T) {
+	podID := model.PodID{Namespace: "default", PodName: "pod"}
+	extraNodeAllocatable := model.Resources{model.ResourceCPU: 4000, model.ResourceMemory: 4 * 1024 * 1024 * 1024}
+	container := newTestContainerSpec(podID, "container", 500, 512*1024*1024)
+	container.ExtraNodeAllocatable = extraNodeAllocatable
+	pod := newTestPodSpec(podID, []spec.BasicContainerSpec{container}, nil)
+	feeder := clusterStateFeeder{
+		specClient:   &testSpecClient{pods: []*spec.BasicPodSpec{pod}},
+		clusterState: model.NewClusterState(testGcPeriod),
+	}
+
+	feeder.LoadPods()
+	assert.Equal(t, extraNodeAllocatable, feeder.clusterState.GetContainer(container.ID).ExtraNodeAllocatable)
+
+	// The container no longer has extra node allocatable resources.
+	pod.Containers[0].ExtraNodeAllocatable = nil
+	feeder.LoadPods()
+	assert.Nil(t, feeder.clusterState.GetContainer(container.ID).ExtraNodeAllocatable)
+}
+
 func TestClusterStateFeeder_LoadPods_PodDeletion(t *testing.T) {
 	pod1ID := model.PodID{Namespace: "default", PodName: "Pod1"}
 	pod1 := newTestPodSpec(pod1ID, nil, nil)

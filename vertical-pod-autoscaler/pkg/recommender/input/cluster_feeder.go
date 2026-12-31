@@ -463,6 +463,9 @@ func (feeder *clusterStateFeeder) LoadPods() {
 			if err = feeder.clusterState.AddOrUpdateContainer(container.ID, container.Request); err != nil {
 				klog.V(0).InfoS("Failed to add container", "container", container.ID, "error", err)
 			}
+			if containerState := feeder.clusterState.GetContainer(container.ID); containerState != nil {
+				containerState.ExtraNodeAllocatable = container.ExtraNodeAllocatable
+			}
 		}
 		initContainerNames := make([]string, 0, len(pod.InitContainers))
 		for _, initContainer := range pod.InitContainers {

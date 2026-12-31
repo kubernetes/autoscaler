@@ -46,6 +46,15 @@ const (
 	// CPUStartupBoost enables the CPU startup boost feature.
 	CPUStartupBoost featuregate.Feature = "CPUStartupBoost"
 
+	// alpha: v1.9.0
+	// components: recommender
+
+	// ExtraNodeAllocatableResources makes VPA take the extra node allocatable
+	// resources of a pod into account (pod.status.extraNodeAllocatableResources,
+	// KEP-5517), see "DRA Node Allocatable Resources" in docs/features.md.
+	// Requires the DRANodeAllocatableResources feature gate to be enabled on the cluster.
+	ExtraNodeAllocatableResources featuregate.Feature = "ExtraNodeAllocatableResources"
+
 	// alpha: v1.5.0
 	// components: admission-controller, recommender, updater
 

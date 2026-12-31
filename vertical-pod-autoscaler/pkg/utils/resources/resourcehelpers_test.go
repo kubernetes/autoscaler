@@ -28,6 +28,13 @@ import (
 )
 
 func TestContainerRequestsAndLimits(t *testing.T) {
+	// The kubelet reports 3450m for a spec request of 1450m and 2 CPUs of
+	// per-container extra requests.
+	statusWithExtra := test.ContainerStatus().WithName("container").
+		WithCPURequest(resource.MustParse("3450m")).
+		WithMemRequest(resource.MustParse("30Mi")).Get()
+	runningStatusWithExtra := statusWithExtra
+	runningStatusWithExtra.State.Running = &corev1.ContainerStateRunning{}
 	testCases := []struct {
 		desc          string
 		containerName string
@@ -175,6 +182,42 @@ func TestContainerRequestsAndLimits(t *testing.T) {
 				corev1.ResourceCPU:    resource.MustParse("4"),
 				corev1.ResourceMemory: resource.MustParse("40Mi"),
 			},
+		},
+		{
+			desc:          "Extra node allocatable requests of a running container are subtracted from its CPU request",
+			containerName: "container",
+			pod: test.Pod().AddContainerStatus(runningStatusWithExtra).
+				WithExtraNodeAllocatableResources([]corev1.ExtraNodeAllocatableResource{
+					{Requests: test.Resources("2", ""), Limits: test.Resources("2", "")},
+					{ContainerName: "container", Requests: test.Resources("2", ""), Limits: test.Resources("2", "")},
+				}).Get(),
+			wantRequests: corev1.ResourceList{
+				corev1.ResourceCPU:    *resource.NewMilliQuantity(1450, resource.DecimalSI),
+				corev1.ResourceMemory: resource.MustParse("30Mi"),
+			},
+			wantLimits: corev1.ResourceList{},
+		},
+		{
+			desc:          "Extra node allocatable limits do not change the CPU request",
+			containerName: "container",
+			pod: test.Pod().AddContainerStatus(runningStatusWithExtra).
+				WithExtraNodeAllocatableResources([]corev1.ExtraNodeAllocatableResource{
+					{Requests: test.Resources("2", ""), Limits: test.Resources("2", "")},
+					{ContainerName: "container", Limits: test.Resources("2", "")},
+				}).Get(),
+			wantRequests: test.Resources("3450m", "30Mi"),
+			wantLimits:   corev1.ResourceList{},
+		},
+		{
+			desc:          "Nothing is subtracted for a container that is not running",
+			containerName: "container",
+			pod: test.Pod().AddContainerStatus(statusWithExtra).
+				WithExtraNodeAllocatableResources([]corev1.ExtraNodeAllocatableResource{
+					{Requests: test.Resources("2", ""), Limits: test.Resources("2", "")},
+					{ContainerName: "container", Requests: test.Resources("2", ""), Limits: test.Resources("2", "")},
+				}).Get(),
+			wantRequests: test.Resources("3450m", "30Mi"),
+			wantLimits:   corev1.ResourceList{},
 		},
 	}
 	for _, tc := range testCases {

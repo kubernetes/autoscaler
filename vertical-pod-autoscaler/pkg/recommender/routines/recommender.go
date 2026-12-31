@@ -146,6 +146,11 @@ func (r *recommender) UpdateVPAs() {
 	cnt := metrics_recommender.NewObjectCounter()
 	defer cnt.Observe()
 
+	// Must run after the pods are loaded and before the workers read the aggregations.
+	if features.Enabled(features.ExtraNodeAllocatableResources) {
+		r.clusterState.ComputeExtraNodeAllocatable()
+	}
+
 	// Create a channel to send VPA updates to workers
 	vpaUpdates := make(chan *vpaautoscalingv1.VerticalPodAutoscaler, len(r.clusterState.ObservedVPAs()))
 

@@ -80,6 +80,14 @@ type memoryConfidenceMultiplier struct {
 	confidenceInterval time.Duration
 }
 
+type cpuExtraNodeAllocatableEstimator struct {
+	baseEstimator CPUEstimator
+}
+
+type memoryExtraNodeAllocatableEstimator struct {
+	baseEstimator MemoryEstimator
+}
+
 type cpuMinResourceEstimator struct {
 	minResource   model.ResourceAmount
 	baseEstimator CPUEstimator
@@ -202,6 +210,27 @@ func (e *memoryConfidenceMultiplier) GetMemoryEstimation(s *model.AggregateConta
 	confidence := getConfidence(s, e.confidenceInterval)
 	base := e.baseEstimator.GetMemoryEstimation(s)
 	return model.ScaleResource(base, math.Pow(1.+e.multiplier/confidence, e.exponent))
+}
+
+// WithCPUExtraNodeAllocatable returns a CPUEstimator that subtracts the extra
+// node allocatable CPU from the estimation of baseEstimator, down to zero.
+func WithCPUExtraNodeAllocatable(baseEstimator CPUEstimator) CPUEstimator {
+	return &cpuExtraNodeAllocatableEstimator{baseEstimator}
+}
+
+// WithMemoryExtraNodeAllocatable is WithCPUExtraNodeAllocatable for memory.
+func WithMemoryExtraNodeAllocatable(baseEstimator MemoryEstimator) MemoryEstimator {
+	return &memoryExtraNodeAllocatableEstimator{baseEstimator}
+}
+
+func (e *cpuExtraNodeAllocatableEstimator) GetCPUEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	extra := s.MinExtraNodeAllocatable[model.ResourceCPU]
+	return model.ResourceAmountMax(e.baseEstimator.GetCPUEstimation(s)-extra, 0)
+}
+
+func (e *memoryExtraNodeAllocatableEstimator) GetMemoryEstimation(s *model.AggregateContainerState) model.ResourceAmount {
+	extra := s.MinExtraNodeAllocatable[model.ResourceMemory]
+	return model.ResourceAmountMax(e.baseEstimator.GetMemoryEstimation(s)-extra, 0)
 }
 
 // WithCPUMinResource returns a CPUEstimator that returns at least minResource

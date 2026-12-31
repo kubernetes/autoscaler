@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -472,6 +473,57 @@ func TestUpdateInitialDelayCondition(t *testing.T) {
 			assert.Equal(t, tc.expectStatus, condition.Status == "True")
 			assert.Equal(t, tc.expectReason, condition.Reason)
 			assert.Equal(t, tc.expectMessage, condition.Message)
+		})
+	}
+}
+
+// recordingPodResourceRecommender records the extra node allocatable resources
+// that the aggregations have when the recommendation is computed.
+type recordingPodResourceRecommender struct {
+	extra model.Resources
+}
+
+func (r *recordingPodResourceRecommender) GetRecommendedPodResources(containerNameToAggregateStateMap model.ContainerNameToAggregateStateMap) logic.RecommendedPodResources {
+	for _, state := range containerNameToAggregateStateMap {
+		r.extra = state.MinExtraNodeAllocatable
+	}
+	return logic.RecommendedPodResources{}
+}
+
+func TestUpdateVPAsComputesExtraNodeAllocatable(t *testing.T) {
+	extra := model.Resources{model.ResourceCPU: model.CPUAmountFromCores(4)}
+	testCases := []struct {
+		name        string
+		gateEnabled bool
+		want        model.Resources
+	}{
+		{name: "feature gate enabled", gateEnabled: true, want: extra},
+		{name: "feature gate disabled"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.ExtraNodeAllocatableResources, tc.gateEnabled)
+			clusterState := model.NewClusterState(time.Minute)
+			vpa := test.VerticalPodAutoscaler().WithName("test-vpa").WithNamespace("default").WithContainer("test-container").Get()
+			selector, err := labels.Parse("app=test")
+			assert.NoError(t, err)
+			assert.NoError(t, clusterState.AddOrUpdateVpa(vpa, selector))
+			clusterState.SetObservedVPAs([]*vpaautoscalingv1.VerticalPodAutoscaler{vpa})
+			containerID := model.ContainerID{PodID: model.PodID{Namespace: "default", PodName: "test-pod"}, ContainerName: "test-container"}
+			clusterState.AddOrUpdatePod(containerID.PodID, labels.Set{"app": "test"}, corev1.PodRunning)
+			assert.NoError(t, clusterState.AddOrUpdateContainer(containerID, model.Resources{}))
+			clusterState.GetContainer(containerID).ExtraNodeAllocatable = extra
+			podResourceRecommender := &recordingPodResourceRecommender{}
+			r := &recommender{
+				clusterState:           clusterState,
+				vpaClient:              vpa_fake.NewSimpleClientset(vpa).AutoscalingV1(), //nolint:staticcheck // https://github.com/kubernetes/autoscaler/issues/8954
+				podResourceRecommender: podResourceRecommender,
+				updateWorkerCount:      1,
+			}
+
+			r.UpdateVPAs()
+
+			assert.Equal(t, tc.want, podResourceRecommender.extra)
 		})
 	}
 }

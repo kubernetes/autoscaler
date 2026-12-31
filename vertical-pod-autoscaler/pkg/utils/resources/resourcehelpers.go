@@ -38,6 +38,16 @@ func ContainerRequestsAndLimits(containerName string, pod *corev1.Pod) (requests
 		metrics_resources.RecordGetResourcesCount(metrics_resources.ContainerStatus)
 		requests = cs.Resources.Requests.DeepCopy()
 		limits = cs.Resources.Limits.DeepCopy()
+		// VPA recommends the request in the spec, but the status has the CPU
+		// request from the spec plus the container specific extra CPU.
+		// Subtract it, or the updater sees a container that is larger than
+		// recommended and keeps updating it. The kubelet adds nothing to the
+		// memory request.
+		extra := containerSpecificExtraCPUInStatus(cs, pod)
+		if cpu, hasCPU := requests[corev1.ResourceCPU]; hasCPU && !extra.IsZero() {
+			cpu.Sub(*extra)
+			requests[corev1.ResourceCPU] = cpu
+		}
 		return requests, limits
 	}
 

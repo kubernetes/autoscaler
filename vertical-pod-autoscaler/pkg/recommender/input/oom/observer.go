@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 )
@@ -191,6 +192,11 @@ func (o *observer) OnUpdate(oldObj, newObj any) {
 		requests, _ := resourcehelpers.ContainerRequestsAndLimits(containerStatus.Name, oomPod)
 		if requests != nil {
 			memory = requests[corev1.ResourceMemory]
+		}
+		if features.Enabled(features.ExtraNodeAllocatableResources) {
+			// The container can use its extra node allocatable memory on top
+			// of its request before it runs out of memory.
+			memory.Add(resourcehelpers.ContainerExtraNodeAllocatableResources(containerStatus.Name, oomPod)[corev1.ResourceMemory])
 		}
 		oomInfo := OomInfo{
 			Timestamp: oomState.FinishedAt.UTC(),

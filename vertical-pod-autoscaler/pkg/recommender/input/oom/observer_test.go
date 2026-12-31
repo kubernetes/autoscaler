@@ -26,7 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 )
 
@@ -195,12 +197,22 @@ func TestOOMObserverOnUpdate(t *testing.T) {
 		}
 	}
 
+	// The container gets 4096 bytes of memory on top of its request.
+	setExtraNodeAllocatableMemory := func(pod *corev1.Pod) {
+		memory := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4096")}
+		pod.Status.ExtraNodeAllocatableResources = []corev1.ExtraNodeAllocatableResource{
+			{Requests: memory, Limits: memory},
+			{ContainerName: "Name11", Limits: memory},
+		}
+	}
+
 	testCases := []struct {
 		desc        string
 		oldPodYaml  string
 		newPodYaml  string
 		mutateOld   func(*corev1.Pod)
 		mutateNew   func(*corev1.Pod)
+		gateEnabled bool     // the ExtraNodeAllocatableResources feature gate
 		wantOOMInfo *OomInfo // nil => expect no OOM event
 	}{
 		{
@@ -227,6 +239,21 @@ func TestOOMObserverOnUpdate(t *testing.T) {
 			wantOOMInfo: wantOOM(2048),
 		},
 		{
+			desc:        "isNewOOM adds the extra node allocatable memory of the container to its request",
+			oldPodYaml:  runningPodYaml,
+			newPodYaml:  oomPodYaml,
+			mutateNew:   setExtraNodeAllocatableMemory,
+			gateEnabled: true,
+			wantOOMInfo: wantOOM(1024 + 4096),
+		},
+		{
+			desc:        "isNewOOM ignores extra node allocatable memory when the feature gate is disabled",
+			oldPodYaml:  runningPodYaml,
+			newPodYaml:  oomPodYaml,
+			mutateNew:   setExtraNodeAllocatableMemory,
+			wantOOMInfo: wantOOM(1024),
+		},
+		{
 			desc:        "Running -> Running with OOM lastState records a previous OOM",
 			oldPodYaml:  runningBeforeOOMRestartYaml,
 			newPodYaml:  runningAfterOOMRestartYaml,
@@ -239,6 +266,14 @@ func TestOOMObserverOnUpdate(t *testing.T) {
 			mutateOld:   setContainerStatusMemory("2048"),
 			mutateNew:   setContainerStatusMemory("4096"),
 			wantOOMInfo: wantOOM(2048),
+		},
+		{
+			desc:        "isPreviousOOM reads the extra node allocatable memory from oldPod, not newPod",
+			oldPodYaml:  runningBeforeOOMRestartYaml,
+			newPodYaml:  runningAfterOOMRestartYaml,
+			mutateOld:   setExtraNodeAllocatableMemory,
+			gateEnabled: true,
+			wantOOMInfo: wantOOM(1024 + 4096),
 		},
 		{
 			desc:        "Terminated non-OOM -> Terminated OOMKilled with restart records a new OOM",
@@ -274,6 +309,7 @@ func TestOOMObserverOnUpdate(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, features.MutableFeatureGate, features.ExtraNodeAllocatableResources, tc.gateEnabled)
 			oldPod := mustNewPod(t, tc.oldPodYaml)
 			newPod := mustNewPod(t, tc.newPodYaml)
 			if tc.mutateOld != nil {

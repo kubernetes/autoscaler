@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/recommender/model"
 	resourcehelpers "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/resources"
 )
@@ -47,6 +48,9 @@ type BasicContainerSpec struct {
 	Image string
 	// Currently requested resources for this container.
 	Request model.Resources
+	// Extra node allocatable resources of this container. Nil if it has none or
+	// if the ExtraNodeAllocatableResources feature gate is disabled.
+	ExtraNodeAllocatable model.Resources
 }
 
 // SpecClient provides information about pods and containers Specification
@@ -110,10 +114,25 @@ func newContainerSpec(pod *corev1.Pod, container corev1.Container, isInitContain
 			PodID:         podID(pod),
 			ContainerName: container.Name,
 		},
-		Image:   container.Image,
-		Request: calculateRequestedResources(pod, container, isInitContainer),
+		Image:                container.Image,
+		Request:              calculateRequestedResources(pod, container, isInitContainer),
+		ExtraNodeAllocatable: calculateExtraNodeAllocatableResources(pod, container.Name),
 	}
 	return containerSpec
+}
+
+func calculateExtraNodeAllocatableResources(pod *corev1.Pod, containerName string) model.Resources {
+	if !features.Enabled(features.ExtraNodeAllocatableResources) {
+		return nil
+	}
+	extraResources := resourcehelpers.ContainerExtraNodeAllocatableResources(containerName, pod)
+	if len(extraResources) == 0 {
+		return nil
+	}
+	return model.Resources{
+		model.ResourceCPU:    model.ResourceAmount(extraResources.Cpu().MilliValue()),
+		model.ResourceMemory: model.ResourceAmount(extraResources.Memory().Value()),
+	}
 }
 
 func calculateRequestedResources(pod *corev1.Pod, container corev1.Container, isInitContainer bool) model.Resources {

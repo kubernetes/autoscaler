@@ -47,6 +47,9 @@ type ContainerUsageSample struct {
 type ContainerState struct {
 	// Current request.
 	Request Resources
+	// Extra node allocatable resources that the container has on top of its
+	// request.
+	ExtraNodeAllocatable Resources
 	// Start of the latest CPU usage sample that was aggregated.
 	LastCPUSampleStart time.Time
 	// Max memory usage observed in the current aggregation interval.

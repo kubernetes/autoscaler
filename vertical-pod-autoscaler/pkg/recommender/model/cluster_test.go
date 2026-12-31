@@ -1111,3 +1111,90 @@ func TestLabelSetGCAfterPodLabelChange(t *testing.T) {
 	assert.NotContains(t, cluster.labelSetMap, oldKey)
 	assert.Equal(t, newLabels, cluster.labelSetMap[newKey])
 }
+
+// Verifies that an aggregation gets the smallest amount of extra node
+// allocatable resources among its running containers.
+func TestComputeExtraNodeAllocatable(t *testing.T) {
+	type testPod struct {
+		id    PodID
+		phase corev1.PodPhase
+		extra Resources
+	}
+	fourCores := Resources{ResourceCPU: CPUAmountFromCores(4)}
+	eightCores := Resources{ResourceCPU: CPUAmountFromCores(8)}
+	testCases := []struct {
+		name     string
+		pods     []testPod
+		removed  []PodID // pods deleted after a first call
+		expected Resources
+	}{
+		{
+			name:     "no running container",
+			pods:     []testPod{{testPodID1, corev1.PodSucceeded, fourCores}},
+			expected: nil,
+		},
+		{
+			name: "smallest amount among the running containers",
+			pods: []testPod{
+				{testPodID1, corev1.PodRunning, eightCores},
+				{testPodID2, corev1.PodRunning, fourCores},
+			},
+			expected: fourCores,
+		},
+		{
+			name: "one of the running containers has no extra resources",
+			pods: []testPod{
+				{testPodID1, corev1.PodRunning, fourCores},
+				{testPodID2, corev1.PodRunning, nil},
+			},
+			expected: Resources{},
+		},
+		{
+			name: "pod that is not running is ignored",
+			pods: []testPod{
+				{testPodID1, corev1.PodRunning, fourCores},
+				{testPodID2, corev1.PodPending, nil},
+			},
+			expected: fourCores,
+		},
+		{
+			name:     "last running container is removed",
+			pods:     []testPod{{testPodID1, corev1.PodRunning, fourCores}},
+			removed:  []PodID{testPodID1},
+			expected: nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := NewClusterState(testGcPeriod)
+			var aggregation *AggregateContainerState
+			for _, pod := range tc.pods {
+				containerID := ContainerID{pod.id, "app"}
+				cluster.AddOrUpdatePod(pod.id, testLabels, pod.phase)
+				assert.NoError(t, cluster.AddOrUpdateContainer(containerID, testRequest))
+				cluster.GetContainer(containerID).ExtraNodeAllocatable = pod.extra
+				aggregation = cluster.findOrCreateAggregateContainerState(containerID)
+			}
+			cluster.ComputeExtraNodeAllocatable()
+			for _, podID := range tc.removed {
+				cluster.DeletePod(podID)
+			}
+
+			cluster.ComputeExtraNodeAllocatable()
+
+			assert.Equal(t, tc.expected, aggregation.MinExtraNodeAllocatable)
+		})
+	}
+}
+
+// Verifies that a running container whose aggregation was garbage collected is
+// left out.
+func TestComputeExtraNodeAllocatableWithoutAggregation(t *testing.T) {
+	cluster := NewClusterState(testGcPeriod)
+	addTestPod(cluster)
+	addTestContainer(t, cluster)
+	delete(cluster.aggregateStateMap, cluster.aggregateStateKeyForContainerID(testContainerID))
+
+	assert.NotPanics(t, cluster.ComputeExtraNodeAllocatable)
+	assert.Empty(t, cluster.aggregateStateMap)
+}
