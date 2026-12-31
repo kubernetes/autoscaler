@@ -200,6 +200,29 @@ func TestAggregateContainerStateLoadFromCheckpoint(t *testing.T) {
 	assert.False(t, cs.AggregateMemoryPeaks.IsEmpty())
 }
 
+func TestLoadFromCheckpointMemoryOnlyLegacyTimestamps(t *testing.T) {
+	lastUpdate := testTimestamp.Add(time.Hour)
+	checkpoint := vpa_types.VerticalPodAutoscalerCheckpointStatus{
+		Version:        SupportedCheckpointVersion,
+		LastUpdateTime: metav1.NewTime(lastUpdate),
+		MemoryHistogram: vpa_types.HistogramCheckpoint{
+			BucketWeights: map[int]uint32{
+				0: 10,
+			},
+			TotalWeight: 1.0,
+		},
+	}
+
+	cs := NewAggregateContainerState()
+	cs.CreationTime = testTimestamp.Add(-9 * 24 * time.Hour)
+	assert.NoError(t, cs.LoadFromCheckpoint(&checkpoint))
+	assert.False(t, cs.isEmpty())
+	assert.Equal(t, lastUpdate, cs.LastSampleStart)
+	assert.Equal(t, lastUpdate, cs.FirstSampleStart)
+	assert.False(t, cs.isExpired(lastUpdate.Add(7*24*time.Hour)))
+	assert.True(t, cs.isExpired(lastUpdate.Add(8*24*time.Hour)))
+}
+
 func TestAggregateContainerStateIsExpired(t *testing.T) {
 	cs := NewAggregateContainerState()
 	cs.LastSampleStart = testTimestamp
@@ -212,6 +235,126 @@ func TestAggregateContainerStateIsExpired(t *testing.T) {
 	csEmpty.CreationTime = testTimestamp
 	assert.False(t, csEmpty.isExpired(testTimestamp.Add(7*24*time.Hour)))
 	assert.True(t, csEmpty.isExpired(testTimestamp.Add(8*24*time.Hour)))
+}
+
+func TestAggregateContainerStateIsEmptyMemoryOnly(t *testing.T) {
+	cs := NewAggregateContainerState()
+	assert.True(t, cs.isEmpty())
+
+	cs.AddSample(&ContainerUsageSample{
+		MeasureStart: testTimestamp,
+		Usage:        MemoryAmountFromBytes(32 * 1024 * 1024),
+		Resource:     ResourceMemory,
+	})
+	assert.False(t, cs.isEmpty())
+	assert.Equal(t, 0, cs.TotalSamplesCount)
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp, cs.LastSampleStart)
+}
+
+func TestAggregateContainerStateIsExpiredMemoryOnly(t *testing.T) {
+	cs := NewAggregateContainerState()
+	cs.CreationTime = testTimestamp.Add(-9 * 24 * time.Hour)
+	cs.AddSample(&ContainerUsageSample{
+		MeasureStart: testTimestamp,
+		Usage:        MemoryAmountFromBytes(64 * 1024 * 1024),
+		Resource:     ResourceMemory,
+	})
+
+	testCases := []struct {
+		name    string
+		now     time.Time
+		expired bool
+	}{
+		{
+			name:    "within the GC period after the last memory sample",
+			now:     testTimestamp.Add(7 * 24 * time.Hour),
+			expired: false,
+		},
+		{
+			name:    "past the GC period after the last memory sample",
+			now:     testTimestamp.Add(8 * 24 * time.Hour),
+			expired: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expired, cs.isExpired(tc.now))
+		})
+	}
+}
+
+func TestAggregateContainerStateSampleTimesPreferCPU(t *testing.T) {
+	cpu := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: CPUAmountFromCores(0.5), Resource: ResourceCPU}
+	}
+	mem := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: MemoryAmountFromBytes(64 * 1024 * 1024), Resource: ResourceMemory}
+	}
+	windowEnd := testTimestamp.Add(24 * time.Hour)
+
+	// CPU first: a later memory peak stamped with the window end must not move the timestamps.
+	cs := NewAggregateContainerState()
+	cs.AddSample(cpu(testTimestamp))
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp, cs.LastSampleStart)
+
+	// Memory first: the first CPU sample replaces the memory-derived timestamps.
+	cs = NewAggregateContainerState()
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, windowEnd, cs.LastSampleStart)
+	cs.AddSample(cpu(testTimestamp.Add(time.Hour)))
+	cs.AddSample(mem(windowEnd.Add(24 * time.Hour)))
+	assert.Equal(t, testTimestamp.Add(time.Hour), cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp.Add(time.Hour), cs.LastSampleStart)
+
+	// Memory only: timestamps still follow the memory peaks.
+	cs = NewAggregateContainerState()
+	cs.AddSample(mem(testTimestamp))
+	cs.AddSample(mem(windowEnd))
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, windowEnd, cs.LastSampleStart)
+}
+
+func TestMergeContainerStateSampleTimesPreferCPU(t *testing.T) {
+	cpu := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: CPUAmountFromCores(0.5), Resource: ResourceCPU}
+	}
+	mem := func(ts time.Time) *ContainerUsageSample {
+		return &ContainerUsageSample{MeasureStart: ts, Usage: MemoryAmountFromBytes(64 * 1024 * 1024), Resource: ResourceMemory}
+	}
+	windowEnd := testTimestamp.Add(24 * time.Hour)
+
+	withCPU := func() *AggregateContainerState {
+		cs := NewAggregateContainerState()
+		cs.AddSample(cpu(testTimestamp))
+		return cs
+	}
+	memoryOnly := func() *AggregateContainerState {
+		cs := NewAggregateContainerState()
+		cs.AddSample(mem(windowEnd))
+		return cs
+	}
+
+	// CPU history merged with a memory-only aggregate (e.g. a pod that OOMed at startup).
+	cs := withCPU()
+	cs.MergeContainerState(memoryOnly())
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp, cs.LastSampleStart)
+
+	// Memory-only aggregate merged with CPU history.
+	cs = memoryOnly()
+	cs.MergeContainerState(withCPU())
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, testTimestamp, cs.LastSampleStart)
+
+	// Both memory-only: timestamps still follow the memory peaks.
+	cs = NewAggregateContainerState()
+	cs.AddSample(mem(testTimestamp))
+	cs.MergeContainerState(memoryOnly())
+	assert.Equal(t, testTimestamp, cs.FirstSampleStart)
+	assert.Equal(t, windowEnd, cs.LastSampleStart)
 }
 
 func TestUpdateFromPolicyScalingMode(t *testing.T) {
