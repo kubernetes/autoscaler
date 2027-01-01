@@ -87,6 +87,6 @@ roleRef:
   name: {{ include "vertical-pod-autoscaler.updater.fullname" . }}-status-actor
 subjects:
   - kind: ServiceAccount
-    name: {{ include "vertical-pod-autoscaler.updater.fullname" . }}
+    name: {{ include "vertical-pod-autoscaler.updater.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end -}}
