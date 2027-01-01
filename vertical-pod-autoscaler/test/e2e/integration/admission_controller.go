@@ -23,9 +23,9 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/kubernetes/test/e2e/framework"
 	podsecurity "k8s.io/pod-security-admission/api"
 
@@ -62,12 +62,14 @@ var _ = utils.AdmissionControllerE2eDescribe("Flags", func() {
 		ignoreNotFound(f.ClientSet.AppsV1().Deployments(utils.VpaNamespace).Delete(context.TODO(), utils.AdmissionControllerDeploymentName, metav1.DeleteOptions{PropagationPolicy: &foreground}))
 		// A pod that is still running can register the webhook or renew its
 		// status lease again, so remove those only once its pods are gone.
-		waitForAdmissionControllerPodsGone(f)
+		// Run the deletes even if the wait times out, and report it after.
+		podsGoneErr := waitForAdmissionControllerPodsGone(f)
 		// No webhook service runs in the integration cluster, so remove the
 		// registered webhook to keep it away from other tests.
 		ignoreNotFound(f.ClientSet.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(context.TODO(), utils.AdmissionControllerWebhookConfigName, metav1.DeleteOptions{}))
 		ignoreNotFound(f.ClientSet.CoordinationV1().Leases(utils.VpaNamespace).Delete(context.TODO(), status.AdmissionControllerStatusName, metav1.DeleteOptions{}))
 		ignoreNotFound(f.ClientSet.CoreV1().Secrets(utils.VpaNamespace).Delete(context.TODO(), utils.AdmissionControllerCertsSecretName, metav1.DeleteOptions{}))
+		framework.ExpectNoError(podsGoneErr, "admission controller pods are still running")
 	})
 
 	ginkgo.It("starts admission controller with --webhook-labels parameter", func() {
@@ -119,15 +121,15 @@ func waitForWebhookConfiguration(f *framework.Framework) *admissionregistrationv
 
 // waitForAdmissionControllerPodsGone waits until no admission controller pod
 // is left in utils.VpaNamespace.
-func waitForAdmissionControllerPodsGone(f *framework.Framework) {
+func waitForAdmissionControllerPodsGone(f *framework.Framework) error {
 	selector := "app=" + utils.AdmissionControllerDeploymentName
-	gomega.Eventually(func() ([]corev1.Pod, error) {
-		pods, err := f.ClientSet.CoreV1().Pods(utils.VpaNamespace).List(context.TODO(), metav1.ListOptions{LabelSelector: selector})
+	return wait.PollUntilContextTimeout(context.TODO(), 2*time.Second, podDeletionTimeout, true, func(ctx context.Context) (bool, error) {
+		pods, err := f.ClientSet.CoreV1().Pods(utils.VpaNamespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		return pods.Items, nil
-	}, podDeletionTimeout, 2*time.Second).Should(gomega.BeEmpty(), "admission controller pods are still running")
+		return len(pods.Items) == 0, nil
+	})
 }
 
 // ignoreNotFound fails the test on a cleanup error, except when the object was
