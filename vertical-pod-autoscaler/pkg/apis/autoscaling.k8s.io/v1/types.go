@@ -452,6 +452,11 @@ var (
 	// configured initial delay window. It is True while the window is
 	// active and False once it has elapsed.
 	InitialDelayActive VerticalPodAutoscalerConditionType = "InitialDelayActive"
+	// TargetConflict indicates that this VPA configuration has an
+	// active update mode target with the same workload as a VPA that already
+	// controls the pods. When this condition is set, it names the controlling VPA
+	// that this VPA conflicts with.
+	TargetConflict VerticalPodAutoscalerConditionType = "TargetConflict"
 )
 
 // VerticalPodAutoscalerCondition describes the state of
