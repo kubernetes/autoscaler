@@ -401,6 +401,16 @@ func zipContainersWithRecommendations(resources []vpa_types.RecommendedContainer
 	return result
 }
 
+// hasValue reports whether the chosen field has a value that can be rescaled.
+func hasValue(c containerWithRecommendation, resourceName corev1.ResourceName,
+	fieldGetter func(vpa_types.RecommendedContainerResources) *corev1.ResourceList) bool {
+	if c.recommendation == nil {
+		return false
+	}
+	_, found := (*fieldGetter(*c.recommendation))[resourceName]
+	return found
+}
+
 func applyPodLimitRange(resources []vpa_types.RecommendedContainerResources,
 	pod *corev1.Pod, limitRange corev1.LimitRangeItem, resourceName corev1.ResourceName,
 	fieldGetter func(vpa_types.RecommendedContainerResources) *corev1.ResourceList) []vpa_types.RecommendedContainerResources {
@@ -410,13 +420,16 @@ func applyPodLimitRange(resources []vpa_types.RecommendedContainerResources,
 
 	containersWithRecommendations := zipContainersWithRecommendations(resources, pod)
 	var sumLimit, sumRecommendation resource.Quantity
+	// Share of the sums held by containers whose values cannot be changed.
+	var fixedLimit, fixedRecommendation resource.Quantity
 	for _, containerWithRecommendation := range containersWithRecommendations {
 		container := containerWithRecommendation.container
 		requests, limits := resourcehelpers.ContainerRequestsAndLimits(container.Name, pod)
 		limit := limits[resourceName]
 		request := requests[resourceName]
 		var recommendation resource.Quantity
-		if containerWithRecommendation.recommendation == nil {
+		fixed := !hasValue(containerWithRecommendation, resourceName, fieldGetter)
+		if fixed {
 			// No recommendation, don't change the container
 			recommendation = request
 		} else {
@@ -425,6 +438,12 @@ func applyPodLimitRange(resources []vpa_types.RecommendedContainerResources,
 		containerLimit, _ := getProportionalResourceLimit(resourceName, &limit, &request, &recommendation, &defaultLimit)
 		if containerLimit != nil {
 			sumLimit.Add(*containerLimit)
+			if fixed {
+				fixedLimit.Add(*containerLimit)
+			}
+		}
+		if fixed {
+			fixedRecommendation.Add(recommendation)
 		}
 		sumRecommendation.Add(recommendation)
 	}
@@ -434,16 +453,23 @@ func applyPodLimitRange(resources []vpa_types.RecommendedContainerResources,
 	}
 
 	if minLimit.Cmp(sumRecommendation) > 0 && !sumLimit.IsZero() {
+		target := minLimit
+		target.Sub(fixedRecommendation)
+		total := sumRecommendation
+		total.Sub(fixedRecommendation)
+		if total.IsZero() {
+			return resources
+		}
 		for _, containerWithRecommendation := range containersWithRecommendations {
-			if containerWithRecommendation.recommendation == nil {
+			if !hasValue(containerWithRecommendation, resourceName, fieldGetter) {
 				continue
 			}
 			request := (*fieldGetter(*containerWithRecommendation.recommendation))[resourceName]
 			var cappedContainerRequest *resource.Quantity
 			if resourceName == corev1.ResourceMemory {
-				cappedContainerRequest, _ = scaleQuantityProportionallyMem(&request, &sumRecommendation, &minLimit, roundUpToFullUnit)
+				cappedContainerRequest, _ = scaleQuantityProportionallyMem(&request, &total, &target, roundUpToFullUnit)
 			} else {
-				cappedContainerRequest, _ = scaleQuantityProportionallyCPU(&request, &sumRecommendation, &minLimit, roundUpToFullUnit)
+				cappedContainerRequest, _ = scaleQuantityProportionallyCPU(&request, &total, &target, roundUpToFullUnit)
 			}
 			(*fieldGetter(*containerWithRecommendation.recommendation))[resourceName] = *cappedContainerRequest
 		}
@@ -461,15 +487,20 @@ func applyPodLimitRange(resources []vpa_types.RecommendedContainerResources,
 	if !maxLimit.IsZero() && maxLimit.Cmp(sumLimit) < 0 {
 		targetTotalLimit = maxLimit
 	}
+	if targetTotalLimit.IsZero() {
+		return resources
+	}
+	targetTotalLimit.Sub(fixedLimit)
+	sumLimit.Sub(fixedLimit)
+	if targetTotalLimit.Sign() <= 0 || sumLimit.IsZero() {
+		// The fixed containers alone prevent meeting the LimitRange.
+		return resources
+	}
 	for _, containerWithRecommendation := range containersWithRecommendations {
-		var limit resource.Quantity
-		if containerWithRecommendation.recommendation == nil {
-			// No recommendation, don't change the container
-			_, limits := resourcehelpers.ContainerRequestsAndLimits(containerWithRecommendation.container.Name, pod)
-			limit = limits[resourceName]
-		} else {
-			limit = (*fieldGetter(*containerWithRecommendation.recommendation))[resourceName]
+		if !hasValue(containerWithRecommendation, resourceName, fieldGetter) {
+			continue
 		}
+		limit := (*fieldGetter(*containerWithRecommendation.recommendation))[resourceName]
 
 		var cappedContainerRequest *resource.Quantity
 		if resourceName == corev1.ResourceMemory {

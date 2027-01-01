@@ -1017,12 +1017,10 @@ func TestApplyPodLimitRange(t *testing.T) {
 			resourceName: corev1.ResourceMemory,
 			expect: []vpa_types.RecommendedContainerResources{
 				{
-					// TODO: This is incorrect; The pod will be rejected by limit range because sum of its
-					// pod requests is too small - it's 3Gi(2Gi for `container1` (from recommendation) and 1Gi
-					// for `container2` (unchanged incoming request)) and minimum is 4Gi.
+					// 3G here plus the unchanged 1G of container2 meets the 4G minimum.
 					ContainerName: "container1",
 					Target: corev1.ResourceList{
-						corev1.ResourceMemory: resource.MustParse("2000000000"),
+						corev1.ResourceMemory: resource.MustParse("3000000000"),
 					},
 				},
 			},
@@ -1782,6 +1780,44 @@ func TestCapPodMemoryWithUnderByteSplit(t *testing.T) {
 			processedRecommendation, _, err := processor.Apply(vpa, &pod)
 			assert.NoError(t, err)
 			assert.Equal(t, tc.expectedRecommendation, *processedRecommendation)
+		})
+	}
+}
+
+func TestApplyPodLimitRangeWithContainerWithoutRecommendation(t *testing.T) {
+	mem := func(v string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(v)}
+	}
+	oneGi := corev1.ResourceRequirements{Requests: mem("1Gi"), Limits: mem("1Gi")}
+	for name, tc := range map[string]struct {
+		sidecar corev1.ResourceRequirements
+		upper   string
+	}{
+		"sidecar with resources":    {sidecar: oneGi, upper: "3Gi"},
+		"sidecar without resources": {upper: "4Gi"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "app", Resources: oneGi},
+				{Name: "sidecar", Resources: tc.sidecar},
+			}}}
+			vpa := &vpa_types.VerticalPodAutoscaler{Status: vpa_types.VerticalPodAutoscalerStatus{
+				Recommendation: &vpa_types.RecommendedPodResources{
+					ContainerRecommendations: []vpa_types.RecommendedContainerResources{
+						{ContainerName: "app", Target: mem("1Gi"), LowerBound: mem("1Gi"), UpperBound: mem("10Gi")},
+					},
+				},
+			}}
+			calculator := &fakeLimitRangeCalculator{
+				podLimitRange: corev1.LimitRangeItem{Type: corev1.LimitTypePod, Max: mem("4Gi")},
+			}
+
+			res, _, err := NewCappingRecommendationProcessor(calculator).Apply(vpa, pod)
+
+			assert.NoError(t, err)
+			upper := res.ContainerRecommendations[0].UpperBound[corev1.ResourceMemory]
+			want := resource.MustParse(tc.upper)
+			assert.Zero(t, want.Cmp(upper), "got %s", upper.String())
 		})
 	}
 }
