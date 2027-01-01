@@ -126,7 +126,8 @@ func waitForAdmissionControllerPodsGone(f *framework.Framework) error {
 	return wait.PollUntilContextTimeout(context.TODO(), 2*time.Second, podDeletionTimeout, true, func(ctx context.Context) (bool, error) {
 		pods, err := f.ClientSet.CoreV1().Pods(utils.VpaNamespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 		if err != nil {
-			return false, err
+			// Keep polling on a List error until the timeout runs out.
+			return false, nil
 		}
 		return len(pods.Items) == 0, nil
 	})
