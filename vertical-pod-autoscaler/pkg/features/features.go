@@ -46,7 +46,7 @@ const (
 	// CPUStartupBoost enables the CPU startup boost feature.
 	CPUStartupBoost featuregate.Feature = "CPUStartupBoost"
 
-	// alpha: v1.9.0
+	// alpha: v1.10.0
 	// components: admission-controller, updater
 
 	// EvictionRequirementOOMScaleUp enables the TargetHigherThanRequestsAndOOM eviction requirement.
