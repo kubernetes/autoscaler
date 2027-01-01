@@ -42,10 +42,20 @@ import (
 )
 
 const (
-	recommenderComponent = "recommender"
+	recommenderComponent         = "recommender"
+	admissionControllerComponent = "admission-controller"
 
 	// RecommenderDeploymentName is VPA recommender deployment name
 	RecommenderDeploymentName = "vpa-recommender"
+	// AdmissionControllerDeploymentName is VPA admission controller deployment name
+	AdmissionControllerDeploymentName = "vpa-admission-controller"
+	// AdmissionControllerCertsSecretName is the secret holding the TLS
+	// certificates of the VPA admission controller, as in
+	// deploy/admission-controller-deployment.yaml.
+	AdmissionControllerCertsSecretName = "vpa-tls-certs"
+	// AdmissionControllerWebhookConfigName is the name of the
+	// MutatingWebhookConfiguration registered by the VPA admission controller.
+	AdmissionControllerWebhookConfigName = "vpa-webhook-config"
 	// PollInterval is interval for polling
 	PollInterval = 10 * time.Second
 	// PollTimeout is timeout for polling
@@ -92,6 +102,11 @@ func SIGDescribe(scenario, name string, args ...any) bool {
 // RecommenderE2eDescribe describes a VPA recommender e2e test.
 func RecommenderE2eDescribe(name string, args ...any) bool {
 	return SIGDescribe(recommenderComponent, name, args...)
+}
+
+// AdmissionControllerE2eDescribe describes a VPA admission controller e2e test.
+func AdmissionControllerE2eDescribe(name string, args ...any) bool {
+	return SIGDescribe(admissionControllerComponent, name, args...)
 }
 
 // GetHamsterContainerNameByIndex returns name of i-th hamster container.
@@ -177,6 +192,14 @@ type VPAComponentConfig struct {
 	// Flags are the command line flags of the component,
 	// e.g. "--recommender-interval=10s".
 	Flags []string
+	// Env are extra environment variables of the component container.
+	// Optional.
+	Env []apiv1.EnvVar
+	// Volumes are extra volumes of the component pod. Optional.
+	Volumes []apiv1.Volume
+	// VolumeMounts are extra volume mounts of the component container.
+	// Optional.
+	VolumeMounts []apiv1.VolumeMount
 }
 
 // RecommenderComponentConfig returns a VPAComponentConfig for deploying the
@@ -187,6 +210,37 @@ func RecommenderComponentConfig(flags ...string) VPAComponentConfig {
 		Image:         "localhost:5001/vpa-recommender",
 		MetricsPort:   8942,
 		Flags:         flags,
+	}
+}
+
+// AdmissionControllerComponentConfig returns a VPAComponentConfig for deploying
+// the VPA admission controller in e2e tests, mirroring
+// deploy/admission-controller-deployment.yaml. The TLS certificates are read
+// from the AdmissionControllerCertsSecretName secret, which the test must
+// create first, e.g. with CreateAdmissionControllerCertsSecret.
+func AdmissionControllerComponentConfig(flags ...string) VPAComponentConfig {
+	return VPAComponentConfig{
+		ComponentName: admissionControllerComponent,
+		Image:         "localhost:5001/vpa-admission-controller",
+		MetricsPort:   8944,
+		Flags:         flags,
+		Env: []apiv1.EnvVar{{
+			Name: "NAMESPACE",
+			ValueFrom: &apiv1.EnvVarSource{
+				FieldRef: &apiv1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+			},
+		}},
+		Volumes: []apiv1.Volume{{
+			Name: "tls-certs",
+			VolumeSource: apiv1.VolumeSource{
+				Secret: &apiv1.SecretVolumeSource{SecretName: AdmissionControllerCertsSecretName},
+			},
+		}},
+		VolumeMounts: []apiv1.VolumeMount{{
+			Name:      "tls-certs",
+			MountPath: "/etc/tls-certs",
+			ReadOnly:  true,
+		}},
 	}
 }
 
@@ -215,6 +269,9 @@ func NewVPAComponentDeployment(f *framework.Framework, config VPAComponentConfig
 	d.Spec.Template.Spec.ServiceAccountName = deploymentName
 	d.Spec.Template.Spec.Containers[0].Command = []string{fmt.Sprintf("/%s", config.ComponentName)}
 	d.Spec.Template.Spec.Containers[0].Args = config.Flags
+	d.Spec.Template.Spec.Containers[0].Env = config.Env
+	d.Spec.Template.Spec.Containers[0].VolumeMounts = config.VolumeMounts
+	d.Spec.Template.Spec.Volumes = config.Volumes
 
 	runAsNonRoot := true
 	var runAsUser int64 = 65534 // nobody

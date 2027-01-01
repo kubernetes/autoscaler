@@ -97,7 +97,7 @@ var _ = UpdaterE2eDescribe("Updater with VPAInitialDelay", func() {
 	})
 })
 
-var _ = AdmissionControllerE2eDescribe("Admission-controller with VPAInitialDelay", func() {
+var _ = utils.AdmissionControllerE2eDescribe("Admission-controller with VPAInitialDelay", func() {
 	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
 	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
 

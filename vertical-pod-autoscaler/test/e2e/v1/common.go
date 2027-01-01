@@ -44,11 +44,10 @@ import (
 )
 
 const (
-	updateComponent              = "updater"
-	admissionControllerComponent = "admission-controller"
-	fullVpaSuite                 = "full-vpa"
-	actuationSuite               = "actuation"
-	cronJobsWaitTimeout          = 15 * time.Minute
+	updateComponent     = "updater"
+	fullVpaSuite        = "full-vpa"
+	actuationSuite      = "actuation"
+	cronJobsWaitTimeout = 15 * time.Minute
 	// VpaEvictionTimeout is a timeout for VPA to restart a pod if there are no
 	// mechanisms blocking it (for example PDB).
 	VpaEvictionTimeout = 3 * time.Minute
@@ -60,11 +59,6 @@ const (
 // UpdaterE2eDescribe describes a VPA updater e2e test.
 func UpdaterE2eDescribe(name string, args ...any) bool {
 	return utils.SIGDescribe(updateComponent, name, args...)
-}
-
-// AdmissionControllerE2eDescribe describes a VPA admission controller e2e test.
-func AdmissionControllerE2eDescribe(name string, args ...any) bool {
-	return utils.SIGDescribe(admissionControllerComponent, name, args...)
 }
 
 // FullVpaE2eDescribe describes a VPA full stack e2e test.

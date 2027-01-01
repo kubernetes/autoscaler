@@ -54,7 +54,7 @@ const (
 	webhookName       = "vpa.k8s.io"
 )
 
-var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
+var _ = utils.AdmissionControllerE2eDescribe("Admission-controller", func() {
 	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
 	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
 
@@ -1253,7 +1253,7 @@ var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
 	})
 })
 
-var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
+var _ = utils.AdmissionControllerE2eDescribe("Admission-controller", func() {
 	f := framework.NewDefaultFramework("vertical-pod-autoscaling")
 	f.NamespacePodSecurityLevel = podsecurity.LevelBaseline
 
