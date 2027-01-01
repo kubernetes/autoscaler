@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -61,9 +60,6 @@ func (u *updater) reconcileTargetConflicts(vpaList []*vpa_types.VerticalPodAutos
 	vpaGroups := make(map[string][]*vpa_types.VerticalPodAutoscaler, len(vpaList))
 	var ineligible []*vpa_types.VerticalPodAutoscaler
 	for _, vpa := range vpaList {
-		if slices.Contains(u.ignoredNamespaces, vpa.Namespace) {
-			continue
-		}
 		if vpa.Spec.TargetRef == nil {
 			ineligible = append(ineligible, vpa)
 			continue

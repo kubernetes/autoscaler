@@ -200,6 +200,19 @@ func NewUpdater(
 	return u, nil
 }
 
+// withoutIgnoredNamespaces drops VPAs that live in an ignored namespace.
+func (u *updater) withoutIgnoredNamespaces(vpaList []*vpa_types.VerticalPodAutoscaler) []*vpa_types.VerticalPodAutoscaler {
+	filtered := make([]*vpa_types.VerticalPodAutoscaler, 0, len(vpaList))
+	for _, vpa := range vpaList {
+		if slices.Contains(u.ignoredNamespaces, vpa.Namespace) {
+			klog.V(3).InfoS("Skipping VPA object in ignored namespace", "vpa", klog.KObj(vpa), "namespace", vpa.Namespace)
+			continue
+		}
+		filtered = append(filtered, vpa)
+	}
+	return filtered
+}
+
 // RunOnce represents single iteration in the main-loop of Updater
 func (u *updater) RunOnce(ctx context.Context) {
 	timer := metrics_updater.NewExecutionTimer()
@@ -225,6 +238,7 @@ func (u *updater) RunOnce(ctx context.Context) {
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 	timer.ObserveStep("ListVPAs")
+	vpaList = u.withoutIgnoredNamespaces(vpaList)
 
 	if features.Enabled(features.VPATargetConflict) {
 		u.reconcileTargetConflicts(vpaList)
@@ -237,10 +251,6 @@ func (u *updater) RunOnce(ctx context.Context) {
 	}
 	defer clear(u.vpasByTarget)
 	for _, vpa := range vpaList {
-		if slices.Contains(u.ignoredNamespaces, vpa.Namespace) {
-			klog.V(3).InfoS("Skipping VPA object in ignored namespace", "vpa", klog.KObj(vpa), "namespace", vpa.Namespace)
-			continue
-		}
 		// Log deprecation warnings for VPAs using deprecated modes
 		logDeprecationWarnings(vpa)
 

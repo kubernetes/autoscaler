@@ -134,7 +134,7 @@ func runReconcile(vpas []conflictVpa, reverse bool, ignoredNamespaces ...string)
 	client := vpa_fake.NewSimpleClientset(objs...)
 	recorder := record.NewFakeRecorder(20)
 	u := &updater{vpaClient: client, eventRecorder: recorder, ignoredNamespaces: ignoredNamespaces}
-	u.reconcileTargetConflicts(built)
+	u.reconcileTargetConflicts(u.withoutIgnoredNamespaces(built))
 	return client, recorder
 }
 
