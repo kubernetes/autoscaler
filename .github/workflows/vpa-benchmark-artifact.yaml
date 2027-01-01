@@ -1,0 +1,68 @@
+# Publishes the report of vpa-benchmark.yaml to the PR's Artifacts tab.
+# See https://docs.github.com/en/pull-requests/reference/pull-request-artifacts
+#
+# This is a separate workflow because pull_request runs from forks only get a read-only token.
+# workflow_run runs in the context of this repository with a token that can write to the PR,
+# so it must not check out or run anything from the PR: it only downloads the report and
+# treats its contents as data.
+name: Vertical Pod Autoscaler Benchmark Artifact
+
+on:
+  workflow_run:
+    workflows: [Vertical Pod Autoscaler Benchmarks]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish
+    # Only successful PR runs produce a report; a failed run already shows up as a red check.
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read         # To download the report from the benchmark run.
+      pull-requests: write  # To publish the PR artifact.
+    steps:
+      - name: Download report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vpa-benchmark-report
+          path: report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Publish PR artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          ARTIFACT_NAME: benchmark-results
+        run: |
+          # The report was produced by PR code. The PR number is only trusted once the PR's
+          # head is the commit this run was triggered for, and the report is only ever sent
+          # as the artifact body.
+          number=$(tr -d '[:space:]' < report/pr-number)
+          if [[ ! "${number}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number in the report"
+            exit 1
+          fi
+          pr_head=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" --jq .head.sha)
+          if [[ "${pr_head}" != "${HEAD_SHA}" ]]; then
+            echo "::notice::PR #${number} is at ${pr_head}, not at ${HEAD_SHA}; not publishing"
+            exit 0
+          fi
+
+          {
+            cat report/report.md
+            echo
+            echo "_Produced by [this workflow run](${RUN_URL})._"
+          } > artifact.md
+
+          # Publishing under the same name replaces the previous version, and the commit
+          # association lets the Artifacts tab show which push the numbers belong to.
+          artifact=$(gh api --method PUT "repos/${GITHUB_REPOSITORY}/pulls/${number}/artifacts/${ARTIFACT_NAME}" \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            -F body=@artifact.md -f commit_oid="${HEAD_SHA}" \
+            --jq .number)
+          echo "::notice::Published ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${number}/artifacts/${artifact}"

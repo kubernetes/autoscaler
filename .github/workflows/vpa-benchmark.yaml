@@ -1,4 +1,6 @@
-name: Vertical Pod Autoscaler
+# The name must stay unique among the workflows in this repository: vpa-benchmark-artifact.yaml
+# is triggered by it and workflow_run matches on the name.
+name: Vertical Pod Autoscaler Benchmarks
 
 on:
   pull_request:
@@ -72,9 +74,10 @@ jobs:
       - name: Compare Results
         # This step only reports, it never fails the job: slower code can be the right trade-off,
         # and shared runners are too noisy for a fixed threshold to be a reliable gate. Reviewers
-        # judge the numbers from the job summary.
+        # judge the numbers from the job summary and the PR's Artifacts tab.
         shell: bash
         run: |
+          mkdir -p benchmark-report
           {
             echo "### Vertical Pod Autoscaler Benchmark Results"
             echo "Comparing PR branch against \`${GITHUB_BASE_REF}\`"
@@ -86,7 +89,8 @@ jobs:
             else
               echo "Error: Benchmark results not found or empty."
             fi
-          } >> "${GITHUB_STEP_SUMMARY}"
+          } > benchmark-report/report.md
+          cat benchmark-report/report.md >> "${GITHUB_STEP_SUMMARY}"
 
           # Draw attention to large changes without blocking: an annotation shows up in the
           # checks UI next to the job summary.
@@ -95,3 +99,18 @@ jobs:
           if true; then
             echo "::warning::benchstat reports a change of 10% or more, see the job summary"
           fi
+
+          # Read by vpa-benchmark-artifact.yaml, which cannot learn the PR number from a fork
+          # in any other way. It verifies the number against the commit before using it.
+          echo "${PR_NUMBER}" > benchmark-report/pr-number
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+
+      - name: Upload report
+        # Forks only get a read-only token, so the PR artifact is published by
+        # vpa-benchmark-artifact.yaml, which downloads this workflow artifact.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpa-benchmark-report
+          path: benchmark-report/
+          if-no-files-found: error
